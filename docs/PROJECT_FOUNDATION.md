@@ -1,0 +1,681 @@
+# Hash-Helper — Project Foundation
+
+## 1. Project Identity
+
+Application name: Hash-Helper
+
+Formal description: General-Purpose File Integrity Manager
+
+Platform: Windows desktop application
+
+Programming language: Python
+
+Preferred GUI framework: PySide6, subject to technical validation.
+
+Hash-Helper is a Windows desktop application for registering ordinary files, establishing trusted SHA-256 integrity baselines, and verifying files against those baselines.
+
+It supports general file-integrity management, with particular emphasis on audio files and personal music libraries.
+
+The application must prioritize correctness, data safety, reliability, and transparency.
+
+## 2. Project Purpose
+
+Hash-Helper helps users monitor the integrity of files they care about.
+
+Users can register files, establish trusted SHA-256 integrity baselines, and subsequently verify registered files against those baselines.
+
+The application identifies and reports discrepancies, including changed, missing, and inaccessible files.
+
+Hash-Helper is a general-purpose file-integrity manager. It must not restrict registration or verification to particular file extensions or predefined audio formats.
+
+Its integrity operations must work with ordinary files regardless of their format.
+
+The application does not need to interpret file contents or understand their formats. Its primary concern is determining whether file contents match their trusted integrity baselines.
+
+## 3. Initial Product Scope
+
+The initial version should establish a small but genuinely useful file-integrity workflow.
+
+Its essential capabilities include:
+
+- Registering individually selected files.
+- Selecting folders for file discovery and registration.
+- Recursively discovering files within selected folders.
+- Reviewing discovered files before registration.
+- Explicitly authorizing file registration.
+- Creating initial SHA-256 integrity baselines with explicit authorization.
+- Storing registered-file records and trusted baselines locally.
+- Verifying registered files against their trusted baselines.
+- Identifying matching, changed, missing, and inaccessible files.
+- Preserving verification history.
+- Presenting understandable verification results and basic operation progress.
+
+The initial implementation should remain focused on these capabilities.
+
+More advanced functionality should be introduced incrementally when justified by actual requirements.
+
+## 4. File Discovery and Registration
+
+### 4.1 Individual File Selection
+
+Users must be able to select individual files for registration.
+
+Ordinary files must be eligible regardless of their extension, including files without extensions and hidden files.
+
+The application must not impose an audio-extension whitelist or otherwise restrict file registration to music formats.
+
+### 4.2 Folder Selection and Discovery
+
+Users must be able to select folders for file discovery.
+
+Folder discovery must recursively inspect the selected folder and its subfolders.
+
+Recursive discovery is part of the initial version and must be supported by appropriate safety tests.
+
+Discovery must identify ordinary files, not register directories as files.
+
+Hidden files are excluded from folder discovery by default.
+
+Users must have an explicit option to include hidden files.
+
+The application must not follow symbolic links, junctions, or other directory redirections or reparse-point redirections during folder discovery.
+
+Discovery must not unintentionally traverse outside the selected folder or create circular traversal.
+
+### 4.3 Observational Discovery
+
+File discovery is observational only.
+
+Discovering a file must never automatically:
+
+- Register the file.
+- Create a trusted integrity baseline.
+- Modify an existing registered-file record.
+- Change an existing trusted baseline.
+
+Discovered files must be presented for review before registration.
+
+The user must explicitly authorize registration.
+
+### 4.4 Registration Approval
+
+The application must support:
+
+- Individual approval of selected files.
+- Reviewed batch approval of multiple selected files.
+
+Batch approval must apply only to files included in the user's reviewed selection.
+
+Files discovered after review must not silently be added to an approved batch.
+
+The user may explicitly authorize file registration and initial SHA-256 baseline creation together in one deliberate action.
+
+Registration without baseline creation must also be supported.
+
+When registering a file without creating a baseline:
+
+- The file must be registered without establishing a trusted baseline.
+- Its integrity status must be UNVERIFIED.
+- The application must explain that meaningful integrity verification requires an explicitly authorized trusted baseline.
+- The application must not implicitly create a baseline during registration or subsequent verification.
+
+Registration and initial baseline creation are separate operations in principle, even when the user authorizes both together.
+
+Every initial baseline creation must be traceable.
+
+### 4.5 Registration and Baseline-Creation Failures
+
+Initial baseline creation must only be considered successful when the complete file has been read and its SHA-256 hash has been calculated successfully.
+
+If a file disappears, becomes inaccessible, or produces a read error during baseline creation:
+
+- No incomplete or invalid trusted baseline may be created.
+- The operation must report the failure accurately.
+- The application must preserve any existing registered-file record and trusted baseline.
+- The application must not report successful baseline creation unless it actually succeeded.
+
+If registration itself cannot be completed safely, the application must report the failure rather than creating a misleading or incomplete record.
+
+The exact transaction and recovery mechanisms are implementation decisions.
+
+### 4.6 Duplicate Content
+
+Duplicate-content detection is not part of the initial version.
+
+The application must not merge or collapse independent file records merely because their contents happen to be identical.
+
+## 5. Absolute File Safety Requirements
+
+### 5.1 Registered Files Are Strictly Read-Only
+
+Every registered file is strictly read-only from the application's perspective.
+
+Hash-Helper may inspect and read file contents as necessary for integrity verification.
+
+It must never modify registered files.
+
+Prohibited operations include:
+
+- Modifying or rewriting file contents.
+- Renaming or moving files.
+- Deleting or replacing files.
+- Repairing or rewriting files.
+- Modifying tags or metadata.
+- Modifying artwork.
+- Transcoding or transforming files.
+- Performing any other operation that writes to a registered file.
+
+These restrictions apply to every registered file, regardless of its format or extension.
+
+### 5.2 Trusted Baseline Protection
+
+Trusted SHA-256 baselines must never be silently created, replaced, or updated.
+
+A detected hash difference must not automatically change the trusted baseline.
+
+The original trusted baseline must be preserved when a file is marked CHANGED.
+
+Hash mismatches must not automatically be interpreted as evidence of corruption, compromise, malicious activity, or any particular cause.
+
+Initial baseline creation requires explicit user authorization.
+
+Baseline replacement is not supported in the initial version.
+
+### 5.3 Development and Testing Safety
+
+Development and testing must use only:
+
+- Synthetic files.
+- Temporary directories.
+- Disposable databases.
+- Deliberately constructed test scenarios.
+
+The user's actual music library and production data must never be used for development or testing.
+
+Development inspection and testing commands must never be pointed at actual music-library paths.
+
+Destructive filesystem commands must never be run against registered-file paths.
+
+### 5.4 Permissions
+
+The application and its development tools must operate under the current Windows user's normal permissions.
+
+Privilege escalation is not permitted.
+
+If an operation's safety is uncertain, development or execution must stop until the uncertainty is resolved.
+
+## 6. File Records and Integrity Statuses
+
+The application must preserve registered-file records independently of whether the corresponding files remain accessible.
+
+The initial version must distinguish the following integrity states:
+
+### MATCH
+
+The file was successfully read, a reliable SHA-256 hash was calculated, and that hash matches its trusted baseline.
+
+The application must not report MATCH if it cannot establish a reliable result for the file's contents.
+
+### CHANGED
+
+The file was successfully read and a reliable SHA-256 hash was calculated, but that hash differs from its trusted baseline.
+
+The original baseline must remain unchanged.
+
+A hash mismatch alone does not establish corruption, compromise, malicious activity, or the cause of the discrepancy.
+
+### MISSING
+
+The registered file has been confirmed as absent from its recorded location.
+
+Its registration record, trusted baseline, and historical records must be preserved.
+
+### INACCESSIBLE
+
+The application cannot reliably read the file or establish its integrity status because access was denied or another access-related failure occurred.
+
+The application must distinguish this from a confirmed missing file whenever possible.
+
+Where possible, the application should preserve and report the reason for the access failure.
+
+Access failures must not change registration records, trusted baselines, or historical records.
+
+### UNVERIFIED
+
+The file has not yet completed a successful verification against its trusted baseline.
+
+This includes files registered without an initial trusted baseline.
+
+The application must explain that meaningful integrity verification requires an explicitly authorized trusted baseline.
+
+Unverified files must remain distinguishable from MATCH files.
+
+They must never be counted or presented as successfully matching files.
+
+### Additional Status Rules
+
+A file that has moved from its original registered location remains MISSING at that original location.
+
+Automatic relocation detection and registered-path updates are deferred.
+
+The initial version must not provide a registered-file removal feature.
+
+Registered-file records and their associated baselines and history must be retained.
+
+## 7. Verification
+
+### 7.1 Verification Scope
+
+Users must be able to initiate verification of:
+
+- An individual registered file.
+- A user-selected group of registered files.
+- All registered files.
+
+Verification is manual and user-initiated in the initial version.
+
+Scheduled, automatic, startup, and background verification are deferred.
+
+Files without trusted baselines cannot undergo meaningful integrity verification.
+
+The application must explain why such files cannot be verified rather than treating them as matching files.
+
+### 7.2 Verification Process
+
+The application must calculate the SHA-256 hash of each accessible registered file and compare it against its trusted baseline.
+
+Verification must not modify the registered file or its trusted baseline.
+
+The application must report the resulting integrity status accurately.
+
+The application must avoid reporting MATCH or CHANGED when it cannot establish a reliable hash of the file contents.
+
+If a file changes, disappears, or becomes inaccessible during verification, the application must report an appropriate error or INACCESSIBLE outcome rather than claiming successful verification.
+
+The exact mechanisms for detecting unreliable reads or concurrent file changes are implementation decisions.
+
+### 7.3 Verification History
+
+The application must record verification operations and preserve their history.
+
+Records must include:
+
+- Operation identification.
+- Operation date and time.
+- Verification scope.
+- Individual file results.
+- Relevant errors and access failures.
+- Operation completion status.
+- Interruption information where applicable.
+
+Previous verification results must remain available even when later verification operations produce different results.
+
+New verification operations must not overwrite or erase previous completed results.
+
+Verification-history retention and cleanup policies are deferred to later architectural work.
+
+### 7.4 Progress Reporting
+
+The initial version must provide basic live verification progress.
+
+Progress information should include:
+
+- Number of completed files.
+- Total number of files.
+- Currently processed file.
+- Number of MATCH results.
+- Number of CHANGED results.
+- Number of MISSING results.
+- Number of INACCESSIBLE results.
+- Number of errors.
+- Current operation status.
+
+Elapsed time and estimated completion time are not required in the initial version.
+
+### 7.5 Interrupted Verification
+
+If a verification operation is interrupted:
+
+- Safely recorded results must be preserved.
+- The operation must be marked INTERRUPTED.
+- Partial verification history must be retained.
+- Unprocessed files must not be marked as successfully verified.
+- The user must be able to initiate a new verification operation.
+
+Automatic resumption of interrupted verification operations is deferred.
+
+### 7.6 Results Presentation
+
+Verification results must include:
+
+- A straightforward operation summary.
+- A file-by-file results list.
+
+Advanced filtering and sorting are deferred.
+
+The initial version reports changed files but does not provide baseline replacement functionality.
+
+## 8. Initial User Interface
+
+The initial application should contain four main areas.
+
+### 8.1 Dashboard
+
+The Dashboard is the application's main landing area.
+
+It should display:
+
+- Total number of registered files.
+- Number of MATCH files.
+- Number of CHANGED files.
+- Number of MISSING files.
+- Number of INACCESSIBLE files.
+- Most recent verification operation.
+
+UNVERIFIED files must not be counted as MATCH.
+
+The Dashboard must make it clear that displayed statuses are the latest known results, not necessarily the results of a fresh verification.
+
+Where applicable, the application should display the time of the most recent successful verification.
+
+A previously recorded MATCH must not be presented as proof that the file still matches its baseline.
+
+Charts and advanced analytics are deferred.
+
+### 8.2 Register Files
+
+This area supports:
+
+- Individual file selection.
+- Folder selection.
+- Recursive file discovery.
+- Hidden-file inclusion options.
+- Reviewing discovered files.
+- Individual registration approval.
+- Reviewed batch registration approval.
+- Explicit authorization of initial baseline creation.
+- Registration without baseline creation.
+
+### 8.3 Verify Files
+
+This area supports:
+
+- Individual file verification.
+- Verification of selected registered files.
+- Verification of all registered files.
+- Basic live progress.
+- Verification result summaries.
+- File-by-file results.
+
+### 8.4 History
+
+This area provides access to previous verification operations and their recorded results.
+
+The initial version should make it possible to review earlier operations without overwriting their historical results.
+
+### 8.5 Registered-File List
+
+The registered-file list should display:
+
+- File name.
+- Original registered path.
+- File size.
+- Registration date.
+- Current known integrity status.
+
+Where applicable, the list should also communicate when the file was last successfully verified.
+
+A separate individual-file details view is not required initially.
+
+Underlying registration and verification history must still be preserved.
+
+### 8.6 Settings
+
+The application must provide a dedicated Settings area for basic application preferences.
+
+Everyday settings should be straightforward to understand.
+
+The initial settings may include:
+
+- Default folder-discovery behavior.
+- Whether hidden files should be included during folder discovery, disabled by default.
+- Other essential everyday preferences.
+
+Advanced configuration is deferred.
+
+### 8.7 Notifications
+
+The initial version should provide simple in-app notifications for important events, including:
+
+- Registration outcomes.
+- Verification completion.
+- Important file-status changes.
+- Errors.
+- Interrupted operations.
+- Recovery events.
+
+Windows desktop notifications are deferred.
+
+Notifications must never imply that an operation succeeded before its completion is established.
+
+### 8.8 Operation Log
+
+The application must maintain a basic chronological operation log that persists between sessions.
+
+The log should include timestamps and descriptive entries for important events, including:
+
+- Registration operations.
+- Verification operations.
+- Individual file outcomes.
+- Errors.
+- Interruptions.
+- Recovery events.
+
+The operation log is separate from verification History.
+
+Advanced filtering, exporting, and log-cleanup controls are deferred.
+
+## 9. Application Startup and Shutdown
+
+### 9.1 Startup
+
+The application must always open on the Dashboard.
+
+During startup, it should:
+
+- Load locally stored registered-file records.
+- Load trusted integrity baselines.
+- Load the latest known file statuses.
+- Display information about the most recent verification operation.
+
+Startup must not automatically verify files.
+
+It must not recalculate or replace trusted baselines.
+
+Previously recorded MATCH statuses must not be presented as proof that files have been freshly verified during the current session.
+
+If stored application data cannot be loaded safely, the application must report the problem rather than silently modifying or discarding existing data.
+
+### 9.2 Controlled Shutdown
+
+Users must be able to request application shutdown during active operations.
+
+The application should stop active work at a safe checkpoint and preserve safely committed work.
+
+If no safe checkpoint is available, the application must explain the situation and allow the user to continue the operation or attempt safe cancellation.
+
+It must not force an unsafe shutdown that risks corrupting local application data.
+
+### 9.3 Basic Crash Recovery
+
+The application must provide basic protection against interrupted operations caused by crashes or unexpected shutdowns.
+
+On the next launch, it should:
+
+- Detect incomplete operations where possible.
+- Preserve safely committed work.
+- Avoid duplicate or inconsistent records.
+- Report incomplete operations.
+- Allow the user to start a new operation.
+
+Automatic resumption of interrupted operations is deferred.
+
+## 10. Local Data Storage
+
+The initial application must store its required data locally.
+
+Locally stored information includes:
+
+- Registered-file records.
+- Trusted SHA-256 baselines.
+- Verification history.
+- Application settings.
+- Persistent operation logs.
+
+The data must remain available between application sessions.
+
+Normal application operation must not depend on an internet connection, online account, or cloud service.
+
+The database technology, schema, exact storage architecture, storage paths, and path-normalization rules are deferred until implementation design.
+
+Reliable local storage and protection of existing records take priority.
+
+The application should use safe data-writing practices to reduce the risk of accidental loss or corruption of its own stored data.
+
+Backup and restoration functionality are deferred from the initial version.
+
+## 11. Technical Direction
+
+The initial technical direction is:
+
+- Operating system: Windows.
+- Programming language: Python.
+- Desktop interface: PySide6 as the preferred candidate, subject to technical validation.
+- Integrity algorithm: SHA-256.
+- Version control: Local Git repository.
+- Testing: Automated tests wherever practical, using synthetic files and disposable test environments.
+
+These are initial technical preferences, not a complete architectural specification.
+
+Detailed implementation decisions should be made when the relevant development work requires them.
+
+## 12. Dependencies and Environment
+
+Dependencies should be kept to a minimum.
+
+The Python standard library should be preferred wherever practical.
+
+Any proposed external dependency should have a clear technical purpose and justification.
+
+Introducing or installing dependencies requires explicit user approval.
+
+Development tools must not independently install, remove, or modify dependencies or make consequential changes to the development environment without authorization.
+
+## 13. Testing and Verification of Implementation
+
+Automated tests should be written wherever practical.
+
+Manual testing should supplement automated tests when appropriate.
+
+Testing must use synthetic files, temporary directories, disposable databases, and deliberately constructed test scenarios.
+
+The user's actual music library and production data must never be used for development or testing.
+
+Claude may select and run additional relevant tests within an approved task, provided they respect all established safety requirements.
+
+Claude may investigate and fix test failures within the approved task scope.
+
+Relevant tests must be rerun after corrections.
+
+Testing reports must accurately describe:
+
+- Tests actually executed.
+- Their actual results.
+- Any unresolved failures.
+- Testing limitations.
+- Functionality that could not reasonably be automated.
+
+Tests must never be reported as passing unless they were actually executed and passed.
+
+## 14. Development and Growth Strategy
+
+Hash-Helper will be developed through small, independently reviewable increments.
+
+The project should begin with its essential file-integrity workflow and expand only when additional functionality has a clear purpose.
+
+Development should prioritize:
+
+- Correctness.
+- Safety.
+- Reliability.
+- Understandable behavior.
+- Maintainable implementation.
+- Appropriate automated testing.
+
+Avoid unnecessary complexity, speculative features, and premature architectural decisions.
+
+Potential future functionality may be considered as the project develops.
+
+Future possibilities are not automatically part of the initial implementation scope.
+
+Previous project specifications and decisions may be consulted as historical reference material, but they do not automatically impose requirements on the new implementation.
+
+### 14.1 Deferred Functionality
+
+The following functionality is outside the initial implementation scope unless explicitly approved later:
+
+- Trusted-baseline replacement.
+- Duplicate-content detection and grouping.
+- Automatic file-relocation detection and path updates.
+- Registered-file removal and archival management.
+- Scheduled or automatic verification.
+- Automatic resumption of interrupted operations.
+- Advanced filtering and sorting.
+- Advanced analytics and charts.
+- Verification report exports.
+- Advanced operation-log filtering and exports.
+- Windows desktop notifications.
+- Advanced settings and configuration.
+- Backup and restoration management.
+- Database architecture beyond what is necessary for the initial implementation.
+- Online update checking and update management.
+- Windows installer and portable distribution packaging.
+
+Deferring a feature does not prohibit discussing or planning it later. It simply means the feature must not be assumed to be part of the approved initial implementation.
+
+## 15. Updates and Distribution
+
+The initial version must display its installed application version.
+
+Internet update checking, downloading, and installation are not required.
+
+Update management is deferred.
+
+Windows packaging and distribution decisions are also deferred until the application reaches an appropriate level of stability.
+
+No particular installer or portable-package model is currently mandated.
+
+## 16. Project Authority and Decision-Making
+
+The user is the project owner and final decision-maker.
+
+Claude Code Pro with Sonnet is the primary implementation environment.
+
+ChatGPT may assist with planning, requirements clarification, implementation review, and continuity.
+
+Claude may make routine technical and implementation decisions independently within the scope of an explicitly approved task.
+
+Explicit user approval is required before material changes to:
+
+- Project scope.
+- Architecture.
+- Dependencies.
+- Safety requirements.
+- Established project requirements.
+- Other consequential decisions outside existing authorization.
+
+Claude must not independently approve its own work or advance to another development task without authorization.
+
+If instructions conflict, appear inconsistent, or remain ambiguous, Claude must stop and ask the user for clarification rather than guessing or selecting an interpretation independently.
+
+Development approval, Git procedures, and documentation-maintenance rules are established in DEVELOPMENT_WORKFLOW.md.
