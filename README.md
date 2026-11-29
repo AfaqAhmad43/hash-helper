@@ -8,9 +8,32 @@ It supports general file-integrity management, with particular emphasis on audio
 
 ## Project Status
 
-This repository contains the initial project foundation and development guidance.
+Early development. Only the first slice is implemented.
 
-Application implementation has not yet begun.
+**Implemented (Slice 1 — single-file SHA-256 hashing):**
+
+- Select one file with the native file dialog.
+- Calculate its SHA-256 digest (standard-library `hashlib`, read in chunks, with progress and cancel).
+- Display the file name, location, size, last-modified time, and the full digest.
+- Copy the digest to the clipboard.
+- Cancellation, missing or inaccessible files, folders, read errors, and files that appear to change while being read (size, modification time, or file identity) are reported without crashing. Change detection is best effort: a modification that leaves the timestamp unchanged cannot be detected.
+
+This slice is informational only. It does not register files, create trusted baselines, verify anything, or store any data. The files selected are only ever opened read-only.
+
+**Not yet implemented:** file registration, folder discovery, trusted baselines, verification, verification history, the Dashboard/History/Settings areas, local storage, and everything else described in `docs/PROJECT_FOUNDATION.md`.
+
+## Running and Testing
+
+Requires CPython 3.13 and PySide6 6.12 (`pip install "PySide6==6.12.*"`) in a virtual environment. Tests additionally require `pytest`.
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install "PySide6==6.12.*" pytest
+.\.venv\Scripts\python.exe run_hash_helper.py
+.\.venv\Scripts\python.exe -m pytest
+```
+
+Tests use only synthetic files in temporary directories, and the GUI tests run on Qt's offscreen platform.
 
 ## Project Documents
 
