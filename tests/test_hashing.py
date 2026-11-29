@@ -338,3 +338,128 @@ def test_path_removed_is_detected(tmp_path):
 def test_real_file_identity_is_stable(tmp_path):
     path = make_file(tmp_path, "same.bin", b"abc")
     assert not hashing._path_refers_elsewhere(path, os.stat(path))
+
+
+# -- failure reasons (used by verification to tell MISSING from INACCESSIBLE) --------------
+
+
+def reason_of(fn):
+    with pytest.raises(HashingError) as info:
+        fn()
+    return info.value.reason
+
+
+def test_reason_missing(tmp_path):
+    assert reason_of(lambda: hash_file(tmp_path / "nope.bin")) == hashing.REASON_MISSING
+
+
+def test_reason_not_a_file(tmp_path):
+    assert reason_of(lambda: hash_file(tmp_path)) == hashing.REASON_NOT_A_FILE
+
+
+def test_reason_inaccessible(tmp_path, monkeypatch):
+    path = make_file(tmp_path, "locked.bin", b"abc")
+    monkeypatch.setattr(hashing, "open", lambda *a, **k: (_ for _ in ()).throw(PermissionError(13, "denied")), raising=False)
+    assert reason_of(lambda: hash_file(path)) == hashing.REASON_INACCESSIBLE
+
+
+def test_reason_read_error(tmp_path, monkeypatch):
+    path = make_file(tmp_path, "bad.bin", b"abc")
+    monkeypatch.setattr(hashing, "open", lambda *a, **k: (_ for _ in ()).throw(OSError(5, "I/O error")), raising=False)
+    assert reason_of(lambda: hash_file(path)) == hashing.REASON_READ_ERROR
+
+
+def test_reason_changed(tmp_path):
+    path = make_old_file(tmp_path, "c.bin", b"a" * 3000)
+
+    def edit(done, total, fired=[]):
+        if done == 1000 and not fired:
+            fired.append(1)
+            overwrite_in_place(path, 0, b"ZZ")
+
+    assert reason_of(lambda: hash_file(path, chunk_size=1000, progress_callback=edit)) == hashing.REASON_CHANGED
+
+
+# -- Windows-specific failure classification (real OS errors, not mocks) -------------------
+
+windows_only = pytest.mark.skipif(os.name != "nt", reason="Windows-specific behaviour")
+
+
+def test_reasons_are_distinct():
+    reasons = {
+        hashing.REASON_MISSING,
+        hashing.REASON_INACCESSIBLE,
+        hashing.REASON_READ_ERROR,
+        hashing.REASON_NOT_A_FILE,
+        hashing.REASON_CHANGED,
+    }
+    assert len(reasons) == 5
+
+
+def test_missing_folder_above_file_is_missing(tmp_path):
+    assert reason_of(lambda: hash_file(tmp_path / "gone_dir" / "f.bin")) == hashing.REASON_MISSING
+
+
+def test_file_used_as_folder_is_missing(tmp_path):
+    f = make_file(tmp_path, "f.bin", b"abc")
+    assert reason_of(lambda: hash_file(f / "child.bin")) == hashing.REASON_MISSING
+
+
+@windows_only
+def test_unavailable_drive_is_not_reported_as_missing():
+    import string
+
+    free = [c for c in reversed(string.ascii_uppercase) if not os.path.exists(f"{c}:\\")]
+    if not free:
+        pytest.skip("no unused drive letter")
+    # The location cannot be checked, so the file is NOT "confirmed missing".
+    assert reason_of(lambda: hash_file(f"{free[0]}:\\folder\\f.bin")) == hashing.REASON_READ_ERROR
+
+
+@windows_only
+def test_over_long_path_is_not_reported_as_missing(tmp_path):
+    long_path = tmp_path / ("a" * 300) / "f.bin"
+    assert reason_of(lambda: hash_file(long_path)) == hashing.REASON_READ_ERROR
+
+
+@windows_only
+def test_invalid_file_name_is_a_read_error(tmp_path):
+    assert reason_of(lambda: hash_file(tmp_path / "bad|name")) == hashing.REASON_READ_ERROR
+
+
+@windows_only
+def test_real_sharing_violation_is_inaccessible(tmp_path):
+    import ctypes
+
+    path = make_file(tmp_path, "locked.bin", b"abc")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    # Another handle on the test's own file, opened with no sharing allowed.
+    handle = kernel32.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x80, None)
+    assert handle not in (None, ctypes.c_void_p(-1).value)
+    try:
+        assert reason_of(lambda: hash_file(path)) == hashing.REASON_INACCESSIBLE
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+    assert hash_file(path).sha256 == ABC  # readable again once the lock is gone
+
+
+@windows_only
+def test_real_locked_region_midway_is_inaccessible(tmp_path):
+    import msvcrt
+
+    path = make_file(tmp_path, "region.bin", b"a" * 5000)
+    fd = os.open(path, os.O_RDWR)
+    try:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 100)  # byte-range lock held by another handle
+        assert reason_of(lambda: hash_file(path)) == hashing.REASON_INACCESSIBLE
+    finally:
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 100)
+        os.close(fd)
+
+
+def test_error_messages_and_default_reason_keep_slice_1_behaviour(tmp_path):
+    with pytest.raises(HashingError, match="File not found"):
+        hash_file(tmp_path / "nope.bin")
+    assert HashingError("plain message").reason == hashing.REASON_READ_ERROR  # old one-argument form
+    assert str(HashingError("plain message")) == "plain message"

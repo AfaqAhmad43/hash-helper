@@ -390,3 +390,360 @@ def test_no_baseline_without_authorization_from_hash_button(app, window, abc_fil
     window.calculate_hash()
     wait_until_idle(app, window)
     assert row_counts(db_path) == (0, 0)
+
+
+# -- Slice 3: verification against the trusted baseline ------------------------------------
+
+
+def db_dump(db_path):
+    conn = sqlite3.connect(db_path)
+    try:
+        return (
+            conn.execute("SELECT * FROM registered_files ORDER BY id").fetchall(),
+            conn.execute("SELECT * FROM baselines ORDER BY id").fetchall(),
+        )
+    finally:
+        conn.close()
+
+
+def register(app, window, path, monkeypatch):
+    authorize(monkeypatch, True)
+    window.select_path(str(path))
+    window.register_selected()
+    wait_until_idle(app, window)
+    assert "Registered." in window._status.text()
+
+
+def verify(app, window, path):
+    assert window.select_path(str(path))
+    window.verify_selected()
+    wait_until_idle(app, window)
+
+
+def integrity(window):
+    return window._values["Integrity status"].text()
+
+
+def test_unregistered_file_cannot_be_verified(app, window, abc_file, db_path):
+    window.select_path(str(abc_file))
+    window.verify_selected()
+    assert window._thread is None  # nothing was hashed
+    assert "not registered" in window._status.text()
+    assert integrity(window) == "—"
+    assert row_counts(db_path) == (0, 0)  # and verification did not register it
+
+
+def test_verify_match(app, window, abc_file, store, db_path, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    before, changes = db_dump(db_path), store._conn.total_changes
+    verify(app, window, abc_file)
+    assert integrity(window).startswith("MATCH")
+    assert window._status.text().startswith("MATCH:")
+    assert window._digest.text() == ABC
+    assert window._values["Baseline SHA-256"].text() == ABC
+    assert "not saved" in window._status.text()
+    assert db_dump(db_path) == before  # nothing written
+    assert store._conn.total_changes == changes
+
+
+def test_verify_changed_keeps_original_baseline(app, window, abc_file, store, db_path, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    abc_file.write_bytes(b"abd")  # the test's own synthetic file: same size, different content
+    verify(app, window, abc_file)
+    assert integrity(window).startswith("CHANGED")
+    assert window._status.text().startswith("CHANGED:")
+    assert "does not show corruption" in window._status.text()
+    assert window._values["Baseline SHA-256"].text() == ABC
+    assert window._digest.text() != ABC and len(window._digest.text()) == 64
+    assert db_dump(db_path) == before
+    assert store.get_by_path(abc_file).baseline_sha256 == ABC
+
+
+def test_changed_then_restored_matches_again(app, window, abc_file, db_path, monkeypatch):
+    """Proves the baseline is never replaced by a CHANGED result."""
+    register(app, window, abc_file, monkeypatch)
+    abc_file.write_bytes(b"something else entirely")
+    verify(app, window, abc_file)
+    assert integrity(window).startswith("CHANGED")
+    assert "Size at registration: 3 bytes" in window._status.text()
+    abc_file.write_bytes(b"abc")
+    verify(app, window, abc_file)
+    assert integrity(window).startswith("MATCH")
+
+
+def test_verify_never_reports_a_result_before_comparison(app, window, abc_file, db_path, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    window.select_path(str(abc_file))
+    window.verify_selected()
+    app.processEvents()
+    assert window._thread is not None
+    assert integrity(window) == "Verifying…"
+    assert "MATCH" not in window._status.text() and "CHANGED" not in window._status.text()
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert integrity(window) == "—"
+    assert "No verification result" in window._status.text()
+
+
+def test_missing_file_is_reported_and_records_preserved(app, window, abc_file, db_path, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    window.select_path(str(abc_file))
+    abc_file.unlink()  # the file vanishes after it was selected (the test's own file)
+    window.verify_selected()
+    wait_until_idle(app, window)
+    assert integrity(window).startswith("MISSING")
+    assert "record and trusted baseline have been kept" in window._status.text()
+    assert db_dump(db_path) == before
+
+
+@pytest.mark.parametrize("reason", ["inaccessible", "read_error"])
+def test_unreadable_file_is_inaccessible_and_records_preserved(app, window, abc_file, db_path, monkeypatch, reason):
+    register(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    monkeypatch.setattr(
+        main_window, "hash_file", lambda *a, **k: (_ for _ in ()).throw(HashingError("Access denied: abc.txt", reason))
+    )
+    verify(app, window, abc_file)
+    assert integrity(window).startswith("INACCESSIBLE")
+    assert "could not be read" in window._status.text()
+    assert "MATCH:" not in window._status.text() and "CHANGED:" not in window._status.text()
+    assert db_dump(db_path) == before
+
+
+def test_file_changing_during_hashing_gives_no_result(app, window, abc_file, db_path, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    monkeypatch.setattr(
+        main_window,
+        "hash_file",
+        lambda *a, **k: (_ for _ in ()).throw(HashingError("The file changed while it was being read, so no hash was produced.", "changed")),
+    )
+    verify(app, window, abc_file)
+    assert integrity(window) == "—"
+    assert "could not be completed" in window._status.text()
+    assert "No MATCH or CHANGED result" in window._status.text()
+    assert window._digest.text() == ""
+    assert db_dump(db_path) == before
+
+
+def test_unexpected_error_during_verification_gives_no_result(app, window, abc_file, db_path, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    monkeypatch.setattr(main_window, "hash_file", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("surprise")))
+    verify(app, window, abc_file)
+    assert integrity(window) == "—"
+    assert "could not be completed" in window._status.text()
+    assert window._select_button.isEnabled()
+
+
+def test_cancelled_verification_leaves_everything_untouched(app, window, abc_file, db_path, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    window.select_path(str(abc_file))
+    window.verify_selected()
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert "Cancelled" in window._status.text()
+    assert db_dump(db_path) == before
+
+
+def test_closing_during_verification_discards_the_result(app, abc_file, db_path, monkeypatch):
+    authorize(monkeypatch, True)
+    store = Store.open(db_path)
+    w = MainWindow(store=store)
+    w.select_path(str(abc_file))
+    w.register_selected()
+    wait_until_idle(app, w)
+    before = db_dump(db_path)
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    w.select_path(str(abc_file))
+    w.verify_selected()
+    w.close()
+    for _ in range(50):
+        app.processEvents()
+        time.sleep(0.002)
+    store.close()
+    assert db_dump(db_path) == before
+
+
+def test_verify_finds_the_record_through_a_path_variant(app, window, abc_file, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    verify(app, window, str(abc_file).replace("\\", "/"))  # as the Qt file dialog spells it
+    assert integrity(window).startswith("MATCH")
+
+
+def test_registered_file_without_baseline_is_not_verified_or_baselined(app, window, abc_file, store, db_path):
+    store._conn.execute(
+        "INSERT INTO registered_files (path, path_key, file_name, size_bytes, registered_at) "
+        "VALUES (?, ?, 'abc.txt', 3, '2026-01-01T00:00:00+00:00')",
+        (str(abc_file), os.path.normcase(os.path.normpath(os.path.abspath(abc_file)))),
+    )
+    window.select_path(str(abc_file))
+    window.verify_selected()
+    assert window._thread is None  # not hashed
+    assert "no trusted baseline" in window._status.text()
+    assert integrity(window) == "UNVERIFIED"
+    assert row_counts(db_path) == (1, 0)  # verification did not create a baseline
+
+
+def test_verification_does_not_modify_the_file(app, window, tmp_path, db_path, monkeypatch):
+    path = tmp_path / "keep" / "track.bin"
+    path.parent.mkdir()
+    path.write_bytes(os.urandom(30_000))
+    os.chmod(path, 0o444)
+    try:
+        register(app, window, path, monkeypatch)
+        snapshot = (path.read_bytes(), os.stat(path).st_mtime_ns, os.stat(path).st_mode, sorted(os.listdir(path.parent)))
+        verify(app, window, path)
+        assert integrity(window).startswith("MATCH")
+        assert snapshot == (path.read_bytes(), os.stat(path).st_mtime_ns, os.stat(path).st_mode, sorted(os.listdir(path.parent)))
+    finally:
+        os.chmod(path, 0o666)
+
+
+def test_verify_unavailable_without_storage(app, plain_window, abc_file):
+    plain_window.select_path(str(abc_file))
+    assert not plain_window._verify_button.isEnabled()
+    plain_window.verify_selected()  # a direct call must also be refused
+    assert plain_window._thread is None
+    assert "unavailable" in plain_window._status.text()
+
+
+def test_verify_button_needs_a_selection_and_is_disabled_while_busy(app, window, abc_file, monkeypatch):
+    assert not window._verify_button.isEnabled()
+    window.select_path(str(abc_file))
+    assert window._verify_button.isEnabled()
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    window.calculate_hash()
+    assert not window._verify_button.isEnabled()
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+
+
+def test_storage_read_failure_during_verification_is_reported(app, window, abc_file, store, monkeypatch):
+    window.select_path(str(abc_file))
+
+    def boom(path):
+        raise StorageError("database is locked")
+
+    monkeypatch.setattr(store, "get_by_path", boom)
+    window.verify_selected()
+    assert window._thread is None
+    assert "Verification failed: database is locked" in window._status.text()
+
+
+# -- Slice 3 final review: result lifecycle and read-only guarantee ---------------------------
+
+
+def test_new_hash_after_verification_does_not_keep_a_stale_match(app, window, abc_file, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    verify(app, window, abc_file)
+    assert integrity(window).startswith("MATCH")
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    window.calculate_hash()
+    app.processEvents()
+    assert integrity(window) == "—" and window._values["Baseline SHA-256"].text() == "—"
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert integrity(window) == "—"
+
+
+def test_second_verification_clears_the_previous_result_while_running(app, window, abc_file, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    abc_file.write_bytes(b"abd")
+    verify(app, window, abc_file)
+    assert integrity(window).startswith("CHANGED")
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    window.verify_selected()
+    app.processEvents()
+    assert integrity(window) == "Verifying…"
+    assert "CHANGED" not in window._status.text() and "MATCH" not in window._status.text()
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert integrity(window) == "—"
+    assert "CHANGED" not in window._status.text()
+
+
+def test_error_after_a_previous_result_leaves_no_stale_status(app, window, abc_file, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    verify(app, window, abc_file)
+    assert integrity(window).startswith("MATCH")
+    monkeypatch.setattr(
+        main_window, "hash_file", lambda *a, **k: (_ for _ in ()).throw(HashingError("changed", "changed"))
+    )
+    window.verify_selected()
+    wait_until_idle(app, window)
+    assert integrity(window) == "—"
+    assert "MATCH" not in window._status.text().replace("No MATCH or CHANGED", "")
+
+
+def test_selecting_another_file_clears_every_result_field(app, window, tmp_path, abc_file, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    verify(app, window, abc_file)
+    other = tmp_path / "other.txt"
+    other.write_bytes(b"zzz")
+    window.select_path(str(other))
+    assert integrity(window) == "—"
+    assert window._values["Baseline SHA-256"].text() == "—"
+    assert window._values["Registration"].text() == "—"
+    assert window._digest.text() == ""
+    window.select_path(str(tmp_path / "missing.bin"))  # a failed selection clears them too
+    assert integrity(window) == "—" and window._digest.text() == ""
+
+
+def test_file_details_describe_the_file_at_verification_time(app, window, abc_file, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    window.select_path(str(abc_file))
+    assert window._values["Size"].text() == "3 bytes"
+    abc_file.write_bytes(b"a much longer replacement")  # edited after it was selected
+    window.verify_selected()
+    wait_until_idle(app, window)
+    assert integrity(window).startswith("CHANGED")
+    assert window._values["Size"].text().startswith("25 bytes")
+
+
+def test_verification_row_carries_a_timestamp_not_a_vague_claim(app, window, abc_file, monkeypatch):
+    import re
+
+    register(app, window, abc_file, monkeypatch)
+    verify(app, window, abc_file)
+    assert re.fullmatch(r"MATCH \(verified \d{4}-\d\d-\d\d \d\d:\d\d:\d\d; not stored\)", integrity(window))
+
+
+def test_already_registered_message_does_not_overwrite_a_verification_result(app, window, abc_file, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    verify(app, window, abc_file)
+    window.register_selected()
+    assert "already registered" in window._status.text()
+    assert integrity(window).startswith("MATCH")  # still the real, timestamped result
+
+
+def test_verification_attempts_no_database_write_at_all(app, window, abc_file, store, monkeypatch):
+    """Deny every write at the SQLite level; a verification must not even try one."""
+    register(app, window, abc_file, monkeypatch)
+    attempts = []
+    write_actions = {
+        sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_ALTER_TABLE,
+        sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_PRAGMA,
+        sqlite3.SQLITE_TRANSACTION,
+    }
+
+    def authorizer(action, *args):
+        if action in write_actions:
+            attempts.append((action, args))
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    store._conn.set_authorizer(authorizer)
+    try:
+        verify(app, window, abc_file)
+        abc_file.write_bytes(b"abd")
+        verify(app, window, abc_file)
+        assert integrity(window).startswith("CHANGED")
+    finally:
+        store._conn.set_authorizer(None)
+    assert attempts == []

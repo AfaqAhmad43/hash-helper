@@ -22,8 +22,21 @@ ProgressCallback = Callable[[int, int], None]
 CancelCheck = Callable[[], bool]
 
 
+# Why hashing failed (HashingError.reason), so callers can tell apart a file that
+# is gone from one that cannot be read, without parsing messages.
+REASON_MISSING = "missing"
+REASON_INACCESSIBLE = "inaccessible"  # access denied
+REASON_READ_ERROR = "read_error"  # other I/O failure
+REASON_NOT_A_FILE = "not_a_file"
+REASON_CHANGED = "changed"  # appeared to change while being read
+
+
 class HashingError(Exception):
     """The file could not be hashed reliably. ``str(error)`` is user-readable."""
+
+    def __init__(self, message: str, reason: str = REASON_READ_ERROR) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 class HashingCancelled(Exception):
@@ -63,12 +76,12 @@ def hash_file(
 
     file_path = Path(path)
     if file_path.is_dir():
-        raise HashingError(f"Not a file (it is a folder): {file_path}")
+        raise HashingError(f"Not a file (it is a folder): {file_path}", REASON_NOT_A_FILE)
     try:
         with open(file_path, "rb") as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode):
-                raise HashingError(f"Not a regular file: {file_path}")
+                raise HashingError(f"Not a regular file: {file_path}", REASON_NOT_A_FILE)
             expected_size = info.st_size
 
             digest = hashlib.sha256()
@@ -94,16 +107,25 @@ def hash_file(
                 or _path_refers_elsewhere(file_path, info)
             ):
                 raise HashingError(
-                    "The file changed while it was being read, so no hash was produced."
+                    "The file changed while it was being read, so no hash was produced.",
+                    REASON_CHANGED,
                 )
     except HashingError:
         raise
     except FileNotFoundError:
-        raise HashingError(f"File not found: {file_path}") from None
+        if _confirmed_absent(file_path):
+            raise HashingError(f"File not found: {file_path}", REASON_MISSING) from None
+        raise HashingError(
+            f"Could not reach {file_path}: its drive or network location may be unavailable, "
+            "or the path may be too long",
+            REASON_READ_ERROR,
+        ) from None
     except PermissionError:
-        raise HashingError(f"Access denied: {file_path}") from None
+        raise HashingError(f"Access denied: {file_path}", REASON_INACCESSIBLE) from None
     except OSError as exc:
-        raise HashingError(f"Could not read {file_path}: {exc.strerror or exc}") from exc
+        raise HashingError(
+            f"Could not read {file_path}: {exc.strerror or exc}", REASON_READ_ERROR
+        ) from exc
 
     return HashResult(path=file_path, size=bytes_read, sha256=digest.hexdigest())
 
@@ -117,3 +139,22 @@ def _path_refers_elsewhere(path: Path, opened: os.stat_result) -> bool:
     if opened.st_ino and current.st_ino:  # identity is not available everywhere
         return (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
     return False
+
+
+_MAX_PATH = 260
+
+
+def _confirmed_absent(path: Path) -> bool:
+    """Is a FileNotFoundError really "the file is not there"?
+
+    On Windows, open() reports an offline drive, an unreachable network share
+    and an over-long path with the same FileNotFoundError as a deleted file.
+    The file counts as confirmed missing only if its drive or share root is
+    reachable and the path is short enough to have been checked.
+    """
+    absolute = os.path.abspath(path)
+    if len(absolute) >= _MAX_PATH:
+        return False
+    anchor = Path(absolute).anchor
+    return not anchor or os.path.exists(anchor)
+

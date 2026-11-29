@@ -1,9 +1,12 @@
-"""Qt Widgets interface: hash a file, or register it with an initial baseline.
+"""Qt Widgets interface: hash a file, register it with a baseline, or verify it.
 
 * "Calculate SHA-256" is informational only: nothing is registered or stored.
 * "Register and Create Baseline…" asks for explicit authorization, then hashes
   the file and records it together with its trusted baseline in one atomic
   step. A baseline is never created without that authorization.
+* "Verify Against Baseline" hashes a registered file and compares the digest
+  with its stored baseline. It only reads the database, never writes to it,
+  and its result is shown but not stored.
 
 Selected files are only ever opened read-only.
 """
@@ -32,9 +35,24 @@ from PySide6.QtWidgets import (
 
 from . import __version__
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
-from .storage import AlreadyRegisteredError, StorageError, Store
+from .storage import AlreadyRegisteredError, RegisteredFile, StorageError, Store
+from .verification import CHANGED, can_verify, compare_with_baseline, failure_result
 
-_INFO_ROWS = ("File name", "Location", "Size", "Last modified", "Registration", "Integrity status")
+_INFO_ROWS = (
+    "File name",
+    "Location",
+    "Size",
+    "Last modified",
+    "Registration",
+    "Baseline SHA-256",
+    "Integrity status",
+)
+
+_MODE_HASH, _MODE_REGISTER, _MODE_VERIFY = "hash", "register", "verify"
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def format_size(size: int) -> str:
@@ -54,7 +72,7 @@ class HashWorker(QObject):
 
     progress = Signal(int, int)  # bytes_read, total_bytes
     succeeded = Signal(object)  # HashResult
-    failed = Signal(str)  # user-readable message
+    failed = Signal(str, str)  # user-readable message, HashingError.reason
     cancelled = Signal()
 
     def __init__(self, path: str) -> None:
@@ -77,9 +95,9 @@ class HashWorker(QObject):
         except HashingCancelled:
             self.cancelled.emit()
         except HashingError as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(str(exc), exc.reason)
         except Exception as exc:  # never let a worker error crash the app
-            self.failed.emit(f"Unexpected error: {exc}")
+            self.failed.emit(f"Unexpected error: {exc}", "unexpected")
         else:
             self.succeeded.emit(result)
 
@@ -93,7 +111,8 @@ class MainWindow(QMainWindow):
         self._store = store
         self._storage_problem = storage_problem
         self._selected_path: str | None = None
-        self._registering = False
+        self._mode = _MODE_HASH
+        self._verify_record: RegisteredFile | None = None
         self._closing = False
         self._thread: QThread | None = None
         self._worker: HashWorker | None = None
@@ -104,11 +123,19 @@ class MainWindow(QMainWindow):
         self._hash_button.clicked.connect(self.calculate_hash)
         self._register_button = QPushButton("Register and Create Baseline…")
         self._register_button.clicked.connect(self.register_selected)
+        self._verify_button = QPushButton("Verify Against Baseline")
+        self._verify_button.clicked.connect(self.verify_selected)
         self._cancel_button = QPushButton("Cancel")
         self._cancel_button.clicked.connect(self._cancel_hashing)
 
         buttons = QHBoxLayout()
-        for button in (self._select_button, self._hash_button, self._register_button, self._cancel_button):
+        for button in (
+            self._select_button,
+            self._hash_button,
+            self._register_button,
+            self._verify_button,
+            self._cancel_button,
+        ):
             buttons.addWidget(button)
         buttons.addStretch(1)
 
@@ -186,13 +213,42 @@ class MainWindow(QMainWindow):
         ok = self._show_file_info(path)
         if ok:
             self._selected_path = path
-            self._status.setText("Review the file, then calculate its hash or register it.")
+            self._status.setText("Review the file, then calculate its hash, register it, or verify it.")
         self._update_buttons()
         return ok
 
     def calculate_hash(self) -> None:
         """Informational hash only; nothing is registered or stored."""
-        self._start(registering=False)
+        self._start(_MODE_HASH)
+
+    def verify_selected(self) -> None:
+        """Hash a registered file and compare it with its trusted baseline (read-only)."""
+        if self._thread is not None or self._selected_path is None:
+            return
+        if self._store is None:
+            self._status.setText("Verification is unavailable: local storage could not be opened.")
+            return
+        try:
+            record = self._store.get_by_path(self._selected_path)
+        except StorageError as exc:
+            self._status.setText(f"Verification failed: {exc}")
+            return
+        if record is None:
+            self._status.setText(
+                "This file is not registered, so it cannot be verified. Registering it, and "
+                "creating its trusted baseline, is a separate step that needs your authorization."
+            )
+            return
+        if not can_verify(record):
+            self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
+            self._values["Integrity status"].setText(record.status)
+            self._status.setText(
+                "This file has no trusted baseline, so it cannot be verified. "
+                "Meaningful verification needs an explicitly authorized baseline."
+            )
+            return
+        self._verify_record = record
+        self._start(_MODE_VERIFY)
 
     def register_selected(self) -> None:
         """Ask for explicit authorization, then hash and register with a baseline."""
@@ -208,7 +264,6 @@ class MainWindow(QMainWindow):
             return
         if existing is not None:
             self._values["Registration"].setText(f"Already registered on {existing.registered_at} (UTC)")
-            self._values["Integrity status"].setText(existing.status)
             self._status.setText(
                 "This file is already registered. Its record and baseline were not changed."
             )
@@ -216,7 +271,7 @@ class MainWindow(QMainWindow):
         if not self._confirm_registration(self._selected_path):
             self._status.setText("Registration cancelled. Nothing was recorded.")
             return
-        self._start(registering=True)
+        self._start(_MODE_REGISTER)
 
     def _confirm_registration(self, path: str) -> bool:
         """Explicit authorization for registration AND initial baseline creation."""
@@ -250,12 +305,22 @@ class MainWindow(QMainWindow):
 
     # -- background hashing ----------------------------------------------------
 
-    def _start(self, *, registering: bool) -> None:
+    def _start(self, mode: str) -> None:
         if self._thread is not None or self._selected_path is None:
             return
-        self._registering = registering
+        self._mode = mode
+        # Every operation starts from a clean slate: a result from an earlier
+        # operation (e.g. MATCH) must never be shown next to a new one.
         self._digest.clear()
         self._progress.setValue(0)
+        self._values["Baseline SHA-256"].setText("—")
+        self._values["Integrity status"].setText("—")
+        self._refresh_file_info()
+        if mode == _MODE_VERIFY and self._verify_record is not None:
+            record = self._verify_record
+            self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
+            self._values["Baseline SHA-256"].setText(record.baseline_sha256 or "—")
+            self._values["Integrity status"].setText("Verifying…")
         self._worker = HashWorker(self._selected_path)
         self._thread = QThread(self)
         self._worker.moveToThread(self._thread)
@@ -265,7 +330,10 @@ class MainWindow(QMainWindow):
         self._worker.failed.connect(self._on_failed)
         self._worker.cancelled.connect(self._on_cancelled)
         self._status.setText(
-            "Calculating the baseline hash…" if registering else "Calculating SHA-256…"
+            {
+                _MODE_REGISTER: "Calculating the baseline hash…",
+                _MODE_VERIFY: "Calculating the current hash to compare with the baseline…",
+            }.get(mode, "Calculating SHA-256…")
         )
         self._progress.setVisible(True)
         self._thread.start()
@@ -277,17 +345,33 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_succeeded(self, result: HashResult) -> None:
-        registering = self._registering
+        mode = self._mode
         self._finish_worker()
         if self._closing:  # window closed mid-operation: record nothing
             return
         self._digest.setText(result.sha256)
-        if not registering:
+        if mode == _MODE_VERIFY:
+            self._finish_verification(result)
+        elif mode == _MODE_REGISTER:
+            self._persist_registration(result)
+        else:
             self._status.setText("Done. This hash was not stored or registered.")
-            self._update_buttons()
-            return
-        self._persist_registration(result)
         self._update_buttons()
+
+    def _finish_verification(self, result: HashResult) -> None:
+        record, self._verify_record = self._verify_record, None
+        if record is None:  # cannot happen: verification always has its record
+            self._status.setText("Verification could not be completed. No result was produced.")
+            return
+        outcome = compare_with_baseline(record, result)  # the only source of MATCH / CHANGED
+        self._values["Integrity status"].setText(f"{outcome.status} (verified {_now()}; not stored)")
+        message = f"{outcome.status}: {outcome.detail}"
+        if outcome.status == CHANGED:
+            message += (
+                f" Size at registration: {format_size(outcome.baseline_size)}; "
+                f"size now: {format_size(outcome.current_size or 0)}."
+            )
+        self._status.setText(message + " This result was not saved.")
 
     def _persist_registration(self, result: HashResult) -> None:
         if self._store is None:  # cannot happen: registration requires storage
@@ -303,6 +387,7 @@ class MainWindow(QMainWindow):
             self._status.setText(f"Registration failed: {exc}")
         else:
             self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
+            self._values["Baseline SHA-256"].setText(record.baseline_sha256 or "—")
             self._values["Integrity status"].setText(
                 f"{record.status} — baseline recorded; not yet verified against it"
             )
@@ -311,28 +396,45 @@ class MainWindow(QMainWindow):
                 "The file has not been verified yet, so its status is UNVERIFIED."
             )
 
-    @Slot(str)
-    def _on_failed(self, message: str) -> None:
-        registering = self._registering
+    @Slot(str, str)
+    def _on_failed(self, message: str, reason: str) -> None:
+        mode = self._mode
+        record, self._verify_record = self._verify_record, None
         self._finish_worker()
         if self._closing:
             return
-        if registering:
+        if mode == _MODE_REGISTER:
             self._status.setText(f"Registration failed: {message} Nothing was recorded.")
+        elif mode == _MODE_VERIFY:
+            outcome = failure_result(record, HashingError(message, reason)) if record else None
+            if outcome is not None:
+                self._values["Integrity status"].setText(f"{outcome.status} (checked {_now()}; not stored)")
+                self._status.setText(f"{outcome.status}: {outcome.detail} This result was not saved.")
+            else:
+                self._values["Integrity status"].setText("—")
+                self._status.setText(
+                    f"Verification could not be completed: {message} "
+                    "No MATCH or CHANGED result was produced, and the trusted baseline is unchanged."
+                )
         else:
             self._status.setText(f"Could not hash the file: {message}")
         self._update_buttons()
 
     @Slot()
     def _on_cancelled(self) -> None:
-        registering = self._registering
+        mode = self._mode
+        self._verify_record = None
         self._finish_worker()
         if self._closing:
             return
-        self._status.setText(
-            "Cancelled. No hash was produced."
-            + (" Nothing was recorded." if registering else "")
-        )
+        if mode == _MODE_VERIFY:
+            self._values["Integrity status"].setText("—")
+            self._status.setText("Cancelled. No verification result was produced.")
+        else:
+            self._status.setText(
+                "Cancelled. No hash was produced."
+                + (" Nothing was recorded." if mode == _MODE_REGISTER else "")
+            )
         self._update_buttons()
 
     # -- helpers ---------------------------------------------------------------
@@ -351,6 +453,20 @@ class MainWindow(QMainWindow):
         self._values["Last modified"].setText(modified)
         return True
 
+    def _refresh_file_info(self) -> None:
+        """Re-read size and modification time so they describe the file as it is now."""
+        try:
+            info = os.stat(self._selected_path) if self._selected_path else None
+        except OSError:
+            info = None
+        if info is None:
+            self._values["Size"].setText("—")
+            self._values["Last modified"].setText("—")
+            return
+        self._values["Size"].setText(format_size(info.st_size))
+        modified = datetime.fromtimestamp(info.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        self._values["Last modified"].setText(modified)
+
     def _clear_result(self) -> None:
         for value in self._values.values():
             value.setText("—")
@@ -363,6 +479,7 @@ class MainWindow(QMainWindow):
         self._select_button.setEnabled(not busy)
         self._hash_button.setEnabled(has_file and not busy)
         self._register_button.setEnabled(has_file and not busy and self._store is not None)
+        self._verify_button.setEnabled(has_file and not busy and self._store is not None)
         self._cancel_button.setEnabled(busy)
         self._copy_button.setEnabled(bool(self._digest.text()) and not busy)
         self._progress.setVisible(busy)
