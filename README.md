@@ -8,9 +8,45 @@ It supports general file-integrity management, with particular emphasis on audio
 
 ## Project Status
 
-This repository contains the initial project foundation and development guidance.
+Early development. Slices 1 to 3 are implemented.
 
-Application implementation has not yet begun.
+**Implemented:**
+
+- Select one file with the native file dialog and review its name, location, size, and modification time. Nothing is hashed or stored at this point.
+- **Calculate SHA-256** (informational only): standard-library `hashlib`, read in chunks, with progress and cancel. The digest can be copied to the clipboard. Nothing is registered or stored.
+- **Register and Create Baseline…**: after an explicit authorization prompt (which defaults to Cancel), the file is hashed and recorded together with its initial SHA-256 baseline in a single atomic database transaction. Afterwards the file's status is shown as **UNVERIFIED**: a baseline exists, but the file has not yet been verified against it.
+- A file that is already registered is never re-registered, and its baseline is never replaced. A failed, cancelled, or interrupted registration records nothing.
+- **Verify Against Baseline**: for a file that is registered and has a trusted baseline, the file is hashed and compared with the stored baseline, and the result is shown with both hashes and an explanation:
+  - **MATCH**: the current SHA-256 equals the baseline.
+  - **CHANGED**: it differs. The original baseline is kept; a difference alone does not show corruption or tampering.
+  - **MISSING**: the file is confirmed absent from its registered location (its drive or share is reachable). **INACCESSIBLE**: it could not be read: access denied, locked by another program, an unreachable drive or network share, a path that is too long, or another read error. In both cases the record and baseline are kept.
+  - A file that is not registered, or has no baseline, cannot be verified and is not hashed. A file that changes while being read, or an unexpected error, gives no result at all (never a guessed MATCH).
+  - Verification only reads the database. It never creates, replaces, or updates a baseline, and **its result is not saved** (verification history is not implemented yet).
+- Cancellation, missing or inaccessible files, folders, read errors, and files that appear to change while being read (size, modification time, or file identity) are reported without crashing. Change detection is best effort: a modification that leaves the timestamp unchanged cannot be detected.
+
+Selected files are only ever opened read-only. Registering or verifying a file never modifies it.
+
+**Local storage (approved decisions):**
+
+- SQLite via Python's standard library, in `%LOCALAPPDATA%\Hash-Helper\hash_helper.db`. Set `HASH_HELPER_DATA_DIR` to use a different folder (the automated tests always do).
+- A file's identity is its selected path, normalized as `os.path.normcase(os.path.normpath(os.path.abspath(path)))`. Symbolic links are not resolved.
+- A registration and its initial baseline are saved in one transaction, so nothing partial is ever stored. Baselines are append-only: the database rejects updating or deleting a baseline, or deleting a registered-file record, and allows only one initial baseline per file. Baseline replacement is not supported in this version.
+- The database records its schema version (currently 2) and is checked against the expected structure and protections on every start. If it is corrupt, not a Hash-Helper database, has an older unsupported schema (including the unreleased development schema, version 1), or comes from a newer version, Hash-Helper reports the problem, disables registration, and leaves the file untouched. There is no automatic migration, reset, or deletion.
+
+**Not yet implemented:** registration without a baseline, folder discovery, batch registration, bulk verification, verification history, a list of registered files, the Dashboard/History/Settings areas, the operation log, and everything else described in `docs/PROJECT_FOUNDATION.md`.
+
+## Running and Testing
+
+Requires CPython 3.13 and PySide6 6.12 (`pip install "PySide6==6.12.*"`) in a virtual environment. Tests additionally require `pytest`.
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install "PySide6==6.12.*" pytest
+.\.venv\Scripts\python.exe run_hash_helper.py
+.\.venv\Scripts\python.exe -m pytest
+```
+
+Tests use only synthetic files and disposable databases in temporary directories, and the GUI tests run on Qt's offscreen platform.
 
 ## Project Documents
 

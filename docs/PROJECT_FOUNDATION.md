@@ -536,7 +536,18 @@ The data must remain available between application sessions.
 
 Normal application operation must not depend on an internet connection, online account, or cloud service.
 
-The database technology, schema, exact storage architecture, storage paths, and path-normalization rules are deferred until implementation design.
+### 10.1 Approved Storage Decisions
+
+The following decisions were made during implementation design and are approved for the initial architecture:
+
+- **Database technology:** SQLite, accessed through Python's standard-library `sqlite3` module. No additional dependency is required.
+- **Location:** `%LOCALAPPDATA%\Hash-Helper\hash_helper.db`, a per-user location outside the repository and outside any registered file's location. The `HASH_HELPER_DATA_DIR` environment variable overrides the data folder, so testing can use isolated, disposable data directories.
+- **File identity:** a registered file is identified by its selected path, normalized as `os.path.normcase(os.path.normpath(os.path.abspath(path)))`. Symbolic links and other redirections are not resolved: identity is based on the selected path, not on the path's target.
+- **Atomic registration:** a registered-file record and its initial baseline are written in a single transaction, so a failed or interrupted registration leaves no partial or invalid record.
+- **Baseline protection:** baselines are append-only. They are never updated or deleted, registered-file records are never deleted, and a file has at most one initial baseline. Baseline replacement remains unsupported in the initial version.
+- **Schema versioning and unsafe databases:** the database records its schema version. A database that is corrupt, unrecognized, or of an unsupported (older or newer) schema version is reported to the user and left unmodified. It is never migrated, reset, repaired, or replaced automatically.
+
+The schema for verification history, the operation log, and application settings, along with retention policies and any other storage architecture beyond these decisions, remains deferred until the relevant work is designed and approved.
 
 Reliable local storage and protection of existing records take priority.
 
@@ -552,6 +563,7 @@ The initial technical direction is:
 - Programming language: Python.
 - Desktop interface: PySide6 as the preferred candidate, subject to technical validation.
 - Integrity algorithm: SHA-256.
+- Local storage: SQLite through Python's standard library (see Section 10.1).
 - Version control: Local Git repository.
 - Testing: Automated tests wherever practical, using synthetic files and disposable test environments.
 

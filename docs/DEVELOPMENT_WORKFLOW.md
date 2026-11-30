@@ -142,6 +142,22 @@ Merge a feature branch into `main` only after:
 
 Do not merge automatically.
 
+### 5.3.1 Milestone Integration
+
+Merging at every completed milestone is the default workflow. A milestone is a coherent set of accepted work, typically one or more slices, that should not remain only on feature branches.
+
+At each completed milestone:
+
+1. Verify the actual state of the local and remote branches. Do not rely on earlier reports of branch positions.
+2. Open a pull request from the feature branch into `main`, or reuse the existing one. The pull request must include every commit that is not yet on the remote `main`.
+3. Review the complete pull-request diff for scope, safety, regression risks, tests, and documentation. Run the full test suite from the source branch and check whether the merge is conflict-free.
+4. Present the review, test results, and merge plan to the user.
+5. Merge only after the user separately and explicitly authorizes the merge. Opening or reviewing a pull request is not merge approval.
+
+The default merge strategy is a merge commit, which preserves each slice's commits and their hashes. Do not squash or rebase-merge unless the user approves it. Never resolve conflicts by rewriting history.
+
+After an approved merge, update the local `main` with a fast-forward-only pull, rerun the full test suite on `main`, and then follow Section 5.4 for branch cleanup.
+
 ### 5.4 Branch Cleanup
 
 After a successful merge, Claude may recommend deleting the merged feature branch.
