@@ -1,0 +1,455 @@
+"""Verification History tab: a strictly READ-ONLY view of the persisted verification runs.
+
+* The view only calls read methods of the Store (``list_verification_runs``, ``verification_run_detail``
+  and ``verification_overview``). It never writes, repairs, deletes, hashes, or looks at a file.
+* It shows what was RECORDED at the time. Nothing is recalculated from current file contents or current
+  baselines, and nothing here is the files' current status (that is the Registered files list, and even
+  that is only the latest stored result).
+* A run with no end record is shown as "No completion recorded": the application cannot tell whether it
+  stopped unexpectedly or is still being worked on (for example by another instance), so it never says
+  "crashed" or "interrupted". The one exception is a run that THIS window knows it is running right now.
+* A target without a saved result is never given an invented outcome.
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QBrush, QColor
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .file_list import HISTORICAL_TOOLTIP, format_utc
+from .storage import (
+    ATTEMPT_ABORTED,
+    ATTEMPT_CANCELLED,
+    ATTEMPT_NO_COMPLETION,
+    END_ABORTED,
+    END_CANCELLED,
+    END_COMPLETED,
+    OUTCOME_CHANGED,
+    OUTCOME_INACCESSIBLE,
+    OUTCOME_INCOMPLETE,
+    OUTCOME_MATCH,
+    OUTCOME_MISSING,
+    REASON_RESULT_NOT_SAVED,
+    REASON_RESULT_UNCONFIRMED,
+    SCOPE_MULTI_FILE,
+    SCOPE_SINGLE_FILE,
+    FileHistory,
+    RunDetailRow,
+    RunOverview,
+    StorageError,
+    Store,
+)
+
+PAGE_SIZE = 200
+
+BANNER = (
+    "This view shows what was recorded at the time. It does not show the files' current state, and it is not "
+    "the status in the Registered files list. Nothing here is recalculated, and viewing it changes nothing."
+)
+NO_HISTORY = "No verification has been recorded yet."
+NO_STORAGE = "Verification history is unavailable because local storage could not be opened."
+
+STATE_NO_COMPLETION = "No completion recorded"
+STATE_IN_PROGRESS = "In progress (this window)"
+NO_COMPLETION_TIP = (
+    "A verification was started and no completion was recorded. The application cannot tell whether it stopped "
+    "unexpectedly or whether another instance of Hash-Helper is still working on it."
+)
+
+RUN_HEADERS = ("Started (UTC)", "Scope", "State", "Files", "Saved results", "Breakdown", "Without result", "Ended (UTC)")
+DETAIL_HEADERS = (
+    "File name",
+    "Registered path",
+    "Recorded outcome",
+    "Checked (UTC)",
+    "Baseline checked",
+    "Recorded current hash",
+    "Standing",
+    "Detail",
+)
+
+_NEUTRAL = "#5d6d7e"
+_AMBER = "#b9770e"
+_RED = "#c0392b"
+_OUTCOME_COLORS = {
+    OUTCOME_MATCH: _NEUTRAL,  # history is never drawn in a reassuring colour
+    OUTCOME_CHANGED: _RED,
+    OUTCOME_MISSING: _AMBER,
+    OUTCOME_INACCESSIBLE: _AMBER,
+    OUTCOME_INCOMPLETE: _AMBER,
+}
+_BREAKDOWN_ORDER = (
+    (OUTCOME_MATCH, "MATCH"),
+    (OUTCOME_CHANGED, "CHANGED"),
+    (OUTCOME_MISSING, "MISSING"),
+    (OUTCOME_INACCESSIBLE, "INACCESSIBLE"),
+    (OUTCOME_INCOMPLETE, "could not be completed"),
+)
+_ORIGIN_WORDS = {"initial_registration": "at registration", "explicit_later_creation": "created later"}
+
+
+# -- pure formatting (no Qt, no database) ---------------------------------------------------------------------------------
+
+
+def scope_text(scope: str) -> str:
+    return {SCOPE_SINGLE_FILE: "Single file", SCOPE_MULTI_FILE: "Multiple files"}.get(scope, scope)
+
+
+def state_text(run: RunOverview, active_run_id: int | None = None) -> str:
+    if run.state == END_COMPLETED:
+        return "Completed"
+    if run.state == END_CANCELLED:
+        return "Cancelled"
+    if run.state == END_ABORTED:
+        return "Aborted"
+    return STATE_IN_PROGRESS if run.run_id == active_run_id else STATE_NO_COMPLETION
+
+
+def reason_text(reason: str | None) -> str:
+    """The recorded end reason in words (unknown reasons are shown as recorded, never hidden)."""
+    if not reason:
+        return ""
+    return {
+        REASON_RESULT_NOT_SAVED: "a result could not be saved",
+        REASON_RESULT_UNCONFIRMED: "a result could not be saved, and the database could not be read back to check",
+        "no_remaining_targets": "no target was left to process",
+    }.get(reason, reason)
+
+
+def breakdown_text(counts: dict) -> str:
+    """Only the outcomes that occur, e.g. ``2 MATCH, 1 CHANGED``; an em dash when no result was saved."""
+    parts = [f"{counts[key]} {label}" for key, label in _BREAKDOWN_ORDER if counts.get(key)]
+    return ", ".join(parts) if parts else "—"
+
+
+def run_summary(run: RunOverview, active_run_id: int | None = None) -> str:
+    """One honest paragraph about the selected run."""
+    head = f"Run #{run.run_id}: {scope_text(run.scope).lower()}, started {format_utc(run.started_at)} UTC. "
+    files = f"{run.targets} file{'s' if run.targets != 1 else ''} targeted, {run.saved} with a saved result"
+    if run.without_result:
+        files += f", {run.without_result} without a result"
+    files += ". "
+    if run.state == END_COMPLETED:
+        tail = (
+            "Completed: the application finished processing the run and recorded its outcome. A result of "
+            "“could not be completed” is a recorded result, not a verification."
+        )
+    elif run.state == END_CANCELLED:
+        tail = "Cancelled: the run was cancelled (or the window was closed). Targets without a result were not processed."
+    elif run.state == END_ABORTED:
+        why = reason_text(run.end_reason)
+        tail = "Aborted: the application stopped the run" + (f" because {why}" if why else "") + ". Targets without a result were not processed."
+    elif run.run_id == active_run_id:
+        tail = "In progress in this window: results are saved one file at a time as they are known."
+    else:
+        tail = f"{STATE_NO_COMPLETION}. {NO_COMPLETION_TIP}"
+    return head + files + tail
+
+
+def attempt_label(history: FileHistory) -> str:
+    return {
+        OUTCOME_INCOMPLETE: "could not be completed",
+        ATTEMPT_CANCELLED: "cancelled",
+        ATTEMPT_ABORTED: "aborted",
+        ATTEMPT_NO_COMPLETION: "no completion recorded",
+    }.get(history.attempt_state, history.attempt_state)
+
+
+def outcome_text(row: RunDetailRow, run: RunOverview, active_run_id: int | None = None) -> str:
+    """The RECORDED outcome; for a target with no saved result, an explicit statement of that, never an outcome."""
+    if row.result is not None:
+        if row.result.outcome == OUTCOME_INCOMPLETE:
+            return "Could not be completed (not a definitive result)"
+        return row.result.outcome
+    if run.state == END_CANCELLED:
+        return "No result: not processed (run cancelled)"
+    if run.state == END_ABORTED:
+        return "No result: not processed (run aborted)"
+    if run.run_id == active_run_id:
+        return "No result yet (run in progress)"
+    return "No result recorded"
+
+
+def standing_text(row: RunDetailRow, run_id: int, history: FileHistory | None) -> str:
+    """Where this recorded result stands against the file's newest attempt and newest definitive result."""
+    result = row.result
+    definitive = result is not None and result.definitive
+    newest_definitive_is_this = (
+        definitive and history is not None and history.definitive is not None and history.definitive.id == result.id
+    )
+    if history is None or history.attempt_run_id <= run_id:  # nothing newer: this run holds the latest attempt
+        if result is None:
+            return "Latest attempt (no result)"
+        if not definitive:
+            return "Latest attempt (not a definitive result)"
+        if newest_definitive_is_this or history is None:
+            return "Latest attempt and latest definitive verification"
+        return "Latest attempt; a newer definitive result exists"
+    base = f"Superseded by a newer attempt (run #{history.attempt_run_id}: {attempt_label(history)})"
+    if definitive:
+        return base + (
+            "; still the latest definitive verification" if newest_definitive_is_this else "; a newer definitive result exists"
+        )
+    return base
+
+
+def short_hash(digest: str | None) -> str:
+    return f"{digest[:12]}…" if digest else "—"
+
+
+# -- tables ------------------------------------------------------------------------------------------------------------------
+
+
+def _read_only_table(headers: tuple[str, ...]) -> QTableWidget:
+    table = QTableWidget(0, len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.verticalHeader().setVisible(False)
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)  # nothing here can be edited
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    table.setAlternatingRowColors(True)
+    table.setWordWrap(False)
+    table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    return table
+
+
+def _item(text: str, color: str | None = None, tip: str | None = None, bold: bool = False) -> QTableWidgetItem:
+    item = QTableWidgetItem(text)
+    if color:
+        item.setForeground(QBrush(QColor(color)))
+    if tip:
+        item.setToolTip(tip)
+    if bold:
+        font = item.font()
+        font.setBold(True)
+        item.setFont(font)
+    return item
+
+
+class VerificationHistoryView(QGroupBox):
+    """The tab: runs (newest first) above, the selected run's targets below. Read-only."""
+
+    run_selected = Signal(object)  # RunOverview | None
+
+    def __init__(self, store: Store | None = None, parent: QWidget | None = None) -> None:
+        super().__init__("Verification history", parent)
+        self._store = store
+        self._runs: list[RunOverview] = []
+        self._active_run_id: int | None = None
+        self._more_available = False
+
+        self._banner = QLabel(BANNER)
+        self._banner.setWordWrap(True)
+        self._banner.setStyleSheet("color: gray;")
+        self._placeholder = QLabel()
+        self._placeholder.setWordWrap(True)
+        self._runs_table = _read_only_table(RUN_HEADERS)
+        self._runs_table.setMinimumHeight(110)
+        self._runs_table.itemSelectionChanged.connect(self._on_run_selected)
+        self._summary = QLabel()
+        self._summary.setWordWrap(True)
+        self._detail_table = _read_only_table(DETAIL_HEADERS)
+        self._detail_table.setMinimumHeight(110)
+        self._refresh_button = QPushButton("Refresh History")
+        self._refresh_button.setToolTip("Reads the history again. It never changes anything.")
+        self._refresh_button.clicked.connect(self.refresh)
+        self._older_button = QPushButton("Load Older Runs")
+        self._older_button.clicked.connect(self.load_older)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self._refresh_button)
+        buttons.addWidget(self._older_button)
+        buttons.addStretch(1)
+
+        lower = QWidget()
+        lower_layout = QVBoxLayout(lower)
+        lower_layout.setContentsMargins(0, 0, 0, 0)
+        lower_layout.addWidget(self._summary)
+        lower_layout.addWidget(self._detail_table, 1)
+        self._splitter = QSplitter(Qt.Orientation.Vertical)
+        self._splitter.addWidget(self._runs_table)
+        self._splitter.addWidget(lower)
+        self._splitter.setStretchFactor(0, 1)
+        self._splitter.setStretchFactor(1, 2)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._banner)
+        layout.addWidget(self._placeholder)
+        layout.addWidget(self._splitter, 1)
+        layout.addLayout(buttons)
+        self._show_empty(NO_STORAGE if store is None else NO_HISTORY)
+        self._update_buttons()
+
+    # -- public ---------------------------------------------------------------------------------------------------------
+
+    def set_active_run(self, run_id: int | None) -> None:
+        """The run THIS window is running right now (its end record does not exist yet, and that is expected)."""
+        if run_id == self._active_run_id:
+            return
+        self._active_run_id = run_id
+        self._render_runs()
+
+    def refresh(self) -> None:
+        """Read the history again (the first page, or as many runs as are already shown), keeping the selection."""
+        if self._store is None:
+            self._show_empty(NO_STORAGE)
+            return
+        selected = self.selected_run_id()
+        try:
+            wanted = max(PAGE_SIZE, len(self._runs))
+            runs = self._store.list_verification_runs(wanted)
+        except StorageError as exc:
+            self._show_empty(f"The verification history could not be loaded: {exc}")
+            return
+        self._runs = runs
+        self._more_available = len(runs) == wanted  # a full page: there may be older runs
+        self._render_runs(select=selected)
+
+    def load_older(self) -> None:
+        if self._store is None or not self._runs:
+            return
+        try:
+            older = self._store.list_verification_runs(PAGE_SIZE, before_id=self._runs[-1].run_id)
+        except StorageError as exc:
+            self._summary.setText(f"The older runs could not be loaded: {exc}")
+            return
+        self._runs = self._runs + older
+        self._more_available = len(older) == PAGE_SIZE
+        self._render_runs(select=self.selected_run_id())
+
+    def selected_run_id(self) -> int | None:
+        row = self._selected_row()
+        return self._runs[row].run_id if row is not None and row < len(self._runs) else None
+
+    def selected_run(self) -> RunOverview | None:
+        row = self._selected_row()
+        return self._runs[row] if row is not None and row < len(self._runs) else None
+
+    def cell_text(self, table: QTableWidget, row: int, column: int) -> str:
+        item = table.item(row, column)
+        return item.text() if item else ""
+
+    def run_text(self, row: int, column: int) -> str:
+        return self.cell_text(self._runs_table, row, column)
+
+    def detail_text(self, row: int, column: int) -> str:
+        return self.cell_text(self._detail_table, row, column)
+
+    # -- rendering ------------------------------------------------------------------------------------------------------
+
+    def _selected_row(self) -> int | None:
+        rows = self._runs_table.selectionModel().selectedRows() if self._runs_table.selectionModel() else []
+        return rows[0].row() if rows else None
+
+    def _show_empty(self, message: str) -> None:
+        self._runs = []
+        self._more_available = False
+        self._placeholder.setText(message)
+        self._placeholder.setVisible(True)
+        self._splitter.setVisible(False)
+        self._runs_table.setRowCount(0)
+        self._detail_table.setRowCount(0)
+        self._summary.clear()
+        self._update_buttons()
+
+    def _render_runs(self, select: int | None = None) -> None:
+        if not self._runs:
+            self._show_empty(NO_STORAGE if self._store is None else NO_HISTORY)
+            return
+        self._placeholder.setVisible(False)
+        self._splitter.setVisible(True)
+        table = self._runs_table
+        table.blockSignals(True)
+        table.setRowCount(len(self._runs))
+        for row, run in enumerate(self._runs):
+            state = state_text(run, self._active_run_id)
+            tip = NO_COMPLETION_TIP if state == STATE_NO_COMPLETION else None
+            if run.state == END_ABORTED and reason_text(run.end_reason):
+                tip = f"Aborted because {reason_text(run.end_reason)}."
+            color = _AMBER if state in (STATE_NO_COMPLETION, "Aborted") else _NEUTRAL
+            values = (
+                (format_utc(run.started_at), None, None),
+                (scope_text(run.scope), None, None),
+                (state, color, tip),
+                (str(run.targets), None, None),
+                (str(run.saved), None, None),
+                (breakdown_text(run.counts), None, None),
+                (str(run.without_result), _AMBER if run.without_result else None, None),
+                (format_utc(run.ended_at) if run.ended_at else "—", None, None),
+            )
+            for column, (text, col, tooltip) in enumerate(values):
+                table.setItem(row, column, _item(text, col, tooltip, bold=column == 2))
+        table.blockSignals(False)
+        if select is not None:
+            for row, run in enumerate(self._runs):
+                if run.run_id == select:
+                    table.selectRow(row)
+                    break
+        if self._selected_row() is None:
+            self._detail_table.setRowCount(0)
+            self._summary.setText("Select a run to see its files and their recorded results.")
+        else:
+            self._render_detail()
+        self._update_buttons()
+
+    def _on_run_selected(self) -> None:
+        self._render_detail()
+        self.run_selected.emit(self.selected_run())
+
+    def _render_detail(self) -> None:
+        run = self.selected_run()
+        table = self._detail_table
+        if run is None:
+            table.setRowCount(0)
+            self._summary.setText("Select a run to see its files and their recorded results.")
+            return
+        self._summary.setText(run_summary(run, self._active_run_id))
+        try:
+            rows = self._store.verification_run_detail(run.run_id) if self._store else []
+            histories = self._store.verification_overview([r.file_id for r in rows]) if self._store else {}
+        except StorageError as exc:
+            table.setRowCount(0)
+            self._summary.setText(f"The details of run #{run.run_id} could not be loaded: {exc}")
+            return
+        table.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            result = row.result
+            outcome_color = _OUTCOME_COLORS.get(result.outcome, _NEUTRAL) if result else _AMBER
+            detail = (result.detail or "") if result else ""
+            if result and result.reason:
+                detail = f"{detail} (reason: {result.reason})".strip()
+            standing = standing_text(row, run.run_id, histories.get(row.file_id))
+            baseline = (
+                f"{short_hash(row.baseline_sha256)} ({_ORIGIN_WORDS.get(row.baseline_origin, row.baseline_origin)}, "
+                f"{format_utc(row.baseline_created_at)} UTC)"
+            )
+            cells = (
+                _item(row.file_name),
+                _item(row.path, tip=f"{row.path}\nThe file's current registered path; the history stores only which file it was."),
+                _item(outcome_text(row, run, self._active_run_id), outcome_color, HISTORICAL_TOOLTIP if result else None, bold=True),
+                _item(format_utc(result.checked_at) if result else "—"),
+                _item(baseline, tip=f"Baseline recorded for this run: {row.baseline_sha256} ({row.baseline_size:,} bytes)"),
+                _item(short_hash(result.current_sha256) if result else "—",
+                      tip=result.current_sha256 if result and result.current_sha256 else None),
+                _item(standing, tip=standing),
+                _item(detail or "—", tip=detail or None),
+            )
+            for column, item in enumerate(cells):
+                table.setItem(index, column, item)
+
+    def _update_buttons(self) -> None:
+        self._refresh_button.setEnabled(self._store is not None)
+        self._older_button.setEnabled(self._store is not None and self._more_available)

@@ -337,10 +337,12 @@ Elapsed time and estimated completion time are not required in the initial versi
 If a verification operation is interrupted:
 
 - Safely recorded results must be preserved.
-- The operation must be marked INTERRUPTED.
+- The operation must be recorded as ended whenever the application knows how it ended (CANCELLED, or ABORTED when the application knew it stopped without completing), and marked INTERRUPTED only when interruption can be reliably established. A run that has been started and has no end record is reported as NO COMPLETION RECORDED and left unclassified: the application cannot tell whether it crashed, was killed, or is still being worked on (for example by another instance), and it must not guess.
 - Partial verification history must be retained.
 - Unprocessed files must not be marked as successfully verified.
 - The user must be able to initiate a new verification operation.
+
+The four terms are distinct. CANCELLED: the user cancelled, or the window was closed, and that was recorded. ABORTED: the application knew the run stopped without completing, and recorded it. NO COMPLETION RECORDED: a started run with no end record, shown neutrally. INTERRUPTED: reserved for a run whose interruption can be established; the single-file verification history does not yet have a reliable way to establish it, so it never produces INTERRUPTED. "Completed" means the application finished processing the run and recorded its outcome; it does not mean every file received a definitive verification result.
 
 Automatic resumption of interrupted verification operations is deferred.
 
@@ -412,6 +414,8 @@ This area supports:
 This area provides access to previous verification operations and their recorded results.
 
 The initial version should make it possible to review earlier operations without overwriting their historical results.
+
+The History area is a read-only tab in the main window. It lists verification runs newest first with their scope, state (completed, cancelled, aborted, or no completion recorded), target count, and outcome counts, and shows the selected run's targets with their recorded outcomes, check times, recorded baseline, and details. A target without a saved result is shown as having none. It shows what was recorded at the time, never a recalculation, distinguishes the latest verification attempt from the latest definitive verification, and marks a result superseded by a newer attempt. Viewing the history never creates, changes, or deletes any record.
 
 ### 8.5 Registered-File List
 
@@ -512,7 +516,7 @@ The application must provide basic protection against interrupted operations cau
 
 On the next launch, it should:
 
-- Detect incomplete operations where possible.
+- Detect incomplete operations where possible. For verification, this means reporting runs that have no end record as NO COMPLETION RECORDED, without startup writes and without guessing that they were interrupted (see Section 7.5).
 - Preserve safely committed work.
 - Avoid duplicate or inconsistent records.
 - Report incomplete operations.
@@ -546,9 +550,11 @@ The following decisions were made during implementation design and are approved 
 - **Atomic registration:** a registered-file record and its initial baseline are written in a single transaction, so a failed or interrupted registration leaves no partial or invalid record.
 - **Baseline protection:** baselines are append-only. They are never updated or deleted, registered-file records are never deleted, and a file has at most one initial baseline. Baseline replacement remains unsupported in the initial version. Each baseline records its origin: `initial_registration` (created as part of the original authorized registration) or `explicit_later_creation` (created afterwards for an existing registration through a separate, explicitly authorized action).
 - **Deferred initial baseline:** the initial baseline may be created at registration or later, for a registration that has none, always with explicit authorization and only after the file has been completely and reliably hashed. The later baseline is added to the existing registration in a single transaction; the registration record is unchanged, and an existing baseline is never replaced.
-- **Schema versioning and migration:** the database records its schema version (currently 3, which added the `explicit_later_creation` origin). A supported older schema (version 2) is migrated only by a defined migration that runs in a single transaction, keeps every existing record unchanged (including each baseline's hash, timestamp, and origin), preserves the append-only protections, and leaves the database untouched if it fails or is interrupted. A new database is created directly at the current version. A database that is corrupt, unrecognized, structurally unexpected, or of any other unsupported (older or newer) version is reported to the user and left unmodified. A database is never reset, repaired, recreated, or replaced automatically.
+- **Schema versioning and migration:** the database records its schema version (currently 4: version 3 added the `explicit_later_creation` origin, and version 4 added the verification history). A supported older schema (version 2 or 3) is migrated only by defined migrations, one version at a time, each that runs in a single transaction, keeps every existing record unchanged (including each baseline's hash, timestamp, and origin), preserves the append-only protections, and leaves the database untouched if it fails or is interrupted. A new database is created directly at the current version. A database that is corrupt, unrecognized, structurally unexpected, or of any other unsupported (older or newer) version is reported to the user and left unmodified. A database is never reset, repaired, recreated, or replaced automatically.
 
-The schema for verification history, the operation log, and application settings, along with retention policies and any other storage architecture beyond these decisions, remains deferred until the relevant work is designed and approved.
+- **Verification history:** insert-only, like baselines (the database rejects updating or deleting any history row). Four tables: runs, run targets, results, and run ends. Insert-only also holds under SQLite's REPLACE conflict resolution (which deletes a conflicting row without firing delete triggers): every key that could conflict is refused by an explicit insert trigger, and baselines and registered-file records are protected the same way against replacement (registration records are not otherwise made immutable). Each run's targets, the registered file and the exact baseline being checked, are recorded before any hashing, and composite foreign keys guarantee that a target's baseline belongs to the same registered file and that a result belongs to its run, file and baseline. A run end is written once and is final; a run with targets and no end record is a valid, recoverable state, never corruption. A MATCH or CHANGED result is accepted only if it agrees with the baseline that was checked. For each file, the latest verification attempt, the latest recorded result, and the latest definitive verification (MATCH, CHANGED, MISSING or INACCESSIBLE) are distinct, and an older definitive result is never presented as the outcome of a newer attempt. A stored result is a historical record of that moment, never proof of a file's current state. Multi-file verification (Verify Selected, Verify All Registered Files) uses one `multi_file` run: only files with a trusted baseline are eligible and the rest are reported as skipped with their reason; every eligible target is recorded, with its registration and baseline re-read, before any file is read; each file's result is committed on its own, with the last result committed together with the run's `completed` end; a result that cannot be saved ends the run as ABORTED once the database has been read back to confirm what it holds. Cancellation follows one rule for single-file and multi-file verification: a cancel (or window close) that arrives before a result's transaction begins wins and discards the unsaved result; once that transaction has begun it is allowed to finish, cancellation then only prevents further files from starting, and committed results are never rolled back.
+
+The operation log, application settings, history retention and cleanup, and any other storage architecture beyond these decisions remain deferred until the relevant work is designed and approved.
 
 Reliable local storage and protection of existing records take priority.
 

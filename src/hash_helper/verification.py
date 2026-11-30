@@ -1,8 +1,9 @@
 """Compare a file's current SHA-256 with its stored trusted baseline.
 
-Verification is read-only and its result is not stored (verification history is
-a later slice). Nothing here writes to the database, creates, replaces or
-updates a baseline, or touches the file being verified.
+Nothing here writes to the database, creates, replaces or updates a baseline, or
+touches the file being verified. Recording an attempt in the verification history
+is the storage layer's job (see storage.py); this module only decides what a
+completed hash means.
 
 A result is only ever produced from a completed, reliable hash:
 ``compare_with_baseline`` is the single place that yields MATCH or CHANGED.
