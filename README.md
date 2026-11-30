@@ -8,7 +8,7 @@ It supports general file-integrity management, with particular emphasis on audio
 
 ## Project Status
 
-Early development. Slices 1 to 3 are implemented.
+Early development. Slices 1 to 4 are implemented.
 
 **Implemented:**
 
@@ -22,6 +22,10 @@ Early development. Slices 1 to 3 are implemented.
   - **MISSING**: the file is confirmed absent from its registered location (its drive or share is reachable). **INACCESSIBLE**: it could not be read: access denied, locked by another program, an unreachable drive or network share, a path that is too long, or another read error. In both cases the record and baseline are kept.
   - A file that is not registered, or has no baseline, cannot be verified and is not hashed. A file that changes while being read, or an unexpected error, gives no result at all (never a guessed MATCH).
   - Verification only reads the database. It never creates, replaces, or updates a baseline, and **its result is not saved** (verification history is not implemented yet).
+- **Registered files list**: a table of every registered file (file name, full path, registration date in UTC, status, and when the status was checked), loaded from the local database when the app starts, after each registration, and on **Refresh List**. An empty library shows a short explanation instead.
+  - Every file starts as **UNVERIFIED**. Select a row and choose **Verify Selected File** to verify it through the same verification as above; the row updates immediately with MATCH, CHANGED, MISSING, or INACCESSIBLE and the time it was checked, and the full result is shown in the panel above.
+  - These statuses exist **for the current session only**. They are kept in memory, never stored, and are not carried into a later session, so a previous result is never presented as current. A verification that ends without a result (cancelled, or an error) leaves the row as it was, with its original check time.
+  - The list is locked while an operation is running, so verifications cannot conflict. Listing and verifying only read the database.
 - Cancellation, missing or inaccessible files, folders, read errors, and files that appear to change while being read (size, modification time, or file identity) are reported without crashing. Change detection is best effort: a modification that leaves the timestamp unchanged cannot be detected.
 
 Selected files are only ever opened read-only. Registering or verifying a file never modifies it.
@@ -33,7 +37,7 @@ Selected files are only ever opened read-only. Registering or verifying a file n
 - A registration and its initial baseline are saved in one transaction, so nothing partial is ever stored. Baselines are append-only: the database rejects updating or deleting a baseline, or deleting a registered-file record, and allows only one initial baseline per file. Baseline replacement is not supported in this version.
 - The database records its schema version (currently 2) and is checked against the expected structure and protections on every start. If it is corrupt, not a Hash-Helper database, has an older unsupported schema (including the unreleased development schema, version 1), or comes from a newer version, Hash-Helper reports the problem, disables registration, and leaves the file untouched. There is no automatic migration, reset, or deletion.
 
-**Not yet implemented:** registration without a baseline, folder discovery, batch registration, bulk verification, verification history, a list of registered files, the Dashboard/History/Settings areas, the operation log, and everything else described in `docs/PROJECT_FOUNDATION.md`.
+**Not yet implemented:** registration without a baseline, folder discovery, batch registration, bulk verification, verification history, the Dashboard/History/Settings areas, the operation log, and everything else described in `docs/PROJECT_FOUNDATION.md`.
 
 ## Running and Testing
 

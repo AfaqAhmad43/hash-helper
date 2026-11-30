@@ -747,3 +747,294 @@ def test_verification_attempts_no_database_write_at_all(app, window, abc_file, s
     finally:
         store._conn.set_authorizer(None)
     assert attempts == []
+
+
+# -- Slice 4: registered-file list --------------------------------------------------------------
+
+
+def add_to_library(store, path, data=b"abc"):
+    """Register a synthetic file straight through the store (as an earlier session would have)."""
+    from hash_helper.hashing import hash_file
+
+    path.write_bytes(data)
+    return store.add_registration(hash_file(path))
+
+
+def table_rows(window):
+    t = window._list
+    return [[t.cell_text(r, c) for c in range(t.columnCount())] for r in range(t.rowCount())]
+
+
+def row_for(window, name):
+    t = window._list
+    return next(r for r in range(t.rowCount()) if t.cell_text(r, 0) == name)
+
+
+def list_verify(app, window, name):
+    window._list.selectRow(row_for(window, name))
+    window.verify_list_selection()
+    wait_until_idle(app, window)
+
+
+def test_list_is_loaded_with_every_registered_file_as_unverified(app, store, tmp_path):
+    add_to_library(store, tmp_path / "one.bin", b"abc")
+    add_to_library(store, tmp_path / "two.bin", b"hello")
+    w = MainWindow(store=store)
+    try:
+        w.show()
+        rows = table_rows(w)
+        assert [r[0] for r in rows] == ["one.bin", "two.bin"]
+        assert rows[0][1] == os.path.abspath(tmp_path / "one.bin")
+        assert all(r[3] == "UNVERIFIED" and r[4] == "—" for r in rows)
+        assert len(rows[0][2]) == 19  # YYYY-MM-DD HH:MM:SS
+        assert w._list.isVisible() and not w._list_note.isVisible()
+    finally:
+        w.close()
+
+
+def test_empty_library_is_handled_gracefully(app, window):
+    assert window._list.rowCount() == 0
+    assert not window._list.isVisible()
+    assert "No files are registered yet" in window._list_note.text() and window._list_note.isVisible()
+    assert not window._list_verify_button.isEnabled()
+    assert window._list_refresh_button.isEnabled()
+    window.verify_list_selection()  # nothing selected, nothing registered: no crash, nothing started
+    assert window._thread is None
+
+
+def test_list_without_storage_is_unavailable(app, plain_window):
+    assert not plain_window._list.isVisible()
+    assert "unavailable" in plain_window._list_note.text()
+    assert not plain_window._list_verify_button.isEnabled() and not plain_window._list_refresh_button.isEnabled()
+    plain_window.verify_list_selection()
+    assert plain_window._thread is None
+
+
+def test_verify_button_needs_a_selected_row(app, window, store, tmp_path):
+    add_to_library(store, tmp_path / "one.bin")
+    window.refresh_list()
+    assert not window._list_verify_button.isEnabled()
+    window.verify_list_selection()
+    assert "Select a registered file" in window._status.text() and window._thread is None
+    window._list.selectRow(0)
+    assert window._list_verify_button.isEnabled()
+
+
+def test_verify_from_list_match_updates_row_and_panel(app, window, store, tmp_path, db_path):
+    add_to_library(store, tmp_path / "one.bin")
+    window.refresh_list()
+    before, changes = db_dump(db_path), store._conn.total_changes
+    list_verify(app, window, "one.bin")
+    row = table_rows(window)[0]
+    assert row[3] == "MATCH" and row[4] != "—"
+    assert integrity(window).startswith("MATCH") and window._status.text().startswith("MATCH:")
+    assert window._values["File name"].text() == "one.bin"
+    assert window._digest.text() == ABC
+    assert db_dump(db_path) == before and store._conn.total_changes == changes
+
+
+def test_verify_from_list_changed_keeps_baseline(app, window, store, tmp_path, db_path):
+    add_to_library(store, tmp_path / "one.bin")
+    window.refresh_list()
+    before = db_dump(db_path)
+    (tmp_path / "one.bin").write_bytes(b"abd")  # the test's own synthetic file
+    list_verify(app, window, "one.bin")
+    assert table_rows(window)[0][3] == "CHANGED"
+    assert db_dump(db_path) == before
+    assert store.get_by_path(tmp_path / "one.bin").baseline_sha256 == ABC
+
+
+def test_verify_from_list_missing_file(app, window, store, tmp_path, db_path):
+    add_to_library(store, tmp_path / "gone.bin")
+    window.refresh_list()
+    before = db_dump(db_path)
+    (tmp_path / "gone.bin").unlink()  # already missing when verification starts
+    list_verify(app, window, "gone.bin")
+    assert table_rows(window)[0][3] == "MISSING"
+    assert "record and trusted baseline have been kept" in window._status.text()
+    assert db_dump(db_path) == before  # record and baseline preserved
+
+
+@pytest.mark.parametrize("reason", ["inaccessible", "read_error"])
+def test_verify_from_list_inaccessible_file(app, window, store, tmp_path, db_path, monkeypatch, reason):
+    add_to_library(store, tmp_path / "locked.bin")
+    window.refresh_list()
+    before = db_dump(db_path)
+    monkeypatch.setattr(
+        main_window, "hash_file", lambda *a, **k: (_ for _ in ()).throw(HashingError("Access denied", reason))
+    )
+    list_verify(app, window, "locked.bin")
+    assert table_rows(window)[0][3] == "INACCESSIBLE"
+    assert db_dump(db_path) == before
+
+
+def test_each_row_keeps_its_own_status(app, window, store, tmp_path):
+    add_to_library(store, tmp_path / "a.bin", b"abc")
+    add_to_library(store, tmp_path / "b.bin", b"hello")
+    window.refresh_list()
+    (tmp_path / "b.bin").write_bytes(b"HELLO")
+    list_verify(app, window, "a.bin")
+    list_verify(app, window, "b.bin")
+    statuses = {r[0]: r[3] for r in table_rows(window)}
+    assert statuses == {"a.bin": "MATCH", "b.bin": "CHANGED"}
+
+
+def test_error_without_a_result_does_not_invent_one(app, window, store, tmp_path, monkeypatch):
+    add_to_library(store, tmp_path / "one.bin")
+    window.refresh_list()
+    monkeypatch.setattr(
+        main_window, "hash_file", lambda *a, **k: (_ for _ in ()).throw(HashingError("changed", "changed"))
+    )
+    list_verify(app, window, "one.bin")
+    assert table_rows(window)[0][3] == "UNVERIFIED"  # no MATCH/CHANGED was ever established
+    assert "No MATCH or CHANGED result" in window._status.text()
+
+
+def test_failed_retry_keeps_the_earlier_result_with_its_timestamp(app, window, store, tmp_path, monkeypatch):
+    add_to_library(store, tmp_path / "one.bin")
+    window.refresh_list()
+    list_verify(app, window, "one.bin")
+    first = table_rows(window)[0]
+    assert first[3] == "MATCH"
+    monkeypatch.setattr(main_window, "hash_file", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    list_verify(app, window, "one.bin")
+    assert table_rows(window)[0][3:] == first[3:]  # earlier result and its time, not a fresh claim
+    assert "could not be completed" in window._status.text()
+
+
+def test_cancelling_a_list_verification_changes_nothing(app, window, store, tmp_path, db_path, monkeypatch):
+    add_to_library(store, tmp_path / "one.bin")
+    window.refresh_list()
+    before = db_dump(db_path)
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    window._list.selectRow(0)
+    window.verify_list_selection()
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert table_rows(window)[0][3] == "UNVERIFIED"
+    assert "Cancelled" in window._status.text() and integrity(window) == "—"
+    assert db_dump(db_path) == before
+
+
+def test_list_is_locked_while_an_operation_runs(app, window, store, tmp_path, monkeypatch):
+    add_to_library(store, tmp_path / "one.bin")
+    window.refresh_list()
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    window._list.selectRow(0)
+    window.verify_list_selection()
+    app.processEvents()
+    first_thread = window._thread
+    assert first_thread is not None
+    assert not window._list.isEnabled()
+    assert not window._list_verify_button.isEnabled() and not window._list_refresh_button.isEnabled()
+    window.verify_list_selection()  # a second request must not start a second operation
+    assert window._thread is first_thread
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert window._list.isEnabled() and window._list_verify_button.isEnabled()
+
+
+def test_registration_adds_and_selects_a_new_row(app, window, abc_file, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    rows = table_rows(window)
+    assert [r[0] for r in rows] == ["abc.txt"] and rows[0][3] == "UNVERIFIED"
+    assert window._list.selected_record().file_name == "abc.txt"
+    assert window._list.isVisible() and not window._list_note.isVisible()
+
+
+def test_single_file_verification_also_updates_the_list_row(app, window, abc_file, monkeypatch):
+    register(app, window, abc_file, monkeypatch)
+    verify(app, window, abc_file)  # via the top "Verify Against Baseline" path
+    assert table_rows(window)[0][3] == "MATCH"
+    abc_file.write_bytes(b"abd")
+    verify(app, window, abc_file)
+    assert table_rows(window)[0][3] == "CHANGED"
+
+
+def test_statuses_are_session_only_and_not_carried_over(app, store, tmp_path, db_path):
+    add_to_library(store, tmp_path / "one.bin")
+    first = MainWindow(store=store)
+    first.show()
+    list_verify(app, first, "one.bin")
+    assert table_rows(first)[0][3] == "MATCH"
+    first.close()
+    second = MainWindow(store=store)  # "next session": same database, new window
+    try:
+        second.show()
+        assert table_rows(second)[0][3] == "UNVERIFIED" and table_rows(second)[0][4] == "—"
+    finally:
+        second.close()
+
+
+def test_refresh_picks_up_new_records_and_keeps_session_results(app, window, store, tmp_path):
+    add_to_library(store, tmp_path / "one.bin")
+    window.refresh_list()
+    list_verify(app, window, "one.bin")
+    add_to_library(store, tmp_path / "two.bin", b"zzz")  # e.g. registered by another instance
+    window.refresh_list()
+    statuses = {r[0]: r[3] for r in table_rows(window)}
+    assert statuses == {"one.bin": "MATCH", "two.bin": "UNVERIFIED"}
+
+
+def test_list_load_failure_is_reported_without_crashing(app, window, store, monkeypatch):
+    def boom():
+        raise StorageError("database is locked")
+
+    monkeypatch.setattr(store, "list_registered", boom)
+    window.refresh_list()
+    assert "could not be loaded: database is locked" in window._list_note.text()
+
+
+def test_list_verification_attempts_no_database_write(app, window, store, tmp_path):
+    add_to_library(store, tmp_path / "one.bin")
+    window.refresh_list()
+    attempts = []
+    writes = {
+        sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_PRAGMA, sqlite3.SQLITE_TRANSACTION,
+    }
+
+    def authorizer(action, *args):
+        if action in writes:
+            attempts.append(action)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    store._conn.set_authorizer(authorizer)
+    try:
+        window.refresh_list()
+        list_verify(app, window, "one.bin")
+        assert table_rows(window)[0][3] == "MATCH"
+    finally:
+        store._conn.set_authorizer(None)
+    assert attempts == []
+
+
+def test_list_verification_does_not_modify_files(app, window, store, tmp_path):
+    path = tmp_path / "keep" / "track.bin"
+    path.parent.mkdir()
+    add_to_library(store, path, os.urandom(30_000))
+    os.chmod(path, 0o444)
+    try:
+        window.refresh_list()
+        snap = lambda: (path.read_bytes(), os.stat(path).st_mtime_ns, os.stat(path).st_mode, sorted(os.listdir(path.parent)))
+        before = snap()
+        list_verify(app, window, "track.bin")
+        assert table_rows(window)[0][3] == "MATCH" and snap() == before
+    finally:
+        os.chmod(path, 0o666)
+
+
+def test_closing_during_a_list_verification_records_nothing(app, store, tmp_path, db_path, monkeypatch):
+    add_to_library(store, tmp_path / "one.bin")
+    w = MainWindow(store=store)
+    w.show()
+    before = db_dump(db_path)
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    w._list.selectRow(0)
+    w.verify_list_selection()
+    w.close()
+    for _ in range(50):
+        app.processEvents()
+        time.sleep(0.002)
+    assert db_dump(db_path) == before

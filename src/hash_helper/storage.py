@@ -240,6 +240,14 @@ class Store:
             raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
         return _to_record(row) if row else None
 
+    def list_registered(self) -> list[RegisteredFile]:
+        """All registered files, oldest registration first. Read-only."""
+        try:
+            rows = self._conn.execute(_SELECT + " ORDER BY f.id").fetchall()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
+        return [_to_record(row) for row in rows]
+
     def add_registration(self, result: HashResult) -> RegisteredFile:
         """Record the file AND its initial baseline atomically.
 

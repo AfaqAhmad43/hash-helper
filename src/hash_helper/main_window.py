@@ -7,6 +7,10 @@
 * "Verify Against Baseline" hashes a registered file and compares the digest
   with its stored baseline. It only reads the database, never writes to it,
   and its result is shown but not stored.
+* The registered-file list shows every registered file. Its statuses start as
+  UNVERIFIED and are updated only by verification runs in this session; they
+  are kept in memory, never stored. "Verify Selected File" verifies the chosen
+  row through the same verification path as the button above.
 
 Selected files are only ever opened read-only.
 """
@@ -22,6 +26,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QFileDialog,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -34,6 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
+from .file_list import RegisteredFileTable
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
 from .storage import AlreadyRegisteredError, RegisteredFile, StorageError, Store
 from .verification import CHANGED, can_verify, compare_with_baseline, failure_result
@@ -106,7 +112,7 @@ class MainWindow(QMainWindow):
     def __init__(self, store: Store | None = None, storage_problem: str | None = None) -> None:
         super().__init__()
         self.setWindowTitle(f"Hash-Helper {__version__}")
-        self.setMinimumWidth(720)
+        self.setMinimumWidth(820)
 
         self._store = store
         self._storage_problem = storage_problem
@@ -176,6 +182,32 @@ class MainWindow(QMainWindow):
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
 
+        self._list = RegisteredFileTable()
+        self._list.setMinimumHeight(150)
+        self._list.itemSelectionChanged.connect(self._update_buttons)
+        self._list_note = QLabel()
+        self._list_note.setWordWrap(True)
+        self._list_verify_button = QPushButton("Verify Selected File")
+        self._list_verify_button.clicked.connect(self.verify_list_selection)
+        self._list_refresh_button = QPushButton("Refresh List")
+        self._list_refresh_button.clicked.connect(self.refresh_list)
+        list_buttons = QHBoxLayout()
+        list_buttons.addWidget(self._list_verify_button)
+        list_buttons.addWidget(self._list_refresh_button)
+        list_buttons.addStretch(1)
+        list_hint = QLabel(
+            "Statuses start as UNVERIFIED and change only when you verify a file in this session. "
+            "They are not saved, so a result is never carried over to a later session."
+        )
+        list_hint.setWordWrap(True)
+        list_hint.setStyleSheet("color: gray;")
+        list_box = QGroupBox("Registered files")
+        list_layout = QVBoxLayout(list_box)
+        list_layout.addWidget(self._list_note)
+        list_layout.addWidget(self._list, 1)
+        list_layout.addLayout(list_buttons)
+        list_layout.addWidget(list_hint)
+
         layout = QVBoxLayout()
         layout.addLayout(buttons)
         layout.addLayout(info)
@@ -188,13 +220,14 @@ class MainWindow(QMainWindow):
             problem.setWordWrap(True)
             problem.setStyleSheet("color: #b00020;")
             layout.addWidget(problem)
+        layout.addWidget(list_box, 1)
         layout.addWidget(note)
-        layout.addStretch(1)
 
         central = QWidget()
         central.setLayout(layout)
         self.setCentralWidget(central)
         self._update_buttons()
+        self.refresh_list()
 
     # -- actions -----------------------------------------------------------
 
@@ -204,15 +237,21 @@ class MainWindow(QMainWindow):
         if path:  # empty string means the user cancelled
             self.select_path(path)
 
-    def select_path(self, path: str) -> bool:
-        """Show the file's details for review. Nothing is hashed or stored."""
+    def select_path(self, path: str, *, allow_unavailable: bool = False) -> bool:
+        """Show the file's details for review. Nothing is hashed or stored.
+
+        ``allow_unavailable`` keeps the path selected even if it cannot be read
+        right now, so a registered file that has gone missing can still be
+        verified (and reported as MISSING).
+        """
         if self._thread is not None:
             return False  # one operation at a time
         self._clear_result()
         self._selected_path = None
         ok = self._show_file_info(path)
-        if ok:
+        if ok or allow_unavailable:
             self._selected_path = path
+        if ok:
             self._status.setText("Review the file, then calculate its hash, register it, or verify it.")
         self._update_buttons()
         return ok
@@ -249,6 +288,41 @@ class MainWindow(QMainWindow):
             return
         self._verify_record = record
         self._start(_MODE_VERIFY)
+
+    def verify_list_selection(self) -> None:
+        """Verify the file selected in the registered-file list (same path as the button above)."""
+        if self._thread is not None or self._store is None:
+            return
+        record = self._list.selected_record()
+        if record is None:
+            self._status.setText("Select a registered file in the list first.")
+            return
+        self.select_path(record.path, allow_unavailable=True)
+        self.verify_selected()
+
+    def refresh_list(self) -> None:
+        """Reload the registered files from the database (read-only)."""
+        if self._store is None:
+            self._list.setVisible(False)
+            self._list_note.setText(
+                "The registered-file list is unavailable because local storage could not be opened."
+            )
+            self._list_note.setVisible(True)
+            return
+        try:
+            records = self._store.list_registered()
+        except StorageError as exc:
+            self._list_note.setText(f"The registered-file list could not be loaded: {exc}")
+            self._list_note.setVisible(True)
+            return
+        self._list.load(records)
+        self._list.setVisible(bool(records))
+        self._list_note.setText(
+            "No files are registered yet. Select a file above and choose "
+            "“Register and Create Baseline…” to add one."
+        )
+        self._list_note.setVisible(not records)
+        self._update_buttons()
 
     def register_selected(self) -> None:
         """Ask for explicit authorization, then hash and register with a baseline."""
@@ -364,7 +438,9 @@ class MainWindow(QMainWindow):
             self._status.setText("Verification could not be completed. No result was produced.")
             return
         outcome = compare_with_baseline(record, result)  # the only source of MATCH / CHANGED
-        self._values["Integrity status"].setText(f"{outcome.status} (verified {_now()}; not stored)")
+        when = _now()
+        self._list.set_result(record.id, outcome.status, when)
+        self._values["Integrity status"].setText(f"{outcome.status} (verified {when}; not stored)")
         message = f"{outcome.status}: {outcome.detail}"
         if outcome.status == CHANGED:
             message += (
@@ -386,6 +462,8 @@ class MainWindow(QMainWindow):
             self._digest.clear()
             self._status.setText(f"Registration failed: {exc}")
         else:
+            self.refresh_list()  # show the new registration in the list
+            self._list.select_id(record.id)
             self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
             self._values["Baseline SHA-256"].setText(record.baseline_sha256 or "—")
             self._values["Integrity status"].setText(
@@ -408,7 +486,9 @@ class MainWindow(QMainWindow):
         elif mode == _MODE_VERIFY:
             outcome = failure_result(record, HashingError(message, reason)) if record else None
             if outcome is not None:
-                self._values["Integrity status"].setText(f"{outcome.status} (checked {_now()}; not stored)")
+                when = _now()
+                self._list.set_result(record.id, outcome.status, when)
+                self._values["Integrity status"].setText(f"{outcome.status} (checked {when}; not stored)")
                 self._status.setText(f"{outcome.status}: {outcome.detail} This result was not saved.")
             else:
                 self._values["Integrity status"].setText("—")
@@ -483,6 +563,12 @@ class MainWindow(QMainWindow):
         self._cancel_button.setEnabled(busy)
         self._copy_button.setEnabled(bool(self._digest.text()) and not busy)
         self._progress.setVisible(busy)
+        has_store = self._store is not None
+        self._list.setEnabled(not busy)  # no conflicting operations while one is running
+        self._list_verify_button.setEnabled(
+            has_store and not busy and self._list.selected_record() is not None
+        )
+        self._list_refresh_button.setEnabled(has_store and not busy)
 
     def _finish_worker(self) -> None:
         thread, self._thread = self._thread, None
