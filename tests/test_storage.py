@@ -366,9 +366,9 @@ CREATE TABLE baselines (
 """
 
 
-def test_current_schema_version_is_3(db_path, store):
+def test_current_schema_version_is_4(db_path, store):
     conn = sqlite3.connect(db_path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
     conn.close()
 
 
@@ -782,7 +782,7 @@ def origins(db_path):
 # fresh databases
 
 def test_fresh_database_is_created_directly_at_the_new_version(db_path, store):
-    assert logical_dump(db_path)["version"] == SCHEMA_VERSION == 3
+    assert logical_dump(db_path)["version"] == SCHEMA_VERSION == 4
     assert store.migrated_from is None
 
 
@@ -868,7 +868,7 @@ def test_v2_database_migrates_and_keeps_every_record_unchanged(v2_path):
     finally:
         store.close()
     after = logical_dump(v2_path)
-    assert after["version"] == 3
+    assert after["version"] == 4  # migrated 2 -> 3 -> 4
     assert after["files"] == before["files"] == [tuple(f) for f in V2_FILES]  # registrations untouched
     assert after["baselines"] == before["baselines"] == [tuple(b) for b in V2_BASELINES]  # hashes, timestamps, ids
     assert [b[6] for b in after["baselines"]] == ["initial_registration", "initial_registration"]
@@ -937,7 +937,7 @@ def test_migration_happens_once(v2_path):
         assert again.migrated_from is None
     finally:
         again.close()
-    assert logical_dump(v2_path)["version"] == 3
+    assert logical_dump(v2_path)["version"] == 4
 
 
 def test_empty_v2_database_migrates(tmp_path):
@@ -951,7 +951,7 @@ def test_empty_v2_database_migrates(tmp_path):
     conn.close()
     store = Store.open(path)
     store.close()
-    assert logical_dump(path)["version"] == 3 and logical_dump(path)["baselines"] == []
+    assert logical_dump(path)["version"] == 4 and logical_dump(path)["baselines"] == []
 
 
 # a failed or interrupted migration leaves the database exactly as it was

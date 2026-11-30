@@ -18,12 +18,14 @@
   hashes the file, and only after a successful hash adds the baseline to the
   existing registration. An existing baseline is never replaced.
 * "Verify Against Baseline" hashes a registered file and compares the digest
-  with its stored baseline. It only reads the database, never writes to it,
-  and its result is shown but not stored.
-* The registered-file list shows every registered file. Its statuses start as
-  UNVERIFIED and are updated only by verification runs in this session; they
-  are kept in memory, never stored. "Verify Selected File" verifies the chosen
-  row through the same verification path as the button above.
+  with its stored baseline. The attempt is recorded in the insert-only
+  verification history: a run and its target are saved BEFORE the file is read,
+  and the result afterwards. A result that could not be saved is never reported
+  as saved. A stored result is a historical record of that moment, not proof of
+  the file's current state. Verification never changes a baseline.
+* The registered-file list shows every registered file with its stored history:
+  the latest attempt and the last definitive verification, each with its time.
+  "Verify Selected File" verifies the chosen row through the same path.
 
 Selected files are only ever opened read-only.
 """
@@ -58,15 +60,21 @@ from . import __version__
 from .batch import BatchRegistrar, BatchSummary, FileOutcome
 from .discovery import DiscoveryResult
 from .discovery_view import NOT_REGISTERED, DiscoveredFileTable, DiscoveryWorker
-from .file_list import RegisteredFileTable
+from .file_list import RegisteredFileTable, format_utc
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
 from .storage import (
+    END_ABORTED,
+    END_CANCELLED,
+    OUTCOME_INCOMPLETE,
+    REASON_RESULT_NOT_SAVED,
     AlreadyRegisteredError,
     BaselineExistsError,
     RegisteredFile,
     SCHEMA_VERSION,
     StorageError,
     Store,
+    StoredResult,
+    VerificationRun,
     path_key,
 )
 from .verification import CHANGED, can_verify, compare_with_baseline, failure_result
@@ -183,6 +191,7 @@ class MainWindow(QMainWindow):
         self._selected_path: str | None = None
         self._mode = _MODE_HASH
         self._verify_record: RegisteredFile | None = None
+        self._verify_run: VerificationRun | None = None  # started and recorded; not yet ended
         self._baseline_record: RegisteredFile | None = None
         self._closing = False
         self._thread: QThread | None = None
@@ -276,8 +285,8 @@ class MainWindow(QMainWindow):
         list_buttons.addWidget(self._list_refresh_button)
         list_buttons.addStretch(1)
         list_hint = QLabel(
-            "Statuses start as UNVERIFIED and change only when you verify a file in this session. "
-            "They are not saved, so a result is never carried over to a later session."
+            "Every verification attempt is saved to the history. A stored result is a historical record of "
+            "that moment, not proof of the file's current state: verify again to check it now."
         )
         list_hint.setWordWrap(True)
         list_hint.setStyleSheet("color: gray;")
@@ -647,7 +656,16 @@ class MainWindow(QMainWindow):
                 "and choose “Create Baseline…”."
             )
             return
+        try:
+            run = self._store.begin_verification(record.id, record.baseline_sha256 or "")
+        except StorageError as exc:
+            self.refresh_list()
+            self._status.setText(
+                f"Verification did not start: {_sentence(str(exc))} The file was not read, and no result was produced."
+            )
+            return
         self._verify_record = record
+        self._verify_run = run
         self._start(_MODE_VERIFY)
 
     def verify_list_selection(self) -> None:
@@ -723,13 +741,22 @@ class MainWindow(QMainWindow):
             self._list_note.setText(f"The registered-file list could not be loaded: {exc}")
             self._list_note.setVisible(True)
             return
-        self._list.load(records)
+        history_problem = None
+        try:
+            history = self._store.verification_overview()
+        except StorageError as exc:
+            history, history_problem = None, str(exc)
+        self._list.load(records, history)
         self._list.setVisible(bool(records))
-        self._list_note.setText(
-            "No files are registered yet. Select a file above and choose "
-            "“Register and Create Baseline…” or “Register Without Baseline…” to add one."
-        )
-        self._list_note.setVisible(not records)
+        if history_problem is not None and records:
+            self._list_note.setText(f"The stored verification history could not be loaded: {history_problem}")
+            self._list_note.setVisible(True)
+        else:
+            self._list_note.setText(
+                "No files are registered yet. Select a file above and choose "
+                "“Register and Create Baseline…” or “Register Without Baseline…” to add one."
+            )
+            self._list_note.setVisible(not records)
         self._update_buttons()
 
     def register_selected(self) -> None:
@@ -936,20 +963,89 @@ class MainWindow(QMainWindow):
 
     def _finish_verification(self, result: HashResult) -> None:
         record, self._verify_record = self._verify_record, None
-        if record is None:  # cannot happen: verification always has its record
+        run, self._verify_run = self._verify_run, None
+        if record is None or run is None:  # cannot happen: verification always has its record and run
             self._status.setText("Verification could not be completed. No result was produced.")
             return
         outcome = compare_with_baseline(record, result)  # the only source of MATCH / CHANGED
-        when = _now()
-        self._list.set_result(record.id, outcome.status, when)
-        self._values["Integrity status"].setText(f"{outcome.status} (verified {when}; not stored)")
-        message = f"{outcome.status}: {outcome.detail}"
+        detail = outcome.detail
         if outcome.status == CHANGED:
-            message += (
+            detail += (
                 f" Size when the baseline was created: {format_size(outcome.baseline_size)}; "
                 f"size now: {format_size(outcome.current_size or 0)}."
             )
-        self._status.setText(message + " This result was not saved.")
+        self._save_and_report(
+            run, outcome.status, detail, current_sha256=outcome.current_sha256, current_size=outcome.current_size
+        )
+
+    def _save_and_report(
+        self,
+        run: VerificationRun,
+        outcome: str,
+        detail: str,
+        *,
+        current_sha256: str | None = None,
+        current_size: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Save the verification result, then report what the database ACTUALLY holds.
+
+        The status is "saved" only when the result is confirmed in the database. A failed
+        write is checked by reading the database back; if that is not possible either, the
+        message says the outcome could not be confirmed. A result that is not in the
+        database never appears in the list.
+        """
+        saved: StoredResult | None = None
+        problem = ""
+        try:
+            saved = self._store.record_verification_result(  # type: ignore[union-attr]
+                run, outcome, current_sha256=current_sha256, current_size=current_size, reason=reason, detail=detail
+            )
+        except StorageError as exc:
+            problem = _sentence(str(exc))
+            saved, confirmed = self._settle_after_save_failure(run)
+        else:
+            confirmed = True
+        self.refresh_list()
+        label = "Could not be completed" if outcome == OUTCOME_INCOMPLETE else outcome
+        if saved is not None:
+            when = f"{format_utc(saved.checked_at)} UTC"
+            self._values["Integrity status"].setText(f"{label}, recorded {when} (saved to history)")
+            self._status.setText(
+                f"{label}: {_sentence(detail)} Saved to the verification history at {when}. "
+                "This is a historical record of that moment, not proof of the file's current state."
+            )
+        elif confirmed:
+            self._values["Integrity status"].setText(f"{label}, NOT saved to history")
+            self._status.setText(
+                f"{label}: {_sentence(detail)} WARNING: this result could NOT be saved to the verification "
+                f"history ({problem}) It is shown here only and will be lost when the application closes."
+            )
+        else:
+            self._values["Integrity status"].setText(f"{label}, saved to history: could not be confirmed")
+            self._status.setText(
+                f"{label}: {_sentence(detail)} WARNING: saving this result failed ({problem}) and the "
+                "database could not be read to check whether it was saved, so it is not known whether "
+                "this result is in the verification history."
+            )
+
+    def _settle_after_save_failure(self, run: VerificationRun) -> tuple[StoredResult | None, bool]:
+        """After a failed save, ask the database what it holds: (the stored result or None, answer known?)."""
+        try:
+            held = self._store.find_result(run)  # type: ignore[union-attr]
+        except StorageError:
+            return None, False
+        if held is None:
+            self._end_run(run, END_ABORTED, REASON_RESULT_NOT_SAVED)  # best effort; may show as "no completion recorded"
+        return held, True
+
+    def _end_run(self, run: VerificationRun, state: str, reason: str | None = None) -> str | None:
+        """Record how a run ended without a result. Returns a problem description, or None on success."""
+        try:
+            self._store.end_verification(run, state, reason)  # type: ignore[union-attr]
+        except StorageError as exc:
+            return _sentence(str(exc))
+        return None
 
     def _persist_baseline(self, result: HashResult) -> None:
         record, self._baseline_record = self._baseline_record, None
@@ -1012,7 +1108,8 @@ class MainWindow(QMainWindow):
         record, self._verify_record = self._verify_record, None
         self._finish_worker()
         if self._closing:
-            return
+            return  # closeEvent ends the run as cancelled
+        run, self._verify_run = self._verify_run, None
         self._baseline_record = None
         if mode == _MODE_REGISTER:
             self._status.setText(f"Registration failed: {_sentence(message)} Nothing was recorded.")
@@ -1022,18 +1119,20 @@ class MainWindow(QMainWindow):
                 "registration is unchanged."
             )
         elif mode == _MODE_VERIFY:
-            outcome = failure_result(record, HashingError(message, reason)) if record else None
-            if outcome is not None:
-                when = _now()
-                self._list.set_result(record.id, outcome.status, when)
-                self._values["Integrity status"].setText(f"{outcome.status} (checked {when}; not stored)")
-                self._status.setText(f"{outcome.status}: {outcome.detail} This result was not saved.")
+            if run is None:  # cannot happen: verification always has its run
+                self._status.setText(f"Verification could not be completed: {_sentence(message)}")
             else:
-                self._values["Integrity status"].setText("—")
-                self._status.setText(
-                    f"Verification could not be completed: {_sentence(message)} "
-                    "No MATCH or CHANGED result was produced, and the trusted baseline is unchanged."
-                )
+                found = failure_result(record, HashingError(message, reason)) if record else None
+                if found is not None:
+                    self._save_and_report(run, found.status, found.detail, reason=reason)
+                else:
+                    self._save_and_report(
+                        run,
+                        OUTCOME_INCOMPLETE,
+                        f"Verification could not be completed: {_sentence(message)} No MATCH or CHANGED "
+                        "result was produced, and the trusted baseline is unchanged.",
+                        reason=reason,
+                    )
         else:
             self._status.setText(f"Could not hash the file: {message}")
         self._update_buttons()
@@ -1045,12 +1144,22 @@ class MainWindow(QMainWindow):
         self._baseline_record = None
         self._finish_worker()
         if self._closing:
-            return
+            return  # closeEvent ends the run as cancelled
+        run, self._verify_run = self._verify_run, None
         if mode == _MODE_BASELINE:
             self._status.setText("Cancelled. No baseline was created. Nothing was recorded.")
         elif mode == _MODE_VERIFY:
             self._values["Integrity status"].setText("—")
-            self._status.setText("Cancelled. No verification result was produced.")
+            problem = self._end_run(run, END_CANCELLED) if run is not None else None
+            self.refresh_list()
+            self._status.setText(
+                "Cancelled. No verification result was produced."
+                + (
+                    f" The cancellation could not be recorded ({problem}) The attempt shows as “No completion recorded”."
+                    if problem
+                    else " The cancelled attempt is recorded in the history."
+                )
+            )
         else:
             self._status.setText(
                 "Cancelled. No hash was produced."
@@ -1158,4 +1267,9 @@ class MainWindow(QMainWindow):
                 self._worker.request_cancel()
             self._thread.quit()
             self._thread.wait()
+        if self._verify_run is not None and self._store is not None:
+            # Whatever was hashed but not yet saved is discarded: the attempt ends as cancelled. If even that
+            # cannot be written, it simply shows as "No completion recorded"; nothing is ever half-saved.
+            self._end_run(self._verify_run, END_CANCELLED)
+            self._verify_run = None
         super().closeEvent(event)

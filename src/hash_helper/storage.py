@@ -1,4 +1,4 @@
-"""Local SQLite storage for registered files and their trusted baselines.
+"""Local SQLite storage for registered files, their trusted baselines, and verification history.
 
 Design rules (see docs/PROJECT_FOUNDATION.md):
 
@@ -7,6 +7,8 @@ Design rules (see docs/PROJECT_FOUNDATION.md):
   baseline.
 * Baselines are never replaced or updated, and records are never deleted: the
   database itself rejects UPDATE/DELETE on baselines and DELETE on files.
+* Verification history is insert-only too: a verification attempt adds rows and
+  never edits or deletes one (see the VERIFICATION HISTORY section below).
 * A database that cannot be opened or understood is reported, never silently
   repaired, recreated, or discarded.
 
@@ -31,14 +33,16 @@ from .hashing import HashResult
 #      index). Not supported: reported and left untouched, never migrated.
 #   2  append-only baselines, the single origin value 'initial_registration'.
 #      Migrated automatically to version 3 (see _migrate_2_to_3).
-#   3  current: adds the baseline origin 'explicit_later_creation'.
+#   3  adds the baseline origin 'explicit_later_creation'.
+#      Migrated automatically to version 4 (see _migrate_3_to_4).
+#   4  current: adds insert-only verification history (runs, targets, results, run ends).
 # A database with any other version is reported and never modified.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Where a baseline came from (baselines.origin).
 ORIGIN_INITIAL_REGISTRATION = "initial_registration"  # created as part of the original authorized registration
 ORIGIN_EXPLICIT_LATER_CREATION = "explicit_later_creation"  # created later, via Create Baseline…
-_REQUIRED_OBJECTS = {
+_REQUIRED_OBJECTS_V3 = {  # the same names were present in version 2
     ("table", "registered_files"),
     ("table", "baselines"),
     ("index", "baselines_one_initial_per_file"),
@@ -46,6 +50,31 @@ _REQUIRED_OBJECTS = {
     ("trigger", "baselines_no_delete"),
     ("trigger", "registered_files_no_delete"),
 }
+_VERIFICATION_TABLES = (
+    "verification_runs",
+    "verification_run_targets",
+    "verification_results",
+    "verification_run_ends",
+)
+_REQUIRED_OBJECTS_V4 = _REQUIRED_OBJECTS_V3 | {
+    ("index", "baselines_id_file"),
+    ("index", "verification_targets_by_file"),
+    ("index", "verification_results_by_file"),
+    *(("table", name) for name in _VERIFICATION_TABLES),
+    *(("trigger", f"{name}_no_update") for name in _VERIFICATION_TABLES),
+    *(("trigger", f"{name}_no_delete") for name in _VERIFICATION_TABLES),
+    ("trigger", "verification_targets_closed_run"),
+    ("trigger", "verification_results_closed_run"),
+    ("trigger", "verification_results_consistent"),
+    ("trigger", "verification_run_ends_completed_needs_results"),
+    # REPLACE conflict resolution deletes a conflicting row WITHOUT firing delete triggers (recursive_triggers is
+    # off by default), so the insert-only guarantee also needs a trigger on INSERT itself.
+    *(("trigger", f"{name}_no_replace") for name in _VERIFICATION_TABLES),
+    ("trigger", "baselines_no_replace"),
+    ("trigger", "registered_files_no_replace"),
+}
+# What a database of each schema version must contain (checked before a migration step and after opening).
+_REQUIRED_OBJECTS = {2: _REQUIRED_OBJECTS_V3, 3: _REQUIRED_OBJECTS_V3, 4: _REQUIRED_OBJECTS_V4}
 DATA_DIR_ENV_VAR = "HASH_HELPER_DATA_DIR"
 DATABASE_FILE_NAME = "hash_helper.db"
 
@@ -106,11 +135,184 @@ BEGIN SELECT RAISE(ABORT, 'registered-file records cannot be deleted'); END
 """,
 )
 
+
+# -- VERIFICATION HISTORY (schema 4) ----------------------------------------------------------------
+#
+# Insert-only, like baselines: no row of any of these tables is ever updated or deleted.
+#
+#   verification_runs         one row per verification run (scope: one file now, several later)
+#   verification_run_targets  the registered file(s) a run attempts to verify, and the baseline
+#                             being checked, written BEFORE any hashing starts
+#   verification_results      at most one result per target, with a composite foreign key to it, so a
+#                             result always belongs to its run, its file and that file's baseline
+#   verification_run_ends     written once, when the application knows how the run ended
+#
+# A run with targets and no end record is a VALID state (a crash, a kill, or another instance still
+# working); it is reported as "no completion recorded" and is never treated as corruption.
+# 'completed' means the application finished processing the run and recorded its outcome; it does not
+# mean that every file received a definitive result (INCOMPLETE is a valid result in a completed run).
+_BASELINE_ID_FILE_INDEX = """
+CREATE UNIQUE INDEX baselines_id_file ON baselines (id, file_id)
+"""  # lets child tables reference "this baseline AND the file it belongs to"
+
+_VERIFICATION_RUNS_TABLE = """
+CREATE TABLE verification_runs (
+    id         INTEGER PRIMARY KEY,
+    scope      TEXT NOT NULL CHECK (scope IN ('single_file', 'multi_file')),
+    started_at TEXT NOT NULL
+)
+"""
+
+_VERIFICATION_TARGETS_TABLE = """
+CREATE TABLE verification_run_targets (
+    run_id      INTEGER NOT NULL REFERENCES verification_runs(id),
+    file_id     INTEGER NOT NULL REFERENCES registered_files(id),
+    baseline_id INTEGER NOT NULL,
+    PRIMARY KEY (run_id, file_id),
+    UNIQUE (run_id, file_id, baseline_id),
+    FOREIGN KEY (baseline_id, file_id) REFERENCES baselines(id, file_id)
+)
+"""
+
+_VERIFICATION_RESULTS_TABLE = """
+CREATE TABLE verification_results (
+    id             INTEGER PRIMARY KEY,
+    run_id         INTEGER NOT NULL,
+    file_id        INTEGER NOT NULL,
+    baseline_id    INTEGER NOT NULL,
+    outcome        TEXT NOT NULL
+                   CHECK (outcome IN ('MATCH', 'CHANGED', 'MISSING', 'INACCESSIBLE', 'INCOMPLETE')),
+    current_sha256 TEXT,
+    current_size   INTEGER,
+    reason         TEXT,
+    detail         TEXT,
+    checked_at     TEXT NOT NULL,
+    UNIQUE (run_id, file_id),
+    FOREIGN KEY (run_id, file_id, baseline_id)
+        REFERENCES verification_run_targets(run_id, file_id, baseline_id),
+    CHECK (
+        (outcome IN ('MATCH', 'CHANGED')
+            AND current_sha256 IS NOT NULL AND length(current_sha256) = 64
+            AND current_sha256 NOT GLOB '*[^0-9a-f]*'
+            AND current_size IS NOT NULL AND current_size >= 0)
+        OR (outcome NOT IN ('MATCH', 'CHANGED') AND current_sha256 IS NULL AND current_size IS NULL)
+    )
+)
+"""
+
+_VERIFICATION_RUN_ENDS_TABLE = """
+CREATE TABLE verification_run_ends (
+    run_id   INTEGER PRIMARY KEY REFERENCES verification_runs(id),
+    state    TEXT NOT NULL CHECK (state IN ('completed', 'cancelled', 'aborted')),
+    ended_at TEXT NOT NULL,
+    reason   TEXT
+)
+"""
+
+_VERIFICATION_PROTECTIONS = (
+    *(
+        statement
+        for name in _VERIFICATION_TABLES
+        for statement in (
+            f"CREATE TRIGGER {name}_no_update BEFORE UPDATE ON {name} "
+            f"BEGIN SELECT RAISE(ABORT, 'verification history cannot be changed'); END",
+            f"CREATE TRIGGER {name}_no_delete BEFORE DELETE ON {name} "
+            f"BEGIN SELECT RAISE(ABORT, 'verification history cannot be deleted'); END",
+        )
+    ),
+    # INSERT OR REPLACE (and REPLACE INTO) would silently delete and re-create a conflicting row without firing
+    # the delete triggers above, so every key that could conflict is refused explicitly, whatever the statement's
+    # conflict clause says. A plain duplicate insert is refused by the same trigger.
+    """
+CREATE TRIGGER verification_runs_no_replace BEFORE INSERT ON verification_runs
+WHEN EXISTS (SELECT 1 FROM verification_runs WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'verification history cannot be replaced'); END
+""",
+    """
+CREATE TRIGGER verification_run_targets_no_replace BEFORE INSERT ON verification_run_targets
+WHEN EXISTS (SELECT 1 FROM verification_run_targets WHERE run_id = NEW.run_id AND file_id = NEW.file_id)
+BEGIN SELECT RAISE(ABORT, 'verification history cannot be replaced'); END
+""",
+    """
+CREATE TRIGGER verification_results_no_replace BEFORE INSERT ON verification_results
+WHEN EXISTS (SELECT 1 FROM verification_results WHERE id = NEW.id)
+  OR EXISTS (SELECT 1 FROM verification_results WHERE run_id = NEW.run_id AND file_id = NEW.file_id)
+BEGIN SELECT RAISE(ABORT, 'verification history cannot be replaced'); END
+""",
+    """
+CREATE TRIGGER verification_run_ends_no_replace BEFORE INSERT ON verification_run_ends
+WHEN EXISTS (SELECT 1 FROM verification_run_ends WHERE run_id = NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'verification history cannot be replaced'); END
+""",
+    # The same hole exists for baselines (their update/delete triggers are bypassed by REPLACE). This additive
+    # trigger rides in the same 3 -> 4 step, needs no rebuild, and changes nothing for valid operations: a second
+    # baseline for a file was already refused by the unique index, and is still refused (now also under REPLACE).
+    """
+CREATE TRIGGER baselines_no_replace BEFORE INSERT ON baselines
+WHEN EXISTS (SELECT 1 FROM baselines WHERE id = NEW.id)
+  OR EXISTS (SELECT 1 FROM baselines WHERE file_id = NEW.file_id
+             AND NEW.origin IN ('initial_registration', 'explicit_later_creation'))
+BEGIN SELECT RAISE(ABORT, 'trusted baselines cannot be replaced'); END
+""",
+    # Registrations: INSERT OR REPLACE over an existing id or path would silently delete and re-create the record
+    # (bypassing registered_files_no_delete). This refuses ONLY a conflicting insert. It deliberately does not
+    # forbid UPDATE: whether registration records must be fully immutable is a separate design decision.
+    """
+CREATE TRIGGER registered_files_no_replace BEFORE INSERT ON registered_files
+WHEN EXISTS (SELECT 1 FROM registered_files WHERE id = NEW.id)
+  OR EXISTS (SELECT 1 FROM registered_files WHERE path_key = NEW.path_key)
+BEGIN SELECT RAISE(ABORT, 'registered-file records cannot be replaced'); END
+""",
+    # A run's end is final: nothing may be added to a run that has ended.
+    """
+CREATE TRIGGER verification_targets_closed_run BEFORE INSERT ON verification_run_targets
+WHEN EXISTS (SELECT 1 FROM verification_run_ends WHERE run_id = NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'this verification run has already ended'); END
+""",
+    """
+CREATE TRIGGER verification_results_closed_run BEFORE INSERT ON verification_results
+WHEN EXISTS (SELECT 1 FROM verification_run_ends WHERE run_id = NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'this verification run has already ended'); END
+""",
+    # MATCH and CHANGED can only be recorded when they agree with the baseline that was checked.
+    """
+CREATE TRIGGER verification_results_consistent BEFORE INSERT ON verification_results
+WHEN NEW.outcome IN ('MATCH', 'CHANGED')
+ AND (NEW.outcome = 'MATCH') != (NEW.current_sha256 = (SELECT sha256 FROM baselines WHERE id = NEW.baseline_id))
+BEGIN SELECT RAISE(ABORT, 'the result does not agree with the baseline that was checked'); END
+""",
+    # 'completed' needs at least one target, and a result for every target.
+    """
+CREATE TRIGGER verification_run_ends_completed_needs_results BEFORE INSERT ON verification_run_ends
+WHEN NEW.state = 'completed' AND (
+    NOT EXISTS (SELECT 1 FROM verification_run_targets WHERE run_id = NEW.run_id)
+    OR EXISTS (
+        SELECT 1 FROM verification_run_targets t
+        WHERE t.run_id = NEW.run_id
+          AND NOT EXISTS (SELECT 1 FROM verification_results r WHERE r.run_id = t.run_id AND r.file_id = t.file_id)
+    )
+)
+BEGIN SELECT RAISE(ABORT, 'a completed run needs a result for every target'); END
+""",
+)
+
+_VERIFICATION_SCHEMA = (
+    _BASELINE_ID_FILE_INDEX,
+    _VERIFICATION_RUNS_TABLE,
+    _VERIFICATION_TARGETS_TABLE,
+    _VERIFICATION_RESULTS_TABLE,
+    _VERIFICATION_RUN_ENDS_TABLE,
+    "CREATE INDEX verification_targets_by_file ON verification_run_targets (file_id, run_id DESC)",
+    "CREATE INDEX verification_results_by_file ON verification_results (file_id, id DESC)",
+    *_VERIFICATION_PROTECTIONS,
+)
+
 _SCHEMA = (
     _REGISTERED_FILES_TABLE,
     _BASELINES_TABLE.format(name="baselines"),
     *_BASELINE_PROTECTIONS,
     *_FILE_PROTECTIONS,
+    *_VERIFICATION_SCHEMA,
 )
 
 _BASELINE_COLUMNS = "id, file_id, algorithm, sha256, size_bytes, created_at, origin"
@@ -148,8 +350,20 @@ def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migrate_3_to_4(conn: sqlite3.Connection) -> None:
+    """Schema 3 -> 4: add insert-only verification history.
+
+    Purely additive: four new tables with their indexes and protections, and one
+    unique index on baselines (id, file_id). No existing table is rebuilt and no
+    existing row is touched. The caller runs this inside one transaction, so any
+    failure leaves the database exactly as it was.
+    """
+    for statement in _VERIFICATION_SCHEMA:
+        conn.execute(statement)
+
+
 # Supported upgrades: old schema version -> the function that upgrades it by one version.
-_MIGRATIONS = {2: _migrate_2_to_3}
+_MIGRATIONS = {2: _migrate_2_to_3, 3: _migrate_3_to_4}
 
 
 class StorageError(Exception):
@@ -184,6 +398,91 @@ class RegisteredFile:
         return STATUS_UNVERIFIED
 
 
+# Verification outcomes (verification_results.outcome). The first four are DEFINITIVE findings; INCOMPLETE
+# is a valid result that records an attempt which could not produce a finding.
+OUTCOME_MATCH = "MATCH"
+OUTCOME_CHANGED = "CHANGED"
+OUTCOME_MISSING = "MISSING"
+OUTCOME_INACCESSIBLE = "INACCESSIBLE"
+OUTCOME_INCOMPLETE = "INCOMPLETE"
+DEFINITIVE_OUTCOMES = (OUTCOME_MATCH, OUTCOME_CHANGED, OUTCOME_MISSING, OUTCOME_INACCESSIBLE)
+
+# How a run ended (verification_run_ends.state), written only when the application knows.
+END_COMPLETED = "completed"  # finished processing and recorded the outcome (not "everything verified")
+END_CANCELLED = "cancelled"  # the user cancelled, or the window was closed
+END_ABORTED = "aborted"  # this application knew the run stopped without completing (e.g. result not saved)
+
+# The state of an ATTEMPT that has no result: derived when read, never stored for "no completion recorded".
+ATTEMPT_CANCELLED = "CANCELLED"
+ATTEMPT_ABORTED = "ABORTED"
+ATTEMPT_NO_COMPLETION = "NO COMPLETION RECORDED"  # unclassified: it may be running elsewhere, or have crashed
+
+SCOPE_SINGLE_FILE = "single_file"
+SCOPE_MULTI_FILE = "multi_file"  # reserved for bulk verification (a later slice)
+
+REASON_RESULT_NOT_SAVED = "result_not_saved"
+
+
+class NoBaselineError(StorageError):
+    """The registration has no trusted baseline, so it cannot be verified."""
+
+
+@dataclass(frozen=True)
+class VerificationRun:
+    """A started run that attempts to verify one registered file against one baseline."""
+
+    run_id: int
+    file_id: int
+    baseline_id: int
+    started_at: str  # UTC, ISO 8601
+
+
+@dataclass(frozen=True)
+class StoredResult:
+    id: int
+    run_id: int
+    file_id: int
+    baseline_id: int
+    outcome: str
+    current_sha256: str | None
+    current_size: int | None
+    reason: str | None
+    detail: str | None
+    checked_at: str  # UTC, ISO 8601
+
+    @property
+    def definitive(self) -> bool:
+        return self.outcome in DEFINITIVE_OUTCOMES
+
+
+@dataclass(frozen=True)
+class FileHistory:
+    """What the database holds about one file's verification attempts.
+
+    * latest ATTEMPT: the newest run that targeted the file, whatever became of it
+    * latest RECORDED RESULT: the newest result row of any outcome (including INCOMPLETE)
+    * latest DEFINITIVE verification: the newest MATCH / CHANGED / MISSING / INACCESSIBLE result
+
+    An older definitive result never stands in for a newer attempt: use
+    ``definitive_is_latest_attempt`` before presenting it as the latest.
+    """
+
+    file_id: int
+    attempt_run_id: int
+    attempt_state: str  # an outcome, or ATTEMPT_CANCELLED / ATTEMPT_ABORTED / ATTEMPT_NO_COMPLETION
+    attempt_at: str  # the result's checked_at, or else when the run started
+    attempt_reason: str | None
+    latest_result: StoredResult | None
+    definitive: StoredResult | None
+
+    @property
+    def definitive_is_latest_attempt(self) -> bool:
+        return self.definitive is not None and self.definitive.run_id == self.attempt_run_id
+
+
+_RESULT_COLUMNS = "id, run_id, file_id, baseline_id, outcome, current_sha256, current_size, reason, detail, checked_at"
+
+
 def default_data_dir() -> Path:
     """Per-user data folder (outside the repository and any registered files)."""
     override = os.environ.get(DATA_DIR_ENV_VAR)
@@ -215,6 +514,24 @@ class Store:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._conn = connection
         self.migrated_from: int | None = None  # set when this open upgraded an older schema
+        self._require_foreign_keys()  # every construction path: no handle exists without enforcement
+
+    def _require_foreign_keys(self) -> None:
+        """Turn foreign-key enforcement on and PROVE it is on; the history relies on it.
+
+        The pragma is silently ignored inside a transaction or by a SQLite build without foreign-key
+        support, so its effect is read back. If it cannot be enabled, nothing is opened or written.
+        """
+        try:
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            enabled = self._conn.execute("PRAGMA foreign_keys").fetchone()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Foreign-key enforcement could not be enabled: {exc}") from exc
+        if not enabled or enabled[0] != 1:
+            raise StorageError(
+                "Hash-Helper could not enable foreign-key enforcement in SQLite, which its records depend on, "
+                "so the database was not opened and nothing was changed."
+            )
 
     @classmethod
     def open(cls, database_path: str | os.PathLike[str]) -> "Store":
@@ -225,7 +542,11 @@ class Store:
             conn = sqlite3.connect(path, isolation_level=None)  # explicit transactions
         except (OSError, sqlite3.Error) as exc:
             raise StorageError(f"Could not open the Hash-Helper database at {path}: {exc}") from exc
-        store = cls(conn)
+        try:
+            store = cls(conn)
+        except StorageError:
+            conn.close()
+            raise
         try:
             store._prepare(path)
         except StorageError:
@@ -242,7 +563,6 @@ class Store:
     # -- schema ------------------------------------------------------------
 
     def _prepare(self, path: Path) -> None:
-        self._conn.execute("PRAGMA foreign_keys = ON")
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
             raise StorageError(
@@ -275,7 +595,7 @@ class Store:
             with self._transaction():
                 if self._conn.execute("PRAGMA user_version").fetchone()[0] != version:
                     return  # another process migrated it just now
-                self._verify_schema(path)  # raises (and rolls back) if it is not the expected old schema
+                self._verify_schema(path, version)  # raises (and rolls back) if it is not the expected old schema
                 _MIGRATIONS[version](self._conn)
                 violations = self._conn.execute("PRAGMA foreign_key_check").fetchall()
                 if violations:
@@ -287,13 +607,13 @@ class Store:
             version += 1
         self.migrated_from = original
 
-    def _verify_schema(self, path: Path) -> None:
+    def _verify_schema(self, path: Path, version: int = SCHEMA_VERSION) -> None:
         """Refuse a database whose structure or protections differ from the expected schema."""
         found = {
             (kind, name)
             for kind, name in self._conn.execute("SELECT type, name FROM sqlite_master")
         }
-        missing = sorted(name for kind, name in _REQUIRED_OBJECTS - found)
+        missing = sorted(name for kind, name in _REQUIRED_OBJECTS[version] - found)
         if missing:
             raise StorageError(
                 f"The database at {path} does not match the expected Hash-Helper schema "
@@ -476,6 +796,160 @@ class Store:
         except sqlite3.Error as exc:
             raise StorageError(f"The registration could not be saved (nothing was recorded): {exc}") from exc
         return record
+
+    # -- verification history ------------------------------------------------
+
+    def begin_verification(self, file_id: int, expected_baseline_sha256: str) -> VerificationRun:
+        """Record that a verification of one registered file is about to start (BEFORE any hashing).
+
+        In ONE transaction this re-reads the file's baseline, checks that it is the one the caller
+        loaded, and inserts the run and its target. If anything fails nothing is recorded and the
+        caller must not hash the file. A run that is started and never ended is a valid state.
+        """
+        now = _utc_now()
+        run_id: int | None = None
+        try:
+            with self._transaction():
+                row = self._conn.execute(
+                    "SELECT b.id, b.sha256 FROM registered_files f "
+                    "LEFT JOIN baselines b ON b.file_id = f.id WHERE f.id = ? ORDER BY b.id DESC LIMIT 1",
+                    (file_id,),
+                ).fetchone()
+                if row is None:
+                    raise NotRegisteredError("This file is not registered, so verification was not started.")
+                baseline_id, baseline_sha256 = row
+                if baseline_id is None:
+                    raise NoBaselineError("This registration has no trusted baseline, so it cannot be verified.")
+                if baseline_sha256 != expected_baseline_sha256:
+                    raise StorageError(
+                        "The stored baseline is not the one this verification was prepared with, "
+                        "so verification was not started."
+                    )
+                run_id = self._conn.execute(
+                    "INSERT INTO verification_runs (scope, started_at) VALUES (?, ?)", (SCOPE_SINGLE_FILE, now)
+                ).lastrowid
+                self._conn.execute(
+                    "INSERT INTO verification_run_targets (run_id, file_id, baseline_id) VALUES (?, ?, ?)",
+                    (run_id, file_id, baseline_id),
+                )
+                run = VerificationRun(run_id, file_id, baseline_id, now)  # built before the commit
+        except StorageError:
+            raise
+        except sqlite3.Error as exc:
+            note = ""
+            if run_id is not None:
+                try:
+                    if self._conn.execute("SELECT 1 FROM verification_runs WHERE id = ?", (run_id,)).fetchone():
+                        note = " A record of this attempt may exist; it shows as “No completion recorded”."
+                except sqlite3.Error:
+                    note = " Whether a record of this attempt exists could not be checked."
+            raise StorageError(
+                f"Verification could not be started and the file was not read: {exc}.{note}"
+            ) from exc
+        return run
+
+    def record_verification_result(
+        self,
+        run: VerificationRun,
+        outcome: str,
+        *,
+        current_sha256: str | None = None,
+        current_size: int | None = None,
+        reason: str | None = None,
+        detail: str | None = None,
+    ) -> StoredResult:
+        """Save the run's result AND mark the run completed, in ONE transaction.
+
+        "Completed" means the application finished processing the run and recorded its outcome;
+        the outcome itself (which may be INCOMPLETE) says whether the file was definitively verified.
+        On any failure nothing is saved. Use ``find_result`` to learn what the database holds after a failure.
+        """
+        now = _utc_now()
+        try:
+            with self._transaction():
+                result_id = self._conn.execute(
+                    "INSERT INTO verification_results (run_id, file_id, baseline_id, outcome, current_sha256, "
+                    "current_size, reason, detail, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (run.run_id, run.file_id, run.baseline_id, outcome, current_sha256, current_size, reason, detail, now),
+                ).lastrowid
+                self._conn.execute(
+                    "INSERT INTO verification_run_ends (run_id, state, ended_at, reason) VALUES (?, ?, ?, NULL)",
+                    (run.run_id, END_COMPLETED, now),
+                )
+                saved = StoredResult(
+                    result_id, run.run_id, run.file_id, run.baseline_id, outcome,
+                    current_sha256, current_size, reason, detail, now,
+                )  # built before the commit: nothing that can fail runs after it
+        except sqlite3.Error as exc:
+            raise StorageError(f"The verification result could not be saved: {exc}") from exc
+        return saved
+
+    def end_verification(self, run: VerificationRun, state: str, reason: str | None = None) -> None:
+        """Record that a run ended WITHOUT completing: cancelled, or aborted (this application knew)."""
+        if state not in (END_CANCELLED, END_ABORTED):
+            raise ValueError("only a cancelled or aborted end can be recorded without a result")
+        try:
+            with self._transaction():
+                self._conn.execute(
+                    "INSERT INTO verification_run_ends (run_id, state, ended_at, reason) VALUES (?, ?, ?, ?)",
+                    (run.run_id, state, _utc_now(), reason),
+                )
+        except sqlite3.Error as exc:
+            raise StorageError(f"The end of the verification run could not be recorded: {exc}") from exc
+
+    def find_result(self, run: VerificationRun) -> StoredResult | None:
+        """The result the database holds for this run's file, or None. Read-only.
+
+        Raises StorageError when the database cannot be read (the answer is then unknown).
+        """
+        try:
+            row = self._conn.execute(
+                f"SELECT {_RESULT_COLUMNS} FROM verification_results WHERE run_id = ? AND file_id = ?",
+                (run.run_id, run.file_id),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
+        return StoredResult(*row) if row else None
+
+    def verification_overview(self) -> dict[int, FileHistory]:
+        """Per file, the latest attempt, latest recorded result and latest definitive result. Read-only."""
+        try:
+            attempts = self._conn.execute(
+                "SELECT t.file_id, t.run_id, r.started_at, e.state, e.reason, "
+                "res.id, res.run_id, res.file_id, res.baseline_id, res.outcome, res.current_sha256, "
+                "res.current_size, res.reason, res.detail, res.checked_at "
+                "FROM verification_run_targets t "
+                "JOIN verification_runs r ON r.id = t.run_id "
+                "LEFT JOIN verification_results res ON res.run_id = t.run_id AND res.file_id = t.file_id "
+                "LEFT JOIN verification_run_ends e ON e.run_id = t.run_id "
+                "WHERE t.run_id = (SELECT MAX(run_id) FROM verification_run_targets WHERE file_id = t.file_id)"
+            ).fetchall()
+            latest = self._conn.execute(
+                f"SELECT {_RESULT_COLUMNS} FROM verification_results "
+                "WHERE id IN (SELECT MAX(id) FROM verification_results GROUP BY file_id)"
+            ).fetchall()
+            definitive = self._conn.execute(
+                f"SELECT {_RESULT_COLUMNS} FROM verification_results WHERE id IN "
+                "(SELECT MAX(id) FROM verification_results WHERE outcome <> 'INCOMPLETE' GROUP BY file_id)"
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
+        latest_by_file = {row[2]: StoredResult(*row) for row in latest}
+        definitive_by_file = {row[2]: StoredResult(*row) for row in definitive}
+        overview: dict[int, FileHistory] = {}
+        for file_id, run_id, started_at, end_state, end_reason, *result in attempts:
+            if result[0] is not None:  # the attempt has a result: its outcome IS the attempt's state
+                attempt = StoredResult(*result)
+                state, at, reason = attempt.outcome, attempt.checked_at, attempt.reason
+            else:
+                state = {END_CANCELLED: ATTEMPT_CANCELLED, END_ABORTED: ATTEMPT_ABORTED}.get(
+                    end_state, ATTEMPT_NO_COMPLETION
+                )
+                at, reason = started_at, end_reason
+            overview[file_id] = FileHistory(
+                file_id, run_id, state, at, reason, latest_by_file.get(file_id), definitive_by_file.get(file_id)
+            )
+        return overview
 
 
 _SELECT = (

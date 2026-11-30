@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 
+from history_support import check_history_rules
 from hash_helper.batch import (
     ALREADY_REGISTERED,
     REGISTERED_WITH_BASELINE,
@@ -47,7 +48,11 @@ def dump(db_path):
 
 
 def check_integrity(db_path):
-    """No partial records, orphans, duplicates or broken keys, whatever happened."""
+    """No partial records, orphans, duplicates or broken keys, whatever happened.
+
+    The single public integrity entry point: it also applies the verification-history rules
+    (history_support.check_history_rules), which accept legitimate unfinished, cancelled and aborted runs.
+    """
     conn = sqlite3.connect(db_path)
     try:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
@@ -64,6 +69,7 @@ def check_integrity(db_path):
         assert twice == [], "a file with two baselines"
     finally:
         conn.close()
+    check_history_rules(db_path)
 
 
 def assert_outcomes_match_database(store, db_path, summary, preexisting=()):
