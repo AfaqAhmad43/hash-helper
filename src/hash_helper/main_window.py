@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
+from .batch import BatchRegistrar, BatchSummary, FileOutcome
 from .discovery import DiscoveryResult
 from .discovery_view import NOT_REGISTERED, DiscoveredFileTable, DiscoveryWorker
 from .file_list import RegisteredFileTable
@@ -82,6 +83,7 @@ _INFO_ROWS = (
 
 _MODE_HASH, _MODE_REGISTER, _MODE_VERIFY, _MODE_BASELINE = "hash", "register", "verify", "baseline"
 _MODE_SCAN = "scan"
+_MODE_BATCH = "batch"
 
 
 def _now() -> str:
@@ -185,6 +187,7 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._thread: QThread | None = None
         self._worker: HashWorker | DiscoveryWorker | None = None
+        self._batch: BatchRegistrar | None = None
 
         self._select_button = QPushButton("Select File…")
         self._select_button.clicked.connect(self.choose_file)
@@ -295,18 +298,38 @@ class MainWindow(QMainWindow):
         self._discovery_summary.setWordWrap(True)
         self._hidden_checkbox = QCheckBox("Include hidden files")
         self._hidden_checkbox.setToolTip("Applies to the next scan. Hidden files are left out by default.")
-        self._disc_register_button = QPushButton("Register Selected and Create Baseline…")
+        self._select_all_button = QPushButton("Select All")
+        self._select_all_button.setToolTip("Selects every eligible file: not skipped, and not already registered.")
+        self._select_all_button.clicked.connect(self.select_all_discovered)
+        self._clear_selection_button = QPushButton("Clear Selection")
+        self._clear_selection_button.clicked.connect(self.clear_discovery_selection)
+        self._selection_label = QLabel()
+        selection_row = QHBoxLayout()
+        selection_row.addWidget(self._select_all_button)
+        selection_row.addWidget(self._clear_selection_button)
+        selection_row.addWidget(self._selection_label, 1)
+        self._disc_register_button = QPushButton("Register This File with Baseline…")
         self._disc_register_button.clicked.connect(lambda: self.register_discovered(True))
-        self._disc_register_nobaseline_button = QPushButton("Register Selected Without Baseline…")
+        self._disc_register_nobaseline_button = QPushButton("Register This File Without Baseline…")
         self._disc_register_nobaseline_button.clicked.connect(lambda: self.register_discovered(False))
-        discovery_buttons = QHBoxLayout()
-        discovery_buttons.addWidget(self._disc_register_button)
-        discovery_buttons.addWidget(self._disc_register_nobaseline_button)
-        discovery_buttons.addStretch(1)
+        self._batch_baseline_button = QPushButton("Register Selected with Baselines…")
+        self._batch_baseline_button.clicked.connect(lambda: self.register_batch(True))
+        self._batch_nobaseline_button = QPushButton("Register Selected Without Baselines…")
+        self._batch_nobaseline_button.clicked.connect(lambda: self.register_batch(False))
+        one_file_row = QHBoxLayout()
+        one_file_row.addWidget(QLabel("One file (select a single row):"))
+        one_file_row.addWidget(self._disc_register_button)
+        one_file_row.addWidget(self._disc_register_nobaseline_button)
+        one_file_row.addStretch(1)
+        batch_row = QHBoxLayout()
+        batch_row.addWidget(QLabel("All selected files:"))
+        batch_row.addWidget(self._batch_baseline_button)
+        batch_row.addWidget(self._batch_nobaseline_button)
+        batch_row.addStretch(1)
         discovery_hint = QLabel(
-            "Review the files, select one, and register it. Each registration needs its own "
-            "authorization. Nothing is registered automatically. Accessibility shows file "
-            "attributes only: whether a file can really be read is checked when it is opened."
+            "Review the files, select one or more, and register them. Registration always needs "
+            "your explicit authorization, and nothing is registered automatically. Accessibility "
+            "shows file attributes only: whether a file can really be read is checked when it is opened."
         )
         discovery_hint.setWordWrap(True)
         discovery_hint.setStyleSheet("color: gray;")
@@ -314,8 +337,10 @@ class MainWindow(QMainWindow):
         discovery_layout = QVBoxLayout(discovery_box)
         discovery_layout.addWidget(self._discovery_summary)
         discovery_layout.addWidget(self._hidden_checkbox)
+        discovery_layout.addLayout(selection_row)
         discovery_layout.addWidget(self._discovery_table, 1)
-        discovery_layout.addLayout(discovery_buttons)
+        discovery_layout.addLayout(one_file_row)
+        discovery_layout.addLayout(batch_row)
         discovery_layout.addWidget(discovery_hint)
         self._discovery_box = discovery_box
 
@@ -386,6 +411,10 @@ class MainWindow(QMainWindow):
         self._discovery_table.mark_registered(record.path, record)
         self._update_buttons()
 
+    def _busy(self) -> bool:
+        """True while any operation (hashing, a scan, or a batch) is running."""
+        return self._thread is not None or self._batch is not None
+
     def _startup_message(self) -> str:
         message = "Select a file to review it."
         if self._store is not None and self._store.migrated_from is not None:
@@ -411,7 +440,7 @@ class MainWindow(QMainWindow):
 
     def discover_folder(self, path: str) -> None:
         """Start listing the files under ``path`` in the background. Nothing is read or stored."""
-        if self._thread is not None:
+        if self._busy():
             return  # one operation at a time
         self._discovery_table.clear_result()
         self._tabs.setCurrentWidget(self._discovery_box)
@@ -430,9 +459,128 @@ class MainWindow(QMainWindow):
         self._thread.start()
         self._update_buttons()
 
+    def select_all_discovered(self) -> None:
+        """Select every eligible discovered file (never skipped or already-registered ones)."""
+        if self._busy():
+            return
+        self._discovery_table.select_all_eligible()
+        self._update_buttons()
+
+    def clear_discovery_selection(self) -> None:
+        if self._busy():
+            return
+        self._discovery_table.clear_selection()
+        self._update_buttons()
+
+    def register_batch(self, with_baseline: bool) -> None:
+        """Register all selected, eligible discovered files after ONE explicit authorization.
+
+        Every file is re-checked, hashed (if requested) and saved on its own, so a
+        problem with one file never affects the others.
+        """
+        if self._busy() or self._store is None:
+            return
+        files = self._discovery_table.selected_eligible_files()
+        if not files:
+            self._status.setText("Select at least one eligible file in the discovery list first.")
+            return
+        if not self._confirm_batch(with_baseline, len(files)):
+            self._status.setText("Batch registration cancelled. Nothing was recorded.")
+            return
+        self._start_batch(files, with_baseline)
+
+    def _confirm_batch(self, with_baseline: bool, count: int) -> bool:
+        """Explicit authorization for a batch. The default (and Escape/close) answer is Cancel."""
+        files = f"{count} file" if count == 1 else f"{count} files"
+        common = (
+            "Each file is checked again just before it is processed and is saved on its own. A file "
+            "that is already registered, missing, unreadable, or that changes while being read is "
+            "skipped or reported, and files saved earlier stay registered. Existing registrations and "
+            "baselines are never changed or replaced, and the files themselves are never modified.\n\n"
+            "You can cancel at any time: no new files will start, the file being read stops at its next "
+            "read boundary (at most 1 MiB later) and is not registered, and files already registered "
+            "stay registered."
+        )
+        if with_baseline:
+            return self._ask_authorization(
+                "Authorize batch registration with baselines",
+                f"Register {files} and create their initial SHA-256 baselines?\n\n"
+                "Mode: registration WITH baselines.",
+                "Each file will be read in full to calculate its SHA-256, and that hash will be recorded "
+                "as its trusted baseline, the reference for all future verification.\n\n" + common,
+                "Register with Baselines",
+            )
+        return self._ask_authorization(
+            "Authorize batch registration without baselines",
+            f"Register {files} WITHOUT baselines?\n\nMode: registration WITHOUT baselines.",
+            "File contents will not be read and no trusted baselines will be created. The files will show "
+            "as UNVERIFIED and cannot be verified until a trusted baseline is explicitly authorized.\n\n"
+            + common,
+            "Register Without Baselines",
+        )
+
+    def _start_batch(self, files, with_baseline: bool) -> None:
+        paths = [f.path for f in files]
+        for path in paths:
+            self._discovery_table.set_batch_outcome(path, "Queued")
+        self._mode = _MODE_BATCH
+        self._batch = BatchRegistrar(
+            self._store, paths, with_baseline, make_worker=lambda path: HashWorker(path), parent=self
+        )
+        self._batch.progress.connect(self._on_batch_progress)
+        self._batch.file_finished.connect(self._on_batch_file)
+        self._batch.finished.connect(self._on_batch_done)
+        self._progress.setRange(0, len(paths))
+        self._progress.setValue(0)
+        self._progress.setVisible(True)
+        mode = "with baselines" if with_baseline else "without baselines"
+        self._discovery_summary.setText(f"Registering {len(paths)} files {mode}…")
+        self._status.setText(f"Batch registration started ({mode}). Each file is saved on its own.")
+        self._batch.start()
+        self._update_buttons()
+
+    @Slot(int, int, str, int, int, int)
+    def _on_batch_progress(self, done: int, total: int, current: str, registered: int, skipped: int, failed: int) -> None:
+        if self._closing:
+            return
+        self._progress.setMaximum(total)
+        self._progress.setValue(done)
+        where = f"Now processing: {current}." if current else "Last file finished."
+        self._discovery_summary.setText(
+            f"Completed {done} of {total} files. {where} "
+            f"{registered} registered, {skipped} skipped, {failed} failed."
+        )
+
+    @Slot(object)
+    def _on_batch_file(self, outcome: FileOutcome) -> None:
+        if self._closing:
+            return
+        self._discovery_table.set_batch_outcome(outcome.path, outcome.outcome, outcome.detail)
+        if outcome.record is not None:
+            self._discovery_table.mark_registered(outcome.path, outcome.record)
+
+    @Slot(object)
+    def _on_batch_done(self, summary: BatchSummary) -> None:
+        batch, self._batch = self._batch, None
+        if batch is not None:
+            batch.deleteLater()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        if self._closing:
+            return
+        for outcome in summary.outcomes:  # includes files that were never started
+            self._discovery_table.set_batch_outcome(outcome.path, outcome.outcome, outcome.detail)
+        self.refresh_list()
+        text = summary.text()
+        if summary.cancelled:
+            text += " Files already registered stay registered; the rest were left untouched."
+        self._discovery_summary.setText(text)
+        self._status.setText(text)
+        self._update_buttons()
+
     def register_discovered(self, with_baseline: bool) -> None:
         """Register the selected discovered file through the existing authorized workflows."""
-        if self._thread is not None or self._store is None:
+        if self._busy() or self._store is None:
             return
         entry = self._discovery_table.selected_file()
         if entry is None:
@@ -455,7 +603,7 @@ class MainWindow(QMainWindow):
         right now, so a registered file that has gone missing can still be
         verified (and reported as MISSING).
         """
-        if self._thread is not None:
+        if self._busy():
             return False  # one operation at a time
         self._clear_result()
         self._selected_path = None
@@ -473,7 +621,7 @@ class MainWindow(QMainWindow):
 
     def verify_selected(self) -> None:
         """Hash a registered file and compare it with its trusted baseline (read-only)."""
-        if self._thread is not None or self._selected_path is None:
+        if self._busy() or self._selected_path is None:
             return
         if self._store is None:
             self._status.setText("Verification is unavailable: local storage could not be opened.")
@@ -504,7 +652,7 @@ class MainWindow(QMainWindow):
 
     def verify_list_selection(self) -> None:
         """Verify the file selected in the registered-file list (same path as the button above)."""
-        if self._thread is not None or self._store is None:
+        if self._busy() or self._store is None:
             return
         record = self._list.selected_record()
         if record is None:
@@ -519,7 +667,7 @@ class MainWindow(QMainWindow):
         Needs explicit authorization first. The file is then hashed with the
         existing hashing code, and only a successful hash is recorded.
         """
-        if self._thread is not None or self._store is None:
+        if self._busy() or self._store is None:
             return
         listed = self._list.selected_record()
         if listed is None:
@@ -586,7 +734,7 @@ class MainWindow(QMainWindow):
 
     def register_selected(self) -> None:
         """Ask for explicit authorization, then hash and register with a baseline."""
-        if self._thread is not None or self._selected_path is None:
+        if self._busy() or self._selected_path is None:
             return
         if self._store is None:
             self._status.setText("Registration is unavailable: local storage could not be opened.")
@@ -604,7 +752,7 @@ class MainWindow(QMainWindow):
         The file's contents are never read or hashed here (only its metadata is
         looked at), and no baseline is created. The file stays UNVERIFIED.
         """
-        if self._thread is not None or self._selected_path is None:
+        if self._busy() or self._selected_path is None:
             return
         if self._store is None:
             self._status.setText("Registration is unavailable: local storage could not be opened.")
@@ -715,6 +863,14 @@ class MainWindow(QMainWindow):
             self._status.setText("SHA-256 hash copied to the clipboard.")
 
     def _cancel_hashing(self) -> None:
+        if self._batch is not None:
+            self._batch.request_cancel()
+            self._cancel_button.setEnabled(False)
+            self._status.setText(
+                "Cancelling the batch: no new files will start, the file being read stops at its next "
+                "read boundary and is not registered, and files already registered stay registered."
+            )
+            return
         if self._worker is not None:
             self._worker.request_cancel()
             self._cancel_button.setEnabled(False)
@@ -723,7 +879,7 @@ class MainWindow(QMainWindow):
     # -- background hashing ----------------------------------------------------
 
     def _start(self, mode: str) -> None:
-        if self._thread is not None or self._selected_path is None:
+        if self._busy() or self._selected_path is None:
             return
         self._mode = mode
         # Every operation starts from a clean slate: a result from an earlier
@@ -939,7 +1095,7 @@ class MainWindow(QMainWindow):
         self._progress.setValue(0)
 
     def _update_buttons(self) -> None:
-        busy = self._thread is not None
+        busy = self._busy()
         has_file = self._selected_path is not None
         self._select_button.setEnabled(not busy)
         self._discover_button.setEnabled(not busy)
@@ -953,6 +1109,17 @@ class MainWindow(QMainWindow):
         )
         self._disc_register_button.setEnabled(can_register)
         self._disc_register_nobaseline_button.setEnabled(can_register)
+        table = self._discovery_table
+        can_batch = self._store is not None and not busy and bool(table.selected_eligible_files())
+        self._batch_baseline_button.setEnabled(can_batch)
+        self._batch_nobaseline_button.setEnabled(can_batch)
+        self._select_all_button.setEnabled(not busy and table.eligible_count() > 0)
+        self._clear_selection_button.setEnabled(not busy and table.selected_count() > 0)
+        self._selection_label.setText(
+            f"Selected: {table.selected_count()} · "
+            f"eligible to register: {len(table.selected_eligible_files())} of {table.selected_count()} selected · "
+            f"eligible in this list: {table.eligible_count()}"
+        )
         self._hash_button.setEnabled(has_file and not busy)
         self._register_button.setEnabled(has_file and not busy and self._store is not None)
         self._register_nobaseline_button.setEnabled(has_file and not busy and self._store is not None)
@@ -983,6 +1150,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         self._closing = True  # results that arrive after this are discarded, never recorded
+        if self._batch is not None:
+            self._batch.abort()  # cancel, wait for the hashing thread, and emit nothing more
+            self._batch = None
         if self._thread is not None:
             if self._worker is not None:
                 self._worker.request_cancel()

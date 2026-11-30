@@ -2161,3 +2161,436 @@ def test_registration_buttons_are_unavailable_without_storage(app, plain_window,
     assert not plain_window._disc_register_button.isEnabled()
     plain_window.register_discovered(True)
     assert plain_window._thread is None
+
+
+# -- Slice 8: reviewed batch registration ---------------------------------------------------------------------------------
+
+
+def wait_batch(app, window, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while window._batch is not None:
+        app.processEvents()
+        assert time.monotonic() < deadline, "the batch did not finish"
+        time.sleep(0.003)
+    app.processEvents()
+
+
+def select_rows(window, *names):
+    t = window._discovery_table
+    t.clearSelection()
+    t.setSelectionMode(t.SelectionMode.MultiSelection)  # programmatic multi-select without modifier keys
+    for name in names:
+        t.selectRow(next(i for i in range(t.rowCount()) if t.cell_text(i, 0) == name))
+    t.setSelectionMode(t.SelectionMode.ExtendedSelection)
+
+
+def authorize_batch(monkeypatch, answer=True):
+    asked = []
+    monkeypatch.setattr(
+        MainWindow, "_confirm_batch", lambda self, with_baseline, count: asked.append((with_baseline, count)) or answer
+    )
+    return asked
+
+
+def batch_cell(window, name):
+    return disc_row(window, name)[6]
+
+
+def library_with_batch_candidates(tmp_path):
+    folder = make_folder(tmp_path)  # a.txt, README, disc1/track1.flac, disc1/track2.mp3, disc2/deeper/x.dat
+    return folder
+
+
+# multi-selection and counts
+
+def test_discovery_supports_selecting_several_files_and_counts_them(app, window, tmp_path):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    assert "Selected: 0" in window._selection_label.text() and "eligible in this list: 5" in window._selection_label.text()
+    select_rows(window, "a.txt", "README", "x.dat")
+    t = window._discovery_table
+    assert (t.selected_count(), len(t.selected_eligible_files()), t.eligible_count()) == (3, 3, 5)
+    assert "Selected: 3" in window._selection_label.text()
+    assert "eligible to register: 3 of 3 selected" in window._selection_label.text()
+    assert "eligible in this list: 5" in window._selection_label.text()
+
+
+def test_select_all_selects_only_eligible_files_and_clear_selection_empties_it(app, window, store, tmp_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    add_to_library(store, folder / "a.txt", b"abc")  # already registered
+    locked = str(folder / "disc1")
+    real = os.scandir
+    monkeypatch.setattr(
+        discovery.os, "scandir",
+        lambda p: (_ for _ in ()).throw(PermissionError(13, "denied")) if p == locked else real(p),
+    )
+    scan(app, window, folder)  # disc1 is skipped (its files are never listed); a.txt is already registered
+    t = window._discovery_table
+    assert sorted(r[0] for r in disc_rows(window)) == ["README", "a.txt", "disc1", "x.dat"]
+    assert t.eligible_count() == 2  # README and x.dat only
+    window.select_all_discovered()
+    assert t.selected_count() == 2
+    assert sorted(f.name for f in t.selected_eligible_files()) == ["README", "x.dat"]
+    selected_rows = {r for r in range(t.rowCount()) if t.selectionModel().isRowSelected(r)}
+    assert {t.cell_text(r, 0) for r in selected_rows} == {"README", "x.dat"}  # not a.txt, not the skipped folder
+    window.clear_discovery_selection()
+    assert t.selected_count() == 0 and "Selected: 0" in window._selection_label.text()
+    assert not window._clear_selection_button.isEnabled()
+
+
+def test_nothing_is_selected_or_registered_automatically(app, window, tmp_path, db_path):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    t = window._discovery_table
+    assert t.selected_count() == 0 and not window._batch_baseline_button.isEnabled() and not window._batch_nobaseline_button.isEnabled()
+    window.select_all_discovered()  # selecting is not registering
+    assert row_counts(db_path) == (0, 0) and window._batch is None
+    assert window._batch_baseline_button.isEnabled() and window._batch_nobaseline_button.isEnabled()
+
+
+def test_ineligible_rows_can_be_selected_but_are_never_part_of_a_batch(app, window, store, tmp_path):
+    folder = library_with_batch_candidates(tmp_path)
+    add_to_library(store, folder / "a.txt", b"abc")
+    scan(app, window, folder)
+    select_rows(window, "a.txt", "README")
+    t = window._discovery_table
+    assert t.selected_count() == 2 and [f.name for f in t.selected_eligible_files()] == ["README"]
+    assert "eligible to register: 1 of 2 selected" in window._selection_label.text()
+    select_rows(window, "a.txt")
+    assert not window._batch_baseline_button.isEnabled()  # only an already-registered file is selected
+
+
+def test_single_file_buttons_need_exactly_one_selected_file(app, window, tmp_path):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    select_rows(window, "a.txt")
+    assert window._disc_register_button.isEnabled()
+    select_rows(window, "a.txt", "README")
+    assert not window._disc_register_button.isEnabled() and not window._disc_register_nobaseline_button.isEnabled()
+    assert window._batch_baseline_button.isEnabled()
+
+
+# authorization
+
+@pytest.mark.parametrize("with_baseline", [True, False])
+def test_the_batch_dialog_defaults_to_cancel_and_states_count_mode_and_safety(app, window, monkeypatch, with_baseline):
+    seen = {}
+
+    def fake_exec(self):
+        seen["default"], seen["escape"] = self.defaultButton().text(), self.escapeButton().text()
+        seen["buttons"] = sorted(b.text() for b in self.buttons())
+        seen["text"] = self.text() + "\n" + self.informativeText()
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    assert window._confirm_batch(with_baseline, 7) is False  # nothing clicked: closing/Escape cancels
+    assert seen["default"] == "Cancel" and seen["escape"] == "Cancel"
+    assert "7 files" in seen["text"] and "Cancel" in seen["buttons"]
+    assert "saved on its own" in seen["text"] and "never changed or replaced" in seen["text"]
+    assert "stay registered" in seen["text"] and "read boundary" in seen["text"]
+    if with_baseline:
+        assert "WITH baselines" in seen["text"] and "read in full to calculate its SHA-256" in seen["text"]
+        assert "Register with Baselines" in seen["buttons"]
+    else:
+        assert "WITHOUT baselines" in seen["text"] and "will not be read" in seen["text"]
+        assert "no trusted baselines will be created" in seen["text"] and "UNVERIFIED" in seen["text"]
+        assert "Register Without Baselines" in seen["buttons"]
+
+
+def test_one_file_is_described_in_the_singular(app, window, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: seen.setdefault("t", self.text()) and 0)
+    window._confirm_batch(True, 1)
+    assert "1 file " in seen["t"] and "1 files" not in seen["t"]
+
+
+@pytest.mark.parametrize("with_baseline", [True, False])
+def test_declining_the_batch_registers_nothing(app, window, tmp_path, db_path, monkeypatch, with_baseline):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    window.select_all_discovered()
+    asked = authorize_batch(monkeypatch, False)
+    window.register_batch(with_baseline)
+    assert asked == [(with_baseline, 5)] and window._batch is None
+    assert row_counts(db_path) == (0, 0) and "Nothing was recorded" in window._status.text()
+    assert all(r[6] == "—" for r in disc_rows(window))  # no result was assigned to anything
+
+
+def test_a_batch_needs_a_selection(app, window, tmp_path, db_path, monkeypatch):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    asked = authorize_batch(monkeypatch, True)
+    window.register_batch(True)
+    assert asked == [] and "Select at least one eligible file" in window._status.text() and row_counts(db_path) == (0, 0)
+
+
+def test_batch_is_unavailable_without_storage(app, plain_window, tmp_path, monkeypatch):
+    scan(app, plain_window, library_with_batch_candidates(tmp_path))
+    plain_window.select_all_discovered()
+    asked = authorize_batch(monkeypatch, True)
+    assert not plain_window._batch_baseline_button.isEnabled()
+    plain_window.register_batch(True)
+    assert asked == [] and plain_window._batch is None
+
+
+# running batches through the window
+
+def test_batch_with_baselines_registers_every_selected_file(app, window, store, tmp_path, db_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    scan(app, window, folder)
+    window.select_all_discovered()
+    asked = authorize_batch(monkeypatch, True)
+    before = tree_snapshot(folder)
+    window.register_batch(True)
+    wait_batch(app, window)
+    assert asked == [(True, 5)]
+    assert row_counts(db_path) == (5, 5)
+    for r in disc_rows(window):
+        assert r[5] == "Registered, with baseline" and r[6] == "Registered with baseline"
+    assert sorted(r[0] for r in table_rows(window)) == ["README", "a.txt", "track1.flac", "track2.mp3", "x.dat"]  # the registered list too
+    assert "Batch finished. 5 registered, 0 skipped, 0 failed, 0 not processed (of 5)." in window._discovery_summary.text()
+    assert window._status.text() == window._discovery_summary.text()
+    assert tree_snapshot(folder) == before  # the files were only read
+    assert window._thread is None and window._batch is None and window._select_button.isEnabled()
+    assert window._progress.maximum() == 100  # restored for the other operations
+
+
+def test_batch_without_baselines_never_reads_the_files(app, window, store, tmp_path, db_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    scan(app, window, folder)
+    window.select_all_discovered()
+    forbid_reading(monkeypatch)
+    authorize_batch(monkeypatch, True)
+    window.register_batch(False)
+    wait_batch(app, window)
+    assert row_counts(db_path) == (5, 0)
+    assert all(r[5] == "Registered, no baseline" and r[6] == "Registered without baseline" for r in disc_rows(window))
+    assert "5 registered" in window._discovery_summary.text()
+    assert all(store.get_by_path(f).baseline_sha256 is None for f in (folder / "a.txt", folder / "README"))
+
+
+def test_only_the_selected_files_are_registered(app, window, tmp_path, db_path, monkeypatch):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    select_rows(window, "a.txt", "x.dat")
+    authorize_batch(monkeypatch, True)
+    window.register_batch(False)
+    wait_batch(app, window)
+    assert row_counts(db_path) == (2, 0)
+    assert disc_row(window, "README")[5] == "Not registered" and disc_row(window, "README")[6] == "—"
+
+
+def test_a_file_registered_after_selection_is_skipped_not_overwritten(app, window, store, tmp_path, db_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    scan(app, window, folder)
+    select_rows(window, "a.txt", "README")
+    existing = add_to_library(store, folder / "a.txt", b"abc")  # registered after the review, before the batch
+    authorize_batch(monkeypatch, True)
+    window.register_batch(True)
+    wait_batch(app, window)
+    assert batch_cell(window, "a.txt") == "Already registered" and batch_cell(window, "README") == "Registered with baseline"
+    assert store.get_by_path(folder / "a.txt") == existing  # untouched
+    assert row_counts(db_path) == (2, 2)
+    assert "1 registered, 1 skipped, 0 failed" in window._discovery_summary.text()
+
+
+def test_every_failure_kind_is_shown_per_file_and_the_rest_still_register(app, window, store, tmp_path, db_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    scan(app, window, folder)
+    window.select_all_discovered()
+    (folder / "README").unlink()  # missing by the time it is processed
+    real = main_window.hash_file
+
+    def with_faults(path, **kwargs):
+        name = os.path.basename(str(path))
+        if name == "track1.flac":
+            raise HashingError("Access denied: track1.flac", "inaccessible")
+        if name == "track2.mp3":
+            raise HashingError("The file changed while it was being read.", "changed")
+        if name == "x.dat":
+            raise RuntimeError("unexpected")
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(main_window, "hash_file", with_faults)
+    authorize_batch(monkeypatch, True)
+    window.register_batch(True)
+    wait_batch(app, window)
+    assert batch_cell(window, "a.txt") == "Registered with baseline"
+    assert batch_cell(window, "README") == "Missing"
+    assert batch_cell(window, "track1.flac") == "Inaccessible"
+    assert batch_cell(window, "track2.mp3") == "Changed during hashing"
+    assert batch_cell(window, "x.dat") == "Hashing failed"
+    assert row_counts(db_path) == (1, 1)  # only the good file; no partial records for the others
+    assert disc_row(window, "README")[5] == "Not registered"
+    assert "1 registered, 0 skipped, 4 failed, 0 not processed (of 5)" in window._discovery_summary.text()
+
+
+def test_a_storage_failure_for_one_file_does_not_affect_the_others(app, window, store, tmp_path, db_path, monkeypatch):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    window.select_all_discovered()
+    real = store.add_registration_without_baseline
+
+    def flaky(path, size):
+        if os.path.basename(str(path)) == "README":
+            raise StorageError("the database is locked")
+        return real(path, size)
+
+    monkeypatch.setattr(store, "add_registration_without_baseline", flaky)
+    authorize_batch(monkeypatch, True)
+    window.register_batch(False)
+    wait_batch(app, window)
+    assert batch_cell(window, "README") == "Registration/storage failed" and row_counts(db_path) == (4, 0)
+    assert disc_row(window, "README")[5] == "Not registered"
+    assert disc_row(window, "a.txt")[5] == "Registered, no baseline"
+
+
+# progress, locking and cancellation
+
+def test_the_window_is_locked_and_shows_progress_while_a_batch_runs(app, window, tmp_path, db_path, monkeypatch):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    window.select_all_discovered()
+    monkeypatch.setattr(main_window, "hash_file", slow_batch_hash(seconds=0.15))
+    authorize_batch(monkeypatch, True)
+    window.register_batch(True)
+    app.processEvents()
+    assert window._batch is not None and window._cancel_button.isEnabled()
+    for control in (window._select_button, window._discover_button, window._batch_baseline_button,
+                    window._batch_nobaseline_button, window._select_all_button, window._discovery_table,
+                    window._list, window._register_button, window._hash_button):
+        assert not control.isEnabled()
+    window.register_batch(True)  # a second batch cannot start
+    window.discover_folder(str(tmp_path))
+    seen_values, texts = set(), set()
+    deadline = time.monotonic() + 20
+    while window._batch is not None:
+        app.processEvents()
+        seen_values.add(window._progress.value())
+        texts.add(window._discovery_summary.text()[:22])
+        assert time.monotonic() < deadline
+        time.sleep(0.003)
+    assert {1, 2, 3} <= seen_values  # the bar advanced file by file
+    assert any(t.startswith("Completed ") for t in texts)
+    assert row_counts(db_path) == (5, 5)
+
+
+def slow_batch_hash(seconds=0.0, slow_names=None, honour_cancel=True):
+    real = main_window.hash_file
+
+    def fake(path, **kwargs):
+        if slow_names is None or os.path.basename(str(path)) in slow_names:
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                if honour_cancel and kwargs.get("cancel_check") and kwargs["cancel_check"]():
+                    raise HashingCancelled()
+                time.sleep(0.004)
+        return real(path, **kwargs)
+
+    return fake
+
+
+def test_the_progress_text_names_the_current_file_and_the_counts(app, window, tmp_path, monkeypatch):
+    import re
+
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    window.select_all_discovered()
+    monkeypatch.setattr(main_window, "hash_file", slow_batch_hash(seconds=0.12))
+    authorize_batch(monkeypatch, True)
+    window.register_batch(True)
+    names, with_counts = [], False
+    while window._batch is not None:
+        app.processEvents()
+        text = window._discovery_summary.text()
+        found = re.search(r"Completed (\d+) of 5 files\. Now processing: (.+?)\. (\d+) registered, (\d+) skipped, (\d+) failed", text)
+        if found:
+            with_counts = True
+            if found.group(2) not in names:
+                names.append(found.group(2))
+        time.sleep(0.003)
+    assert names == ["a.txt", "README", "track1.flac", "track2.mp3", "x.dat"]  # every file announced, in order
+    assert with_counts
+
+
+def test_cancel_between_files_keeps_earlier_registrations(app, window, tmp_path, db_path, monkeypatch):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    window.select_all_discovered()
+    authorize_batch(monkeypatch, True)
+    window.register_batch(False)
+    original = window._on_batch_file
+    done = {"n": 0}
+
+    def cancel_after_two(outcome):
+        original(outcome)
+        done["n"] += 1
+        if done["n"] == 2:
+            window._cancel_hashing()
+
+    window._batch.file_finished.disconnect(window._on_batch_file)
+    window._batch.file_finished.connect(cancel_after_two)
+    wait_batch(app, window)
+    assert row_counts(db_path) == (2, 0)
+    results = [r[6] for r in disc_rows(window)]
+    assert results.count("Registered without baseline") == 2 and results.count("Not processed") == 3
+    text = window._discovery_summary.text()
+    assert "Batch cancelled. 2 registered" in text and "3 not processed" in text
+    assert "Files already registered stay registered; the rest were left untouched." in text
+    assert window._select_button.isEnabled() and window._batch is None
+
+
+def test_cancel_during_hashing_stops_the_file_and_keeps_earlier_ones(app, window, tmp_path, db_path, monkeypatch):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    window.select_all_discovered()
+    monkeypatch.setattr(main_window, "hash_file", slow_batch_hash(seconds=60, slow_names={"README"}))
+    authorize_batch(monkeypatch, True)
+    window.register_batch(True)
+    deadline = time.monotonic() + 20
+    while "README" not in window._discovery_summary.text() and time.monotonic() < deadline:  # README is being "read"
+        app.processEvents()
+        time.sleep(0.003)
+    window._cancel_hashing()
+    assert not window._cancel_button.isEnabled()
+    assert "stays registered" in window._status.text() or "stay registered" in window._status.text()
+    assert "next read boundary" in window._status.text()  # the real behaviour is explained, not "instant"
+    started = time.monotonic()
+    wait_batch(app, window)
+    assert time.monotonic() - started < 10
+    assert batch_cell(window, "a.txt") == "Registered with baseline"
+    assert batch_cell(window, "README") == "Cancelled" and disc_row(window, "README")[5] == "Not registered"
+    assert row_counts(db_path) == (1, 1)
+    assert [r[6] for r in disc_rows(window)].count("Not processed") == 3
+
+
+def test_closing_the_window_during_a_batch_is_safe(app, store, tmp_path, db_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    w = MainWindow(store=store)
+    w.show()
+    scan(app, w, folder)
+    w.select_all_discovered()
+    monkeypatch.setattr(main_window, "hash_file", slow_batch_hash(seconds=60))
+    authorize_batch(monkeypatch, True)
+    w.register_batch(True)
+    for _ in range(40):
+        app.processEvents()
+        time.sleep(0.005)
+    started = time.monotonic()
+    w.close()
+    assert time.monotonic() - started < 10 and w._batch is None
+    for _ in range(40):
+        app.processEvents()
+        time.sleep(0.003)
+    assert row_counts(db_path) == (0, 0)  # nothing half-saved
+
+
+def test_single_file_workflows_still_work_after_a_batch(app, window, store, tmp_path, db_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    scan(app, window, folder)
+    select_rows(window, "a.txt", "README")
+    authorize_batch(monkeypatch, True)
+    window.register_batch(True)
+    wait_batch(app, window)
+    scan(app, window, folder)  # rescan: the other three are still eligible
+    select_rows(window, "x.dat")
+    authorize(monkeypatch, True)
+    window.register_discovered(True)  # the one-file workflow, with its own dialog
+    wait_until_idle(app, window)
+    assert row_counts(db_path) == (3, 3)
+    list_verify(app, window, "a.txt")  # and verification from the list
+    assert table_rows(window)[row_for(window, "a.txt")][3] == "MATCH"
+    window._tabs.setCurrentIndex(0)
+    abc = tmp_path / "top_level.txt"
+    abc.write_bytes(b"abc")
+    register(app, window, abc, monkeypatch)  # and the top-level single-file registration
+    assert row_counts(db_path) == (4, 4)

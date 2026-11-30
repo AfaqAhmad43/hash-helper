@@ -375,6 +375,9 @@ class Store:
                     "VALUES (?, ?, ?, ?, ?)",
                     (absolute, key, file_name, size_bytes, now),
                 ).lastrowid
+                # Built BEFORE the commit, so that nothing which could fail is left to run after it:
+                # a failure here rolls everything back, and once COMMIT has succeeded only `return` remains.
+                record = RegisteredFile(file_id, absolute, file_name, size_bytes, now, None, None, None)
         except sqlite3.IntegrityError as exc:
             if self.get_by_path(path) is not None:
                 raise AlreadyRegisteredError(
@@ -383,7 +386,7 @@ class Store:
             raise StorageError(f"The registration could not be saved (nothing was recorded): {exc}") from exc
         except sqlite3.Error as exc:
             raise StorageError(f"The registration could not be saved (nothing was recorded): {exc}") from exc
-        return RegisteredFile(file_id, absolute, file_name, size_bytes, now, None, None, None)
+        return record
 
     def add_initial_baseline(self, file_id: int, result: HashResult) -> RegisteredFile:
         """Create the initial baseline for an EXISTING registration that has none.
@@ -461,6 +464,9 @@ class Store:
                     "VALUES (?, 'SHA-256', ?, ?, ?, ?)",
                     (file_id, result.sha256, result.size, now, ORIGIN_INITIAL_REGISTRATION),
                 )
+                # Built BEFORE the commit (see add_registration_without_baseline): nothing that can
+                # fail is left to run once the transaction has committed.
+                record = RegisteredFile(file_id, absolute, file_name, result.size, now, result.sha256, now, result.size)
         except sqlite3.IntegrityError as exc:
             if self.get_by_path(result.path) is not None:
                 raise AlreadyRegisteredError(
@@ -469,9 +475,7 @@ class Store:
             raise StorageError(f"The registration could not be saved (nothing was recorded): {exc}") from exc
         except sqlite3.Error as exc:
             raise StorageError(f"The registration could not be saved (nothing was recorded): {exc}") from exc
-        # Built from what was just committed, so a read failure cannot make a
-        # successful registration look like a failed one.
-        return RegisteredFile(file_id, absolute, file_name, result.size, now, result.sha256, now, result.size)
+        return record
 
 
 _SELECT = (

@@ -47,15 +47,15 @@ def record(path, baseline=True):
 
 def test_headers(table):
     assert [table.horizontalHeaderItem(c).text() for c in range(table.columnCount())] == list(HEADERS)
-    assert HEADERS == ("File name", "Full path", "Size", "Outcome", "Accessibility / details", "Registration")
+    assert HEADERS == ("File name", "Full path", "Size", "Outcome", "Accessibility / details", "Registration", "Batch result")
 
 
 def test_found_files_and_skipped_entries_are_shown(table):
     table.show_result(result(), {})
     assert table.rowCount() == 3
-    assert [table.cell_text(0, c) for c in range(6)] == ["a.txt", r"C:\lib\a.txt", "3 bytes", "Found", "No restrictions reported", NOT_REGISTERED]
+    assert [table.cell_text(0, c) for c in range(7)] == ["a.txt", r"C:\lib\a.txt", "3 bytes", "Found", "No restrictions reported", NOT_REGISTERED, "—"]
     assert table.cell_text(1, 2) == "1,234 bytes"
-    assert [table.cell_text(2, c) for c in range(6)] == ["locked", r"C:\lib\locked", "—", SKIPPED_DIRECTORY, "Access is denied", "—"]
+    assert [table.cell_text(2, c) for c in range(7)] == ["locked", r"C:\lib\locked", "—", SKIPPED_DIRECTORY, "Access is denied", "—", "—"]
 
 
 def test_cells_are_read_only(table):
@@ -99,3 +99,63 @@ def test_clear_and_reload(table):
 
 def test_format_bytes():
     assert format_bytes(0) == "0 bytes" and format_bytes(1234567) == "1,234,567 bytes"
+
+
+# -- selection API used by batch registration ------------------------------------------------------------------------------
+
+
+def many_files():
+    return DiscoveryResult(
+        root=r"C:\lib",
+        files=[DiscoveredFile(f"f{i}.txt", rf"C:\lib\f{i}.txt", i, "No restrictions reported") for i in range(5)],
+        skipped=[SkippedEntry(r"C:\lib\locked", SKIPPED_DIRECTORY, "Access is denied")],
+    )
+
+
+def test_counts_with_nothing_selected(table):
+    known = {path_key(r"C:\lib\f0.txt"): record(r"C:\lib\f0.txt")}  # f0 is already registered
+    table.show_result(many_files(), known)
+    assert (table.selected_count(), table.eligible_count(), table.selected_eligible_files()) == (0, 4, [])
+
+
+def test_several_rows_can_be_selected(table):
+    table.show_result(many_files(), {})
+    assert table.selectionMode() == QAbstractItemView.SelectionMode.ExtendedSelection
+    table.selectionModel().select(table.model().index(1, 0), table.selectionModel().SelectionFlag.Select | table.selectionModel().SelectionFlag.Rows)
+    table.selectionModel().select(table.model().index(3, 0), table.selectionModel().SelectionFlag.Select | table.selectionModel().SelectionFlag.Rows)
+    assert table.selected_count() == 2
+    assert [f.name for f in table.selected_eligible_files()] == ["f1.txt", "f3.txt"]  # in list order
+    assert table.selected_file() is None  # "the one selected file" needs exactly one
+
+
+def test_select_all_picks_only_eligible_files(table):
+    known = {path_key(r"C:\lib\f0.txt"): record(r"C:\lib\f0.txt"), path_key(r"C:\lib\f2.txt"): record(r"C:\lib\f2.txt", baseline=False)}
+    table.show_result(many_files(), known)
+    table.select_all_eligible()
+    assert [f.name for f in table.selected_eligible_files()] == ["f1.txt", "f3.txt", "f4.txt"]
+    assert table.selected_count() == 3  # the registered files and the skipped folder were not selected
+    table.clear_selection()
+    assert table.selected_count() == 0 and table.selected_eligible_files() == []
+
+
+def test_a_selected_row_that_becomes_registered_is_no_longer_eligible(table):
+    table.show_result(many_files(), {})
+    table.select_all_eligible()
+    assert len(table.selected_eligible_files()) == 5
+    table.mark_registered(r"C:\lib\f2.txt", record(r"C:\lib\f2.txt"))
+    assert table.selected_count() == 5 and len(table.selected_eligible_files()) == 4 and table.eligible_count() == 4
+
+
+def test_a_selected_skipped_entry_is_not_a_file_and_never_eligible(table):
+    table.show_result(many_files(), {})
+    table.selectRow(5)  # the skipped folder
+    assert table.selected_count() == 0 and table.selected_eligible_files() == [] and table.selected_file() is None
+
+
+def test_batch_results_are_shown_per_file(table):
+    table.show_result(many_files(), {})
+    table.set_batch_outcome(r"C:\lib\f1.txt", "Missing", "The file was not found.")
+    assert table.cell_text(1, 6) == "Missing" and table.item(1, 6).toolTip() == "The file was not found."
+    assert table.cell_text(0, 6) == "—"
+    table.set_batch_outcome(r"C:\elsewhere\z", "Missing")  # not listed: ignored
+    assert table.rowCount() == 6

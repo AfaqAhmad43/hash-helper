@@ -9,15 +9,15 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QObject, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem
 
 from .discovery import FOUND, DiscoveredFile, DiscoveryResult, discover
 from .storage import RegisteredFile, path_key
 
-HEADERS = ("File name", "Full path", "Size", "Outcome", "Accessibility / details", "Registration")
-_NAME, _PATH, _SIZE, _OUTCOME, _DETAILS, _REGISTRATION = range(6)
+HEADERS = ("File name", "Full path", "Size", "Outcome", "Accessibility / details", "Registration", "Batch result")
+_NAME, _PATH, _SIZE, _OUTCOME, _DETAILS, _REGISTRATION, _BATCH = range(7)
 NOT_REGISTERED = "Not registered"
 
 
@@ -69,7 +69,10 @@ class DiscoveredFileTable(QTableWidget):
         self.verticalHeader().setVisible(False)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        # Several files can be selected for a reviewed batch registration. Rows that are
+        # not eligible (skipped entries, already-registered files) can be looked at, but
+        # are never part of what a registration acts on.
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setAlternatingRowColors(True)
         self.setWordWrap(False)
         header = self.horizontalHeader()
@@ -95,12 +98,12 @@ class DiscoveredFileTable(QTableWidget):
             for row, found in enumerate(result.files):
                 self._set(row, (
                     found.name, found.path, format_bytes(found.size), FOUND, found.details,
-                    registration_text(registered.get(path_key(found.path))),
+                    registration_text(registered.get(path_key(found.path))), "—",
                 ))
             for offset, skipped in enumerate(result.skipped):
                 row = len(result.files) + offset
                 name = os.path.basename(skipped.path.rstrip("\\/")) or skipped.path
-                self._set(row, (name, skipped.path, "—", skipped.outcome, skipped.details, "—"), skipped=True)
+                self._set(row, (name, skipped.path, "—", skipped.outcome, skipped.details, "—", "—"), skipped=True)
         finally:
             self.setUpdatesEnabled(True)
 
@@ -111,18 +114,61 @@ class DiscoveredFileTable(QTableWidget):
             if existing and existing == key:
                 self._set_cell(row, _REGISTRATION, registration_text(record))
 
+    def set_batch_outcome(self, path: str, outcome: str, detail: str = "") -> None:
+        """Show what a batch registration did with this file."""
+        key = path_key(path)
+        for row, existing in enumerate(self._path_keys):
+            if existing and existing == key:
+                self._set_cell(row, _BATCH, outcome)
+                item = self.item(row, _BATCH)
+                if item and detail:
+                    item.setToolTip(detail)
+
     # -- selection ----------------------------------------------------------------
 
+    def _selected_rows(self) -> list[int]:
+        model = self.selectionModel()
+        return sorted(index.row() for index in model.selectedRows()) if model else []
+
     def selected_file(self) -> DiscoveredFile | None:
-        """The selected row if it is a found file (skipped entries give None)."""
-        rows = self.selectionModel().selectedRows() if self.selectionModel() else []
-        return self._rows[rows[0].row()] if rows else None
+        """The one selected file. None unless exactly one row is selected and it is a found file."""
+        rows = self._selected_rows()
+        return self._rows[rows[0]] if len(rows) == 1 else None
 
     def selected_registration_text(self) -> str | None:
-        rows = self.selectionModel().selectedRows() if self.selectionModel() else []
-        if not rows or self._rows[rows[0].row()] is None:
+        rows = self._selected_rows()
+        if len(rows) != 1 or self._rows[rows[0]] is None:
             return None
-        return self.cell_text(rows[0].row(), _REGISTRATION)
+        return self.cell_text(rows[0], _REGISTRATION)
+
+    def _is_eligible(self, row: int) -> bool:
+        return self._rows[row] is not None and self.cell_text(row, _REGISTRATION) == NOT_REGISTERED
+
+    def selected_count(self) -> int:
+        """Selected FILES (skipped entries are not files)."""
+        return sum(1 for row in self._selected_rows() if self._rows[row] is not None)
+
+    def selected_eligible_files(self) -> list[DiscoveredFile]:
+        """Selected files that can be registered right now, in list order."""
+        return [self._rows[row] for row in self._selected_rows() if self._is_eligible(row)]
+
+    def eligible_count(self) -> int:
+        """Every file in the list that is not registered yet (what Select All would select)."""
+        return sum(1 for row in range(len(self._rows)) if self._is_eligible(row))
+
+    def select_all_eligible(self) -> None:
+        """Select every eligible file. Skipped and already-registered entries are left out."""
+        selection = QItemSelection()
+        for row in range(len(self._rows)):
+            if self._is_eligible(row):
+                selection.select(self.model().index(row, 0), self.model().index(row, len(HEADERS) - 1))
+        self.selectionModel().select(
+            selection,
+            QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+        )
+
+    def clear_selection(self) -> None:
+        self.clearSelection()
 
     def select_path(self, path: str) -> None:
         key = path_key(path)

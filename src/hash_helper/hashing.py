@@ -73,6 +73,8 @@ def hash_file(
     """
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
+    if cancel_check and cancel_check():
+        raise HashingCancelled()  # cancelled before starting: the file is not even opened
 
     file_path = Path(path)
     if file_path.is_dir():
