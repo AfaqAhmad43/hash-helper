@@ -734,7 +734,7 @@ class Store:
     def list_registered(self) -> list[RegisteredFile]:
         """All registered files, oldest registration first. Read-only."""
         try:
-            rows = self._conn.execute(_SELECT + " ORDER BY f.id").fetchall()
+            rows = self._conn.execute(_SELECT_ALL + " ORDER BY f.id").fetchall()
         except sqlite3.Error as exc:
             raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
         return [_to_record(row) for row in rows]
@@ -1142,12 +1142,23 @@ class Store:
             ).fetchall()
         except sqlite3.Error as exc:
             raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
-        latest_by_file = {row[2]: StoredResult(*row) for row in latest}
-        definitive_by_file = {row[2]: StoredResult(*row) for row in definitive}
+        # A file's latest attempt, latest result and latest definitive result are very often the SAME stored row.
+        # StoredResult is immutable, so each distinct row is built once and shared (identical values; far fewer
+        # objects to create and keep when a library has been verified many times).
+        built: dict[int, StoredResult] = {}
+
+        def stored(row) -> StoredResult:
+            result = built.get(row[0])
+            if result is None:
+                result = built[row[0]] = StoredResult(*row)
+            return result
+
+        latest_by_file = {row[2]: stored(row) for row in latest}
+        definitive_by_file = {row[2]: stored(row) for row in definitive}
         overview: dict[int, FileHistory] = {}
         for file_id, run_id, started_at, end_state, end_reason, *result in attempts:
             if result[0] is not None:  # the attempt has a result: its outcome IS the attempt's state
-                attempt = StoredResult(*result)
+                attempt = stored(result)
                 state, at, reason = attempt.outcome, attempt.checked_at, attempt.reason
             else:
                 state = {END_CANCELLED: ATTEMPT_CANCELLED, END_ABORTED: ATTEMPT_ABORTED}.get(
@@ -1170,6 +1181,19 @@ _SELECT = (
     "SELECT f.id, f.path, f.file_name, f.size_bytes, f.registered_at, b.sha256, b.created_at, b.size_bytes "
     "FROM registered_files f LEFT JOIN baselines b "
     "ON b.id = (SELECT MAX(id) FROM baselines WHERE file_id = f.id)"
+)
+
+
+# The same rows as _SELECT, for listing EVERY registration. _SELECT looks the newest baseline up once per file, and
+# the partial unique index on baselines(file_id) cannot serve that lookup, so SQLite scans the whole baselines
+# table for each file: the time grows with the square of the library (20,000 files took 11 s, this takes 0.09 s).
+# Grouping once and joining gives identical rows. Single-file lookups keep using _SELECT, which is the cheaper
+# shape for one file.
+_SELECT_ALL = (
+    "SELECT f.id, f.path, f.file_name, f.size_bytes, f.registered_at, b.sha256, b.created_at, b.size_bytes "
+    "FROM registered_files f "
+    "LEFT JOIN (SELECT file_id, MAX(id) AS baseline_id FROM baselines GROUP BY file_id) m ON m.file_id = f.id "
+    "LEFT JOIN baselines b ON b.id = m.baseline_id"
 )
 
 

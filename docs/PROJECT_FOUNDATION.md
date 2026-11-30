@@ -429,6 +429,8 @@ The registered-file list should display:
 
 Where applicable, the list should also communicate when the file was last successfully verified.
 
+The list can be sorted by any column, searched by file name or path, and filtered by stored status (the last definitive result or the latest attempt). These only change which rows are shown and in what order: they never change a record, a baseline, or the files a verification run covers (Verify All always covers every registered file). The size shown is the size recorded when the file was registered. The list must stay responsive with libraries of 100,000 registered files. Advanced filtering and sorting (saved filters, multi-column sorts) remain deferred.
+
 A separate individual-file details view is not required initially.
 
 Underlying registration and verification history must still be preserved.

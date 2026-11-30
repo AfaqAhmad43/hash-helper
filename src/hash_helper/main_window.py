@@ -44,10 +44,11 @@ import stat
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QGridLayout,
     QGroupBox,
@@ -67,7 +68,7 @@ from . import __version__
 from .batch import BatchRegistrar, BatchSummary, FileOutcome
 from .discovery import DiscoveryResult
 from .discovery_view import NOT_REGISTERED, DiscoveredFileTable, DiscoveryWorker
-from .file_list import RegisteredFileTable, format_utc
+from .file_list import STATUS_FILTERS, RegisteredFileTable, format_utc
 from .history_view import VerificationHistoryView
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
 from .multi_verify import RunSummary, VerificationRunner
@@ -288,6 +289,43 @@ class MainWindow(QMainWindow):
         self._list.itemSelectionChanged.connect(self._update_buttons)
         self._list_note = QLabel()
         self._list_note.setWordWrap(True)
+        self._list_history_problem = False
+        self._list_search = QLineEdit()
+        self._list_search.setPlaceholderText("Search file name or path…")
+        self._list_search.setClearButtonEnabled(True)
+        self._list_search.setAccessibleName("Search registered files")
+        self._list_search.setToolTip(
+            "Shows only files whose name or path contains every word you type (Ctrl+F to jump here, "
+            "Esc to clear). Searching only changes what the list shows: Verify All still covers every "
+            "registered file."
+        )
+        self._list_status_filter = QComboBox()
+        self._list_status_filter.setAccessibleName("Filter registered files by stored status")
+        for label, mask in STATUS_FILTERS:
+            self._list_status_filter.addItem(label, mask)
+        self._list_status_filter.setToolTip(
+            "Filters by what is STORED about each file (its last definitive result or its latest attempt), "
+            "not by its current state. It never changes which files Verify All covers."
+        )
+        self._list_count = QLabel()
+        self._list_filter_timer = QTimer(self)
+        self._list_filter_timer.setSingleShot(True)
+        self._list_filter_timer.setInterval(150)  # wait for a pause in typing before filtering a large list
+        self._list_filter_timer.timeout.connect(self._apply_list_filter)
+        self._list_search.textChanged.connect(lambda _text: self._list_filter_timer.start())
+        self._list_status_filter.currentIndexChanged.connect(lambda _index: self._apply_list_filter())
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(self._list_search, 1)
+        filter_row.addWidget(self._list_status_filter)
+        filter_row.addWidget(self._list_count)
+        self._list_filter_bar = QWidget()
+        self._list_filter_bar.setLayout(filter_row)
+        filter_row.setContentsMargins(0, 0, 0, 0)
+        self.setTabOrder(self._list_search, self._list_status_filter)
+        self.setTabOrder(self._list_status_filter, self._list)
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Find), self, activated=self._focus_list_search)
+        clear_search = QShortcut(QKeySequence(Qt.Key.Key_Escape), self._list_search, activated=self._clear_list_search)
+        clear_search.setContext(Qt.ShortcutContext.WidgetShortcut)
         self._list_verify_button = QPushButton("Verify This File")
         self._list_verify_button.setToolTip("Verifies the one selected file.")
         self._list_verify_button.clicked.connect(self.verify_list_selection)
@@ -325,6 +363,7 @@ class MainWindow(QMainWindow):
         list_box = QGroupBox("Registered files")
         list_layout = QVBoxLayout(list_box)
         list_layout.addWidget(self._list_note)
+        list_layout.addWidget(self._list_filter_bar)
         list_layout.addWidget(self._list, 1)
         list_layout.addLayout(list_buttons)
         list_layout.addWidget(list_hint)
@@ -885,6 +924,7 @@ class MainWindow(QMainWindow):
         """Reload the registered files from the database (read-only)."""
         if self._store is None:
             self._list.setVisible(False)
+            self._list_filter_bar.setVisible(False)
             self._list_note.setText(
                 "The registered-file list is unavailable because local storage could not be opened."
             )
@@ -903,6 +943,8 @@ class MainWindow(QMainWindow):
             history, history_problem = None, str(exc)
         self._list.load(records, history)
         self._list.setVisible(bool(records))
+        self._list_filter_bar.setVisible(bool(records))
+        self._list_history_problem = history_problem is not None and bool(records)
         if history_problem is not None and records:
             self._list_note.setText(f"The stored verification history could not be loaded: {history_problem}")
             self._list_note.setVisible(True)
@@ -912,8 +954,45 @@ class MainWindow(QMainWindow):
                 "“Register and Create Baseline…” or “Register Without Baseline…” to add one."
             )
             self._list_note.setVisible(not records)
+        self._update_list_feedback()
         self._update_buttons()
         self._refresh_history_if_visible()
+
+    def _apply_list_filter(self) -> None:
+        """Apply the search and status choice. This only changes what the list shows, never what is verified."""
+        self._list_filter_timer.stop()
+        self._list.set_filter(self._list_search.text(), self._list_status_filter.currentData() or 0)
+        self._update_list_feedback()
+        self._update_buttons()
+
+    def _update_list_feedback(self) -> None:
+        total, shown = self._list.total_count(), self._list.rowCount()
+        filtered = bool(self._list_search.text().split()) or bool(self._list_status_filter.currentData())
+        if total == 0:
+            self._list_count.setText("")
+            return
+        self._list_count.setText(
+            f"Showing {shown:,} of {total:,} registered files" if filtered else f"{total:,} registered files"
+        )
+        if shown == 0 and not self._list_history_problem:
+            self._list_note.setText(
+                "No registered files match the current search and status filter. "
+                "The files are still registered, and Verify All still covers all of them."
+            )
+            self._list_note.setVisible(True)
+        elif not self._list_history_problem:
+            self._list_note.setVisible(False)
+
+    def _focus_list_search(self) -> None:
+        self._tabs.setCurrentIndex(0)
+        if self._list_filter_bar.isVisibleTo(self):
+            self._list_search.setFocus()
+            self._list_search.selectAll()
+
+    def _clear_list_search(self) -> None:
+        self._list_search.clear()
+        self._apply_list_filter()
+        self._list.setFocus()
 
     def _on_tab_changed(self, _index: int) -> None:
         self._refresh_history_if_visible()
@@ -1437,11 +1516,12 @@ class MainWindow(QMainWindow):
         self._progress.setVisible(busy)
         has_store = self._store is not None
         self._list.setEnabled(not busy)  # no conflicting operations while one is running
+        self._list_filter_bar.setEnabled(not busy)  # rows stay where they are while a run is saving results
         self._list_verify_button.setEnabled(
             has_store and not busy and self._list.selected_record() is not None
         )
         self._list_verify_selected_button.setEnabled(has_store and not busy and self._list.selected_count() > 0)
-        self._list_verify_all_button.setEnabled(has_store and not busy and self._list.rowCount() > 0)
+        self._list_verify_all_button.setEnabled(has_store and not busy and self._list.total_count() > 0)
         selected = self._list.selected_record()
         self._list_baseline_button.setEnabled(
             has_store and not busy and selected is not None and selected.baseline_sha256 is None

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from hash_helper import main_window
 from hash_helper.hashing import HashingCancelled, HashingError
+from hash_helper.file_list import ATTEMPT, DEFINITIVE, REGISTERED
 from hash_helper.main_window import MainWindow, format_size
 from hash_helper.storage import StorageError, Store
 
@@ -822,8 +823,8 @@ def test_list_is_loaded_with_every_registered_file_as_unverified(app, store, tmp
         rows = table_rows(w)
         assert [r[0] for r in rows] == ["one.bin", "two.bin"]
         assert rows[0][1] == os.path.abspath(tmp_path / "one.bin")
-        assert all(r[3] == "UNVERIFIED (never attempted)" and r[4] == "None yet" for r in rows)
-        assert len(rows[0][2]) == 19  # YYYY-MM-DD HH:MM:SS
+        assert all(r[ATTEMPT] == "UNVERIFIED (never attempted)" and r[DEFINITIVE] == "None yet" for r in rows)
+        assert len(rows[0][REGISTERED]) == 19  # YYYY-MM-DD HH:MM:SS
         assert w._list.isVisible() and not w._list_note.isVisible()
     finally:
         w.close()
@@ -863,7 +864,7 @@ def test_verify_from_list_match_updates_row_and_panel(app, window, store, tmp_pa
     before = db_dump(db_path)
     list_verify(app, window, "one.bin")
     row = table_rows(window)[0]
-    assert state(row[3]) == "MATCH" and "historical" in row[4] and "older than" not in row[4]
+    assert state(row[ATTEMPT]) == "MATCH" and "historical" in row[DEFINITIVE] and "older than" not in row[DEFINITIVE]
     assert integrity(window).startswith("MATCH") and window._status.text().startswith("MATCH:")
     assert window._values["File name"].text() == "one.bin"
     assert window._digest.text() == ABC
@@ -876,7 +877,7 @@ def test_verify_from_list_changed_keeps_baseline(app, window, store, tmp_path, d
     before = db_dump(db_path)
     (tmp_path / "one.bin").write_bytes(b"abd")  # the test's own synthetic file
     list_verify(app, window, "one.bin")
-    assert state(table_rows(window)[0][3]) == "CHANGED"
+    assert state(table_rows(window)[0][ATTEMPT]) == "CHANGED"
     assert db_dump(db_path) == before
     assert store.get_by_path(tmp_path / "one.bin").baseline_sha256 == ABC
 
@@ -887,7 +888,7 @@ def test_verify_from_list_missing_file(app, window, store, tmp_path, db_path):
     before = db_dump(db_path)
     (tmp_path / "gone.bin").unlink()  # already missing when verification starts
     list_verify(app, window, "gone.bin")
-    assert state(table_rows(window)[0][3]) == "MISSING"
+    assert state(table_rows(window)[0][ATTEMPT]) == "MISSING"
     assert "record and trusted baseline have been kept" in window._status.text()
     assert db_dump(db_path) == before  # record and baseline preserved
 
@@ -901,7 +902,7 @@ def test_verify_from_list_inaccessible_file(app, window, store, tmp_path, db_pat
         main_window, "hash_file", lambda *a, **k: (_ for _ in ()).throw(HashingError("Access denied", reason))
     )
     list_verify(app, window, "locked.bin")
-    assert state(table_rows(window)[0][3]) == "INACCESSIBLE"
+    assert state(table_rows(window)[0][ATTEMPT]) == "INACCESSIBLE"
     assert db_dump(db_path) == before
 
 
@@ -912,7 +913,7 @@ def test_each_row_keeps_its_own_status(app, window, store, tmp_path):
     (tmp_path / "b.bin").write_bytes(b"HELLO")
     list_verify(app, window, "a.bin")
     list_verify(app, window, "b.bin")
-    statuses = {r[0]: state(r[3]) for r in table_rows(window)}
+    statuses = {r[0]: state(r[ATTEMPT]) for r in table_rows(window)}
     assert statuses == {"a.bin": "MATCH", "b.bin": "CHANGED"}
 
 
@@ -924,7 +925,7 @@ def test_error_without_a_result_does_not_invent_one(app, window, store, tmp_path
     )
     list_verify(app, window, "one.bin")
     row = table_rows(window)[0]
-    assert state(row[3]) == "Could not be completed" and row[4] == "None yet"  # no MATCH/CHANGED was ever established
+    assert state(row[ATTEMPT]) == "Could not be completed" and row[DEFINITIVE] == "None yet"  # no MATCH/CHANGED was ever established
     assert "No MATCH or CHANGED result" in window._status.text()
 
 
@@ -933,12 +934,12 @@ def test_failed_retry_keeps_the_earlier_result_with_its_timestamp(app, window, s
     window.refresh_list()
     list_verify(app, window, "one.bin")
     first = table_rows(window)[0]
-    assert state(first[3]) == "MATCH"
+    assert state(first[ATTEMPT]) == "MATCH"
     monkeypatch.setattr(main_window, "hash_file", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     list_verify(app, window, "one.bin")
     second = table_rows(window)[0]
-    assert state(second[3]) == "Could not be completed"  # the newest attempt is shown as what it was
-    assert second[4] == first[4] + ", older than the latest attempt"  # the earlier MATCH keeps its own time, marked as older
+    assert state(second[ATTEMPT]) == "Could not be completed"  # the newest attempt is shown as what it was
+    assert second[DEFINITIVE] == first[DEFINITIVE] + ", older than the latest attempt"  # the earlier MATCH keeps its own time, marked as older
     assert "could not be completed" in window._status.text()
 
 
@@ -952,7 +953,7 @@ def test_cancelling_a_list_verification_changes_nothing(app, window, store, tmp_
     window._cancel_hashing()
     wait_until_idle(app, window)
     row = table_rows(window)[0]
-    assert state(row[3]) == "Cancelled" and row[4] == "None yet"
+    assert state(row[ATTEMPT]) == "Cancelled" and row[DEFINITIVE] == "None yet"
     assert "Cancelled" in window._status.text() and integrity(window) == "—"
     assert db_dump(db_path) == before
     assert history_counts(db_path) == (1, 1, 0, 1)  # the attempt is recorded; no result exists
@@ -980,7 +981,7 @@ def test_list_is_locked_while_an_operation_runs(app, window, store, tmp_path, mo
 def test_registration_adds_and_selects_a_new_row(app, window, abc_file, monkeypatch):
     register(app, window, abc_file, monkeypatch)
     rows = table_rows(window)
-    assert [r[0] for r in rows] == ["abc.txt"] and rows[0][3] == "UNVERIFIED (never attempted)"
+    assert [r[0] for r in rows] == ["abc.txt"] and rows[0][ATTEMPT] == "UNVERIFIED (never attempted)"
     assert window._list.selected_record().file_name == "abc.txt"
     assert window._list.isVisible() and not window._list_note.isVisible()
 
@@ -988,10 +989,10 @@ def test_registration_adds_and_selects_a_new_row(app, window, abc_file, monkeypa
 def test_single_file_verification_also_updates_the_list_row(app, window, abc_file, monkeypatch):
     register(app, window, abc_file, monkeypatch)
     verify(app, window, abc_file)  # via the top "Verify Against Baseline" path
-    assert state(table_rows(window)[0][3]) == "MATCH"
+    assert state(table_rows(window)[0][ATTEMPT]) == "MATCH"
     abc_file.write_bytes(b"abd")
     verify(app, window, abc_file)
-    assert state(table_rows(window)[0][3]) == "CHANGED"
+    assert state(table_rows(window)[0][ATTEMPT]) == "CHANGED"
 
 
 def test_stored_results_are_shown_in_the_next_session_as_historical(app, store, tmp_path, db_path):
@@ -999,14 +1000,14 @@ def test_stored_results_are_shown_in_the_next_session_as_historical(app, store, 
     first = MainWindow(store=store)
     first.show()
     list_verify(app, first, "one.bin")
-    assert state(table_rows(first)[0][3]) == "MATCH"
+    assert state(table_rows(first)[0][ATTEMPT]) == "MATCH"
     first.close()
     second = MainWindow(store=store)  # "next session": same database, new window
     try:
         second.show()
         row = table_rows(second)[0]
-        assert state(row[3]) == "MATCH" and "recorded " in row[3] and " UTC" in row[3]  # always with its time
-        assert "(historical)" in row[4] and "older than" not in row[4]
+        assert state(row[ATTEMPT]) == "MATCH" and "recorded " in row[ATTEMPT] and " UTC" in row[ATTEMPT]  # always with its time
+        assert "(historical)" in row[DEFINITIVE] and "older than" not in row[DEFINITIVE]
     finally:
         second.close()
 
@@ -1017,7 +1018,7 @@ def test_refresh_picks_up_new_records_and_keeps_stored_results(app, window, stor
     list_verify(app, window, "one.bin")
     add_to_library(store, tmp_path / "two.bin", b"zzz")  # e.g. registered by another instance
     window.refresh_list()
-    statuses = {r[0]: state(r[3]) for r in table_rows(window)}
+    statuses = {r[0]: state(r[ATTEMPT]) for r in table_rows(window)}
     assert statuses == {"one.bin": "MATCH", "two.bin": "UNVERIFIED"}
 
 
@@ -1040,7 +1041,7 @@ def test_list_verification_does_not_modify_files(app, window, store, tmp_path):
         snap = lambda: (path.read_bytes(), os.stat(path).st_mtime_ns, os.stat(path).st_mode, sorted(os.listdir(path.parent)))
         before = snap()
         list_verify(app, window, "track.bin")
-        assert state(table_rows(window)[0][3]) == "MATCH" and snap() == before
+        assert state(table_rows(window)[0][ATTEMPT]) == "MATCH" and snap() == before
     finally:
         os.chmod(path, 0o666)
 
@@ -1133,7 +1134,7 @@ def test_register_without_baseline_records_a_file_without_reading_it(app, window
 def test_new_file_appears_in_the_list_as_unverified_and_selected(app, window, abc_file, monkeypatch):
     register_nobaseline(app, window, abc_file, monkeypatch)
     rows = table_rows(window)
-    assert [r[0] for r in rows] == ["abc.txt"] and rows[0][3] == "No baseline" and rows[0][4] == "No baseline"
+    assert [r[0] for r in rows] == ["abc.txt"] and rows[0][ATTEMPT] == "No baseline" and rows[0][DEFINITIVE] == "No baseline"
     assert window._list.selected_record().file_name == "abc.txt"
     assert window._list.isVisible() and not window._list_note.isVisible()
 
@@ -1162,7 +1163,7 @@ def test_registration_without_baseline_persists_after_restart(app, abc_file, db_
     try:
         restarted.show()
         rows = table_rows(restarted)
-        assert [r[0] for r in rows] == ["abc.txt"] and rows[0][3] == "No baseline"
+        assert [r[0] for r in rows] == ["abc.txt"] and rows[0][ATTEMPT] == "No baseline"
         assert second.get_by_path(abc_file).baseline_sha256 is None
         assert row_counts(db_path) == (1, 0)
     finally:
@@ -1205,7 +1206,7 @@ def test_verifying_a_file_without_a_baseline_explains_and_creates_nothing(app, w
     assert "never creates one" in window._status.text()
     assert integrity(window) == "UNVERIFIED"
     assert db_dump(db_path) == before and row_counts(db_path) == (1, 0)
-    assert table_rows(window)[0][3] == "No baseline"
+    assert table_rows(window)[0][ATTEMPT] == "No baseline"
     assert history_counts(db_path) == (0, 0, 0, 0)  # no attempt was made, so none is recorded
 
 
@@ -1216,7 +1217,7 @@ def test_verifying_from_the_list_a_file_without_a_baseline(app, window, abc_file
     window._list.selectRow(0)
     window.verify_list_selection()
     assert window._thread is None and "no trusted baseline" in window._status.text()
-    assert table_rows(window)[0][3] == "No baseline" and table_rows(window)[0][4] == "No baseline"
+    assert table_rows(window)[0][ATTEMPT] == "No baseline" and table_rows(window)[0][DEFINITIVE] == "No baseline"
     assert db_dump(db_path) == before
     assert history_counts(db_path) == (0, 0, 0, 0)
 
@@ -1228,12 +1229,12 @@ def test_both_registration_modes_work_side_by_side(app, window, tmp_path, monkey
     without.write_bytes(b"hello")
     register(app, window, with_baseline, monkeypatch)
     register_nobaseline(app, window, without, monkeypatch)
-    assert {r[0]: state(r[3]) for r in table_rows(window)} == {"with.bin": "UNVERIFIED", "without.bin": "No baseline"}
+    assert {r[0]: state(r[ATTEMPT]) for r in table_rows(window)} == {"with.bin": "UNVERIFIED", "without.bin": "No baseline"}
     assert row_counts(db_path) == (2, 1)
     list_verify(app, window, "with.bin")  # existing verification behaviour is unchanged
-    assert {r[0]: state(r[3]) for r in table_rows(window)} == {"with.bin": "MATCH", "without.bin": "No baseline"}
+    assert {r[0]: state(r[ATTEMPT]) for r in table_rows(window)} == {"with.bin": "MATCH", "without.bin": "No baseline"}
     list_verify(app, window, "without.bin")
-    assert {r[0]: state(r[3]) for r in table_rows(window)}["without.bin"] == "No baseline"
+    assert {r[0]: state(r[ATTEMPT]) for r in table_rows(window)}["without.bin"] == "No baseline"
     assert row_counts(db_path) == (2, 1)
 
 
@@ -1396,7 +1397,7 @@ def test_create_baseline_success(app, window, abc_file, store, db_path, monkeypa
     assert window._digest.text() == ABC and window._values["Baseline SHA-256"].text() == ABC
     assert window._values["Integrity status"].text().startswith("UNVERIFIED")
     rows = table_rows(window)
-    assert [r[0] for r in rows] == ["abc.txt"] and rows[0][3] == "UNVERIFIED (never attempted)" and rows[0][4] == "None yet"
+    assert [r[0] for r in rows] == ["abc.txt"] and rows[0][ATTEMPT] == "UNVERIFIED (never attempted)" and rows[0][DEFINITIVE] == "None yet"
     assert window._list.selected_id() == registered.id
     assert not window._list_baseline_button.isEnabled()  # now it has one
     assert abc_file.read_bytes() == b"abc"
@@ -1408,10 +1409,10 @@ def test_file_can_be_verified_normally_after_baseline_creation(app, window, abc_
     create_baseline(app, window, "abc.txt")
     before = baseline_rows(db_path)
     list_verify(app, window, "abc.txt")
-    assert state(table_rows(window)[0][3]) == "MATCH" and integrity(window).startswith("MATCH")
+    assert state(table_rows(window)[0][ATTEMPT]) == "MATCH" and integrity(window).startswith("MATCH")
     abc_file.write_bytes(b"abd")
     list_verify(app, window, "abc.txt")
-    assert state(table_rows(window)[0][3]) == "CHANGED"
+    assert state(table_rows(window)[0][ATTEMPT]) == "CHANGED"
     verify(app, window, abc_file)  # the top button works too
     assert integrity(window).startswith("CHANGED")
     assert baseline_rows(db_path) == before
@@ -1606,11 +1607,11 @@ def test_baseline_persists_across_restart_and_verifies(app, abc_file, db_path, m
     restarted = MainWindow(store=second)
     try:
         restarted.show()
-        assert table_rows(restarted)[0][3] == "UNVERIFIED (never attempted)"
+        assert table_rows(restarted)[0][ATTEMPT] == "UNVERIFIED (never attempted)"
         restarted._list.selectRow(0)
         assert not restarted._list_baseline_button.isEnabled()  # the baseline survived the restart
         list_verify(app, restarted, "abc.txt")
-        assert state(table_rows(restarted)[0][3]) == "MATCH"
+        assert state(table_rows(restarted)[0][ATTEMPT]) == "MATCH"
         assert row_counts(db_path) == (1, 1)
     finally:
         restarted.close()
@@ -1772,15 +1773,15 @@ def test_window_opens_a_migrated_database_and_everything_still_works(app, tmp_pa
         w.show()
         assert "upgraded from schema version 2 to 4" in w._status.text()
         assert "No registrations or baselines were changed" in w._status.text()
-        assert {r[0]: state(r[3]) for r in table_rows(w)} == {"old_a.bin": "UNVERIFIED", "old_b.bin": "No baseline"}
+        assert {r[0]: state(r[ATTEMPT]) for r in table_rows(w)} == {"old_a.bin": "UNVERIFIED", "old_b.bin": "No baseline"}
         list_verify(app, w, "old_a.bin")  # the migrated baseline verifies normally
-        assert state(table_rows(w)[row_for(w, "old_a.bin")][3]) == "MATCH"
+        assert state(table_rows(w)[row_for(w, "old_a.bin")][ATTEMPT]) == "MATCH"
         authorize_baseline(monkeypatch, True)  # and the baseline-less registration can get its baseline
         create_baseline(app, w, "old_b.bin")
         assert "Baseline created" in w._status.text()
         assert db_origins(db_path) == [("old_a.bin", "initial_registration"), ("old_b.bin", "explicit_later_creation")]
         list_verify(app, w, "old_b.bin")
-        assert state(table_rows(w)[row_for(w, "old_b.bin")][3]) == "MATCH"
+        assert state(table_rows(w)[row_for(w, "old_b.bin")][ATTEMPT]) == "MATCH"
     finally:
         w.close()
         store.close()
@@ -2081,7 +2082,7 @@ def test_register_discovered_file_with_a_baseline(app, window, store, tmp_path, 
     assert row_counts(db_path) == (1, 1)  # exactly the one file the user chose
     assert disc_row(window, "a.txt")[5] == "Registered, with baseline"
     assert disc_row(window, "README")[5] == "Not registered"  # the rest of the folder is untouched
-    assert [r[0] for r in table_rows(window)] == ["a.txt"] and table_rows(window)[0][3] == "UNVERIFIED (never attempted)"
+    assert [r[0] for r in table_rows(window)] == ["a.txt"] and table_rows(window)[0][ATTEMPT] == "UNVERIFIED (never attempted)"
     assert not window._disc_register_button.isEnabled()  # now it is registered
 
 
@@ -2096,7 +2097,7 @@ def test_register_discovered_file_without_a_baseline(app, window, store, tmp_pat
     assert store.get_by_path(folder / "README").baseline_sha256 is None
     assert row_counts(db_path) == (1, 0)
     assert disc_row(window, "README")[5] == "Registered, no baseline"
-    assert [r[0] for r in table_rows(window)] == ["README"] and table_rows(window)[0][3] == "No baseline"
+    assert [r[0] for r in table_rows(window)] == ["README"] and table_rows(window)[0][ATTEMPT] == "No baseline"
 
 
 def test_declining_authorization_registers_nothing(app, window, tmp_path, db_path, monkeypatch):
@@ -2148,10 +2149,10 @@ def test_registered_discovered_files_work_with_the_list_and_verification(app, wi
     window.register_discovered(True)
     wait_until_idle(app, window)
     list_verify(app, window, "a.txt")
-    assert state(table_rows(window)[0][3]) == "MATCH"
+    assert state(table_rows(window)[0][ATTEMPT]) == "MATCH"
     (folder / "a.txt").write_bytes(b"abd")
     list_verify(app, window, "a.txt")
-    assert state(table_rows(window)[0][3]) == "CHANGED"
+    assert state(table_rows(window)[0][ATTEMPT]) == "CHANGED"
 
 
 def test_creating_a_baseline_later_updates_the_discovery_preview(app, window, tmp_path, monkeypatch):
@@ -2610,7 +2611,7 @@ def test_single_file_workflows_still_work_after_a_batch(app, window, store, tmp_
     wait_until_idle(app, window)
     assert row_counts(db_path) == (3, 3)
     list_verify(app, window, "a.txt")  # and verification from the list
-    assert state(table_rows(window)[row_for(window, "a.txt")][3]) == "MATCH"
+    assert state(table_rows(window)[row_for(window, "a.txt")][ATTEMPT]) == "MATCH"
     window._tabs.setCurrentIndex(0)
     abc = tmp_path / "top_level.txt"
     abc.write_bytes(b"abc")
