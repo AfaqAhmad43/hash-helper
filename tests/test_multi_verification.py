@@ -230,7 +230,7 @@ def test_verify_selected_only_touches_the_selected_files(app, window, store, db_
     states = rows_by_name(window)
     assert states["a.bin"][0].startswith("MATCH") and states["c.bin"][0].startswith("MATCH")
     assert states["b.bin"] == ("UNVERIFIED (never attempted)", "None yet")  # not selected: no attempt at all
-    assert [window._list.cell_text(r, 0) for r in range(3) if window._list.item(r, 0).isSelected()] == ["a.bin", "c.bin"]
+    assert [window._list.cell_text(r, 0) for r in range(3) if window._list.row_selected(r)] == ["a.bin", "c.bin"]
     check_integrity(db_path)
 
 

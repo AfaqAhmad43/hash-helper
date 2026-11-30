@@ -8,7 +8,7 @@ It supports general file-integrity management, with particular emphasis on audio
 
 ## Project Status
 
-Early development. Slices 1 to 11 are implemented: files can be discovered in a folder, registered one at a time or as a reviewed batch (with or without baselines), given a baseline later, listed, and verified, and verified one at a time or several at a time, with every verification attempt recorded in a permanent, insert-only verification history.
+Early development. A UI redesign phase has begun (its first step, a fast and sortable Registered files list, is described below). Slices 1 to 11 are implemented: files can be discovered in a folder, registered one at a time or as a reviewed batch (with or without baselines), given a baseline later, listed, and verified, and verified one at a time or several at a time, with every verification attempt recorded in a permanent, insert-only verification history.
 
 **Implemented:**
 
@@ -38,10 +38,14 @@ Early development. Slices 1 to 11 are implemented: files can be discovered in a 
   - Verification never creates, replaces, or updates a baseline, and never modifies the file. It does **write to the verification history** (see below): a run and its target are recorded **before** the file is read, and the result afterwards.
   - **Cancelling** follows one rule for single-file and multi-file verification: a cancel that arrives before the result is saved wins, and the unsaved result is discarded (the attempt is recorded as cancelled); once saving has begun, that transaction finishes and stands, and cancelling only prevents further files. Results already saved are never rolled back.
   - A saved result is a **historical record of that moment**, never proof of the file's current state. The window says so, shows the UTC time it was recorded, and a result that could not be saved is **never** reported as saved: it is shown once, with a clear warning, and is not added to the list.
-- **Registered files list**: a table of every registered file (file name, full path, registration date in UTC, **Latest attempt**, and **Last definitive verification**), loaded from the local database when the app starts, after each registration or verification, and on **Refresh List**. An empty library shows a short explanation instead. Select one row and choose **Verify This File** to verify it through the same verification as above.
+- **Registered files list**: a table of every registered file (file name, full path, **size as recorded when the file was registered**, registration date in UTC, **Latest attempt**, and **Last definitive verification**), loaded from the local database when the app starts, after each registration or verification, and on **Refresh List**. An empty library shows a short explanation instead. Select one row and choose **Verify This File** to verify it through the same verification as above.
   - **Latest attempt** is the newest verification attempt for the file, whatever became of it: a result with the time it was recorded, **Could not be completed** (the attempt produced no finding, e.g. the file changed while being read), **Cancelled**, **Aborted** (the application knew the run stopped without completing, e.g. its result could not be saved), or **No completion recorded**. A file that has never been attempted shows *UNVERIFIED (never attempted)*; a file registered without a baseline shows *No baseline*.
   - **Last definitive verification** is the newest MATCH, CHANGED, MISSING or INACCESSIBLE result, always shown with its time and marked *(historical)*. When a newer attempt exists, it also says **older than the latest attempt**, so an old MATCH can never stand in for a newer cancelled, aborted, incomplete, or unfinished attempt. Stored results are drawn in neutral colours (no reassuring green).
   - The list is locked while an operation is running, so verifications cannot conflict.
+  - **Sorting.** Click a column header to sort by it, click again to reverse the order, and a third time to go back to registration order. Sorting only changes the order in which the files are shown.
+  - **Search and status filter** (above the table). Type words in the search box (Ctrl+F jumps to it, Esc clears it): a file is shown when its name or path contains every word, ignoring case. The status choice filters by what is **stored** about each file (its last definitive result, or its latest attempt), for example *Last result: Changed*, *Never verified (has a baseline)*, *No baseline*, or *Latest attempt not finished*; it never claims anything about a file's current state. The count above the table says how many of the registered files are shown.
+  - **Searching and filtering never change what is verified.** They only change which rows are shown: **Verify All Registered Files** still covers every registered file (it reads them from the database when you click, and stays available even when no row matches), while **Verify This File** and **Verify Selected** act only on the selected rows that are shown (a selected row that a search hides is no longer selected).
+  - **Built for large libraries.** The table is a Qt model/view: it holds the records once and builds the text of a row only when it is drawn, columns keep the widths you give them instead of being re-measured, and sorting and filtering happen in memory (no database or file access). `scripts/benchmark_registered_files.py` measures it with a synthetic library (see below). One consequence of keeping rows in place: while a verification run is saving results, a row updates where it stands, and the list is sorted and filtered again when the run ends.
 - **Verification history tab** (third tab, beside *Registered files* and *Folder discovery*): a strictly **read-only** view of the stored runs. It only reads the database: it never writes, repairs, deletes, hashes, or looks at a file, and it offers no way to change anything (only **Refresh History** and **Load Older Runs**).
   - **Runs** are listed newest first (by run id), 200 at a time: started time (UTC), scope (*Single file* or *Multiple files*), state, number of files, saved results, a breakdown such as "2 MATCH, 1 CHANGED", files without a result, and the end time.
   - **States.** *Completed*, *Cancelled* and *Aborted* come from the recorded end of the run (an aborted run also shows why, in words). A run that was started and has no end record shows **No completion recorded**: the application cannot tell whether it stopped unexpectedly or is still being worked on (for example by another instance), so it never says "crashed" or "interrupted". The one exception is a run this window is running right now, shown as *In progress (this window)*.
@@ -88,6 +92,14 @@ py -3.13 -m venv .venv
 ```
 
 Tests use only synthetic files and disposable databases in temporary directories, and the GUI tests run on Qt's offscreen platform.
+
+To measure the Registered files list with a large library (100,000 synthetic registered files by default, in a disposable database that is deleted afterwards; no real file or real library is touched), run:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\benchmark_registered_files.py            # add --files 20000 for a smaller library
+```
+
+It reports database retrieval, model population, the first render, an in-place reload, sorting, searching and filtering, selection, and memory, together with the machine it ran on. It reports numbers rather than asserting them, because timings depend on the machine. Seeding 100,000 files takes several minutes; `--keep` keeps the database and `--use-db` reuses it.
 
 ## Project Documents
 

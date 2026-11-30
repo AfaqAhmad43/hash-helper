@@ -8,6 +8,7 @@ import os
 import threading
 import time
 
+from hash_helper.file_list import ATTEMPT, DEFINITIVE
 from hash_helper.hashing import HashingCancelled, HashingError, hash_file
 
 
@@ -49,7 +50,7 @@ def pump_until(app, condition, timeout=20.0):
 def rows_by_name(window):
     table = window._list
     return {
-        table.cell_text(r, 0): (table.cell_text(r, 3), table.cell_text(r, 4)) for r in range(table.rowCount())
+        table.cell_text(r, 0): (table.cell_text(r, ATTEMPT), table.cell_text(r, DEFINITIVE)) for r in range(table.rowCount())
     }
 
 

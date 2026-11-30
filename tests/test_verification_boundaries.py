@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication
 from batch_support import StatementLog, check_integrity
 from history_support import ABC, full_dump, history_counts, open_runs, rows
 from hash_helper import main_window
+from hash_helper.file_list import ATTEMPT, DEFINITIVE
 from hash_helper.hashing import HashingCancelled, HashingError, hash_file
 from hash_helper.main_window import MainWindow
 from hash_helper.storage import END_ABORTED, END_CANCELLED, StorageError, Store
@@ -120,7 +121,7 @@ def test_if_the_run_cannot_be_recorded_nothing_is_hashed(app, window, library, s
     assert window._thread is None
     assert "Verification did not start" in window._status.text() and "was not read" in window._status.text()
     assert history_counts(db_path) == (0, 0, 0, 0)
-    assert row(window)[3] == "UNVERIFIED (never attempted)"
+    assert row(window)[ATTEMPT] == "UNVERIFIED (never attempted)"
 
 
 def test_if_the_target_cannot_be_recorded_the_run_is_rolled_back_too(app, window, library, store, db_path, monkeypatch):
@@ -184,7 +185,7 @@ def test_a_failed_save_is_reported_as_not_saved_and_leaves_no_result(app, window
     assert window._values["Integrity status"].text() == "MATCH, NOT saved to history"
     assert history_counts(db_path)[2] == 0  # no result exists
     # the table shows only the database: no MATCH appears; the attempt is recorded as aborted
-    assert row(window)[3].startswith("Aborted, no result") and row(window)[4] == "None yet"
+    assert row(window)[ATTEMPT].startswith("Aborted, no result") and row(window)[DEFINITIVE] == "None yet"
     assert rows(db_path, "SELECT state, reason FROM verification_run_ends") == [("aborted", "result_not_saved")]
     check_integrity(db_path)
 
@@ -209,7 +210,7 @@ def test_if_even_the_aborted_end_cannot_be_written_the_attempt_shows_no_completi
     store.begin_verification = original_begin
     assert "could NOT be saved" in window._status.text()
     assert history_counts(db_path) == (1, 1, 0, 0)
-    assert row(window)[3].startswith("No completion recorded")  # unclassified, never "interrupted"
+    assert row(window)[ATTEMPT].startswith("No completion recorded")  # unclassified, never "interrupted"
     assert "nterrupt" not in " ".join(row(window))
     check_integrity(db_path)
     assert open_runs(db_path) == [1]  # an unfinished run is a valid state
@@ -222,7 +223,7 @@ def test_a_commit_failure_before_the_commit_happened_is_reported_as_not_saved(ap
     log.restore()
     assert history_counts(db_path)[2] == 0
     assert "could NOT be saved" in window._status.text() and "Saved to the verification history" not in window._status.text()
-    assert row(window)[3] != "MATCH" and not row(window)[3].startswith("MATCH")
+    assert row(window)[ATTEMPT] != "MATCH" and not row(window)[ATTEMPT].startswith("MATCH")
 
 
 def test_a_commit_failure_AFTER_the_commit_happened_is_reported_as_saved(app, window, library, store, db_path):
@@ -234,7 +235,7 @@ def test_a_commit_failure_AFTER_the_commit_happened_is_reported_as_saved(app, wi
     assert history_counts(db_path) == (1, 1, 1, 1)
     assert "Saved to the verification history" in window._status.text()
     assert "could NOT be saved" not in window._status.text()
-    assert row(window)[3].startswith("MATCH, recorded ")
+    assert row(window)[ATTEMPT].startswith("MATCH, recorded ")
     assert rows(db_path, "SELECT state FROM verification_run_ends") == [("completed",)]  # not marked aborted
     check_integrity(db_path)
 
@@ -297,7 +298,7 @@ def test_cancelling_during_hashing_records_a_cancelled_attempt_and_no_result(app
     wait_until_idle(app, window)
     assert history_counts(db_path) == (1, 1, 0, 1)
     assert rows(db_path, "SELECT state FROM verification_run_ends") == [("cancelled",)]
-    assert row(window)[3].startswith("Cancelled, no result") and row(window)[4] == "None yet"
+    assert row(window)[ATTEMPT].startswith("Cancelled, no result") and row(window)[DEFINITIVE] == "None yet"
     assert "recorded in the history" in window._status.text()
     check_integrity(db_path)
 
@@ -317,7 +318,7 @@ def test_a_cancel_that_cannot_be_recorded_shows_no_completion_recorded(app, wind
     log.restore()
     assert "could not be recorded" in window._status.text()
     assert history_counts(db_path) == (1, 1, 0, 0)
-    assert row(window)[3].startswith("No completion recorded")
+    assert row(window)[ATTEMPT].startswith("No completion recorded")
 
 
 def test_a_cancel_after_the_result_was_saved_changes_nothing(app, window, library, db_path):
@@ -326,7 +327,7 @@ def test_a_cancel_after_the_result_was_saved_changes_nothing(app, window, librar
     window._cancel_hashing()  # nothing is running
     app.processEvents()
     assert full_dump(db_path) == before
-    assert row(window)[3].startswith("MATCH, recorded ")
+    assert row(window)[ATTEMPT].startswith("MATCH, recorded ")
 
 
 def test_a_cancelled_attempt_never_lets_an_older_match_look_current(app, window, library, db_path, monkeypatch):
@@ -337,8 +338,8 @@ def test_a_cancelled_attempt_never_lets_an_older_match_look_current(app, window,
     window._cancel_hashing()
     wait_until_idle(app, window)
     second = row(window)
-    assert second[3].startswith("Cancelled, no result")  # the newest attempt is what it was
-    assert second[4] == first[4] + ", older than the latest attempt"  # the MATCH keeps its own time and is labelled older
+    assert second[ATTEMPT].startswith("Cancelled, no result")  # the newest attempt is what it was
+    assert second[DEFINITIVE] == first[DEFINITIVE] + ", older than the latest attempt"  # the MATCH keeps its own time and is labelled older
 
 
 # -- closing the window ---------------------------------------------------------------------------------------------------
@@ -410,9 +411,9 @@ def test_an_unfinished_run_is_shown_neutrally_and_opening_the_window_writes_noth
     try:
         w.show()
         cells = [w._list.cell_text(0, c) for c in range(w._list.columnCount())]
-        assert cells[3].startswith("No completion recorded")
+        assert cells[ATTEMPT].startswith("No completion recorded")
         assert "nterrupt" not in " ".join(cells) and "abandon" not in " ".join(cells).lower()
-        assert "another instance" in w._list.item(0, 3).toolTip()
+        assert "another instance" in w._list.cell_tooltip(0, ATTEMPT)
         w._list.selectRow(0)
         assert w._list_verify_button.isEnabled()  # a new verification can be started at any time
     finally:
@@ -424,17 +425,17 @@ def test_another_instance_finishing_its_run_replaces_no_completion_recorded(app,
     record = store.get_by_path(library)
     run = store.begin_verification(record.id, ABC)  # "another instance" starts a run
     window.refresh_list()
-    assert row(window)[3].startswith("No completion recorded")
+    assert row(window)[ATTEMPT].startswith("No completion recorded")
     store.record_verification_result(run, "MATCH", current_sha256=ABC, current_size=3)  # ...and finishes it
     window.refresh_list()
-    assert row(window)[3].startswith("MATCH, recorded ")
+    assert row(window)[ATTEMPT].startswith("MATCH, recorded ")
 
 
 def test_a_new_verification_works_while_an_older_run_is_unfinished(app, window, library, store, db_path):
     store.begin_verification(store.get_by_path(library).id, ABC)  # an unfinished run from "earlier"
     verify(app, window, library)
     assert history_counts(db_path) == (2, 2, 1, 1)
-    assert row(window)[3].startswith("MATCH, recorded ")  # the newest attempt decides
+    assert row(window)[ATTEMPT].startswith("MATCH, recorded ")  # the newest attempt decides
     check_integrity(db_path)
     assert open_runs(db_path) == [1]
 
@@ -449,8 +450,8 @@ def test_a_saved_match_is_presented_as_a_timestamped_historical_record(app, wind
     text = window._status.text()
     assert re.search(r"Saved to the verification history at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC", text)
     assert "historical record of that moment, not proof of the file's current state" in text
-    assert "(historical)" in row(window)[4] and "recorded " in row(window)[4]
-    assert "does not show the file's current state" in window._list.item(0, 4).toolTip()
+    assert "(historical)" in row(window)[DEFINITIVE] and "recorded " in row(window)[DEFINITIVE]
+    assert "does not show the file's current state" in window._list.cell_tooltip(0, DEFINITIVE)
 
 
 def test_every_verification_adds_a_new_run_and_never_edits_an_old_one(app, window, library, db_path):
@@ -468,7 +469,7 @@ def test_every_verification_adds_a_new_run_and_never_edits_an_old_one(app, windo
 def test_the_list_reports_history_that_cannot_be_loaded_instead_of_never_attempted(app, window, library, store, monkeypatch):
     monkeypatch.setattr(store, "verification_overview", lambda: (_ for _ in ()).throw(StorageError("locked")))
     window.refresh_list()
-    assert row(window)[3] == "History unavailable" == row(window)[4]
+    assert row(window)[ATTEMPT] == "History unavailable" == row(window)[DEFINITIVE]
     assert "verification history could not be loaded: locked" in window._list_note.text()
     assert window._list_note.isVisible()
 
@@ -495,12 +496,12 @@ def test_a_run_start_that_committed_before_raising_is_reported_honestly(app, win
     assert history_counts(db_path) == (1, 1, 0, 0)  # the run really did commit
     check_integrity(db_path)
     assert open_runs(db_path) == [1]  # a valid, unfinished run: not corruption
-    assert row(window)[3].startswith("No completion recorded") and row(window)[4] == "None yet"
+    assert row(window)[ATTEMPT].startswith("No completion recorded") and row(window)[DEFINITIVE] == "None yet"
     # the user can simply try again, and the new attempt is independent of the unfinished one
     monkeypatch.setattr(main_window, "hash_file", hash_file)
     verify(app, window, library)
     assert history_counts(db_path) == (2, 2, 1, 1)
-    assert row(window)[3].startswith("MATCH, recorded ")
+    assert row(window)[ATTEMPT].startswith("MATCH, recorded ")
     check_integrity(db_path)
     assert open_runs(db_path) == [1]
 
@@ -566,7 +567,7 @@ def test_a_cancel_before_persistence_begins_wins_and_the_unsaved_result_is_disca
     assert history_counts(db_path) == (1, 1, 0, 1)  # the result was discarded; the attempt is recorded as cancelled
     assert rows(db_path, "SELECT state FROM verification_run_ends") == [("cancelled",)]
     assert "Cancelled" in window._status.text() and "Saved to the verification history" not in window._status.text()
-    assert row(window)[3].startswith("Cancelled, no result") and window._digest.text() == ""
+    assert row(window)[ATTEMPT].startswith("Cancelled, no result") and window._digest.text() == ""
     assert window._select_button.isEnabled() and not window._cancel_button.isEnabled()
     check_integrity(db_path)
 
@@ -629,7 +630,7 @@ def test_a_cancel_that_wins_the_race_never_produces_a_result(app, window, librar
     wait_until_idle(app, window)
     assert history_counts(db_path) == (1, 1, 0, 1)
     assert rows(db_path, "SELECT state FROM verification_run_ends") == [("cancelled",)]
-    assert row(window)[3].startswith("Cancelled, no result") and "Saved to the verification history" not in window._status.text()
+    assert row(window)[ATTEMPT].startswith("Cancelled, no result") and "Saved to the verification history" not in window._status.text()
     check_integrity(db_path)
 
 
@@ -650,9 +651,9 @@ def test_the_list_never_presents_an_older_definitive_result_as_the_newest_attemp
     if newer != "open":
         store.end_verification(newest, END_CANCELLED if newer == "cancelled" else END_ABORTED)
     window.refresh_list()
-    attempt_cell, definitive_cell = row(window)[3], row(window)[4]
+    attempt_cell, definitive_cell = row(window)[ATTEMPT], row(window)[DEFINITIVE]
     label = {"cancelled": "Cancelled, no result", "aborted": "Aborted, no result", "open": "No completion recorded"}[newer]
     assert attempt_cell.startswith(label) and outcome not in attempt_cell  # the newest attempt is shown as what it was
     assert definitive_cell.startswith(f"{outcome}, recorded ") and "(historical)" in definitive_cell
     assert definitive_cell.endswith("older than the latest attempt")
-    assert "does not show the file's current state" in window._list.item(0, 4).toolTip()
+    assert "does not show the file's current state" in window._list.cell_tooltip(0, DEFINITIVE)
