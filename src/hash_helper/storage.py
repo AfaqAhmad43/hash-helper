@@ -509,6 +509,43 @@ class FileHistory:
         return self.definitive is not None and self.definitive.run_id == self.attempt_run_id
 
 
+@dataclass(frozen=True)
+class RunOverview:
+    """One verification run as the history viewer lists it (read-only; counts are of SAVED results)."""
+
+    run_id: int
+    scope: str  # SCOPE_SINGLE_FILE or SCOPE_MULTI_FILE
+    started_at: str
+    state: str | None  # END_COMPLETED / END_CANCELLED / END_ABORTED, or None: no end record
+    end_reason: str | None
+    ended_at: str | None
+    targets: int
+    counts: dict  # outcome -> number of saved results
+
+    @property
+    def saved(self) -> int:
+        return sum(self.counts.values())
+
+    @property
+    def without_result(self) -> int:
+        return self.targets - self.saved
+
+
+@dataclass(frozen=True)
+class RunDetailRow:
+    """One target of a run, with the baseline it checked and its saved result (None: no result was saved)."""
+
+    file_id: int
+    file_name: str
+    path: str  # the CURRENT registration's path (history stores only the file id)
+    baseline_id: int
+    baseline_sha256: str
+    baseline_size: int
+    baseline_created_at: str
+    baseline_origin: str
+    result: StoredResult | None
+
+
 _RESULT_COLUMNS = "id, run_id, file_id, baseline_id, outcome, current_sha256, current_size, reason, detail, checked_at"
 
 
@@ -1003,14 +1040,81 @@ class Store:
     def verification_overview(self, file_ids=None) -> dict[int, FileHistory]:
         """Per file, the latest attempt, latest recorded result and latest definitive result. Read-only.
 
-        ``file_ids`` limits the answer to those files (a cheap refresh of single rows); None means all.
+        ``file_ids`` limits the answer to those files (a cheap refresh of single rows or of one run's
+        files), asked in batches so that a large run never falls back to scanning the whole history;
+        None means all files.
         """
-        wanted = None if file_ids is None else set(file_ids)
-        if wanted is not None and len(wanted) <= 500:
-            marks = ",".join("?" * len(wanted))
-            return self._overview(f" AND t.file_id IN ({marks})", f" AND file_id IN ({marks})", tuple(wanted)) if wanted else {}
-        overview = self._overview("", "", ())
-        return overview if wanted is None else {k: v for k, v in overview.items() if k in wanted}
+        if file_ids is None:
+            return self._overview("", "", ())
+        wanted = sorted(set(file_ids))
+        overview: dict[int, FileHistory] = {}
+        for start in range(0, len(wanted), 500):  # well under SQLite's variable limit
+            batch = tuple(wanted[start : start + 500])
+            marks = ",".join("?" * len(batch))
+            overview.update(self._overview(f" AND t.file_id IN ({marks})", f" AND file_id IN ({marks})", batch))
+        return overview
+
+    def list_verification_runs(self, limit: int = 200, before_id: int | None = None) -> list[RunOverview]:
+        """Runs, NEWEST FIRST (by run id, never by timestamp), at most ``limit`` of those older than ``before_id``.
+
+        Read-only. Counts are of results that are actually saved; a target without a result is simply not counted.
+        Raises StorageError when the database cannot be read.
+        """
+        limit = max(1, min(int(limit), 1000))
+        try:
+            runs = self._conn.execute(
+                "SELECT r.id, r.scope, r.started_at, e.state, e.reason, e.ended_at "
+                "FROM verification_runs r LEFT JOIN verification_run_ends e ON e.run_id = r.id "
+                + ("WHERE r.id < ? " if before_id is not None else "")
+                + "ORDER BY r.id DESC LIMIT ?",
+                ((before_id, limit) if before_id is not None else (limit,)),
+            ).fetchall()
+            ids = [row[0] for row in runs]
+            marks = ",".join("?" * len(ids))
+            targets = dict(
+                self._conn.execute(
+                    f"SELECT run_id, count(*) FROM verification_run_targets WHERE run_id IN ({marks}) GROUP BY run_id",
+                    ids,
+                ).fetchall()
+            ) if ids else {}
+            counts: dict[int, dict] = {}
+            if ids:
+                for run_id, outcome, n in self._conn.execute(
+                    f"SELECT run_id, outcome, count(*) FROM verification_results WHERE run_id IN ({marks}) "
+                    "GROUP BY run_id, outcome",
+                    ids,
+                ):
+                    counts.setdefault(run_id, {})[outcome] = n
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
+        return [
+            RunOverview(rid, scope, started, state, reason, ended, targets.get(rid, 0), counts.get(rid, {}))
+            for rid, scope, started, state, reason, ended in runs
+        ]
+
+    def verification_run_detail(self, run_id: int) -> list[RunDetailRow]:
+        """Every target of one run, in the order the run processed them, with its saved result if it has one.
+
+        Read-only. The baseline shown is the one the run recorded (``baseline_id``), never a newer one, and
+        nothing is recalculated. Raises StorageError when the database cannot be read.
+        """
+        try:
+            found = self._conn.execute(
+                "SELECT t.file_id, f.file_name, f.path, t.baseline_id, b.sha256, b.size_bytes, b.created_at, b.origin, "
+                "res.id, res.run_id, res.file_id, res.baseline_id, res.outcome, res.current_sha256, res.current_size, "
+                "res.reason, res.detail, res.checked_at "
+                "FROM verification_run_targets t "
+                "JOIN registered_files f ON f.id = t.file_id "
+                "JOIN baselines b ON b.id = t.baseline_id "
+                "LEFT JOIN verification_results res ON res.run_id = t.run_id AND res.file_id = t.file_id "
+                "WHERE t.run_id = ? ORDER BY t.rowid",
+                (run_id,),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
+        return [
+            RunDetailRow(*row[:8], StoredResult(*row[8:]) if row[8] is not None else None) for row in found
+        ]
 
     def _overview(self, attempt_filter: str, result_filter: str, params: tuple) -> dict[int, FileHistory]:
         try:

@@ -68,6 +68,7 @@ from .batch import BatchRegistrar, BatchSummary, FileOutcome
 from .discovery import DiscoveryResult
 from .discovery_view import NOT_REGISTERED, DiscoveredFileTable, DiscoveryWorker
 from .file_list import RegisteredFileTable, format_utc
+from .history_view import VerificationHistoryView
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
 from .multi_verify import RunSummary, VerificationRunner
 from .storage import (
@@ -384,9 +385,12 @@ class MainWindow(QMainWindow):
         discovery_layout.addWidget(discovery_hint)
         self._discovery_box = discovery_box
 
+        self._history_view = VerificationHistoryView(self._store)  # read-only: it never writes to the database
         self._tabs = QTabWidget()
         self._tabs.addTab(list_box, "Registered files")
         self._tabs.addTab(discovery_box, "Folder discovery")
+        self._tabs.addTab(self._history_view, "Verification history")
+        self._tabs.currentChanged.connect(self._on_tab_changed)
 
         layout = QVBoxLayout()
         layout.addLayout(buttons)
@@ -909,6 +913,22 @@ class MainWindow(QMainWindow):
             )
             self._list_note.setVisible(not records)
         self._update_buttons()
+        self._refresh_history_if_visible()
+
+    def _on_tab_changed(self, _index: int) -> None:
+        self._refresh_history_if_visible()
+
+    def _refresh_history_if_visible(self) -> None:
+        """The history tab reads the database when it is shown and when a run or registration changed it."""
+        view = getattr(self, "_history_view", None)
+        if view is not None and self._tabs.currentWidget() is view:
+            view.refresh()
+
+    def _active_run_id(self) -> int | None:
+        """The verification run THIS window is running right now, if any."""
+        if self._verifier is not None:
+            return self._verifier.run_id
+        return self._verify_run.run_id if self._verify_run is not None else None
 
     def register_selected(self) -> None:
         """Ask for explicit authorization, then hash and register with a baseline."""
@@ -1380,6 +1400,9 @@ class MainWindow(QMainWindow):
         self._progress.setValue(0)
 
     def _update_buttons(self) -> None:
+        view = getattr(self, "_history_view", None)
+        if view is not None:
+            view.set_active_run(self._active_run_id())
         busy = self._busy()
         has_file = self._selected_path is not None
         self._select_button.setEnabled(not busy)

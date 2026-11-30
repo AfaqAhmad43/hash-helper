@@ -415,6 +415,8 @@ This area provides access to previous verification operations and their recorded
 
 The initial version should make it possible to review earlier operations without overwriting their historical results.
 
+The History area is a read-only tab in the main window. It lists verification runs newest first with their scope, state (completed, cancelled, aborted, or no completion recorded), target count, and outcome counts, and shows the selected run's targets with their recorded outcomes, check times, recorded baseline, and details. A target without a saved result is shown as having none. It shows what was recorded at the time, never a recalculation, distinguishes the latest verification attempt from the latest definitive verification, and marks a result superseded by a newer attempt. Viewing the history never creates, changes, or deletes any record.
+
 ### 8.5 Registered-File List
 
 The registered-file list should display:
