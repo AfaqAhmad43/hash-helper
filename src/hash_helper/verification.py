@@ -32,9 +32,16 @@ class VerificationResult:
     status: str  # MATCH, CHANGED, MISSING or INACCESSIBLE
     baseline_sha256: str
     current_sha256: str | None  # None when the file could not be hashed
-    baseline_size: int  # size recorded at registration
+    baseline_size: int  # file size when the baseline was created
     current_size: int | None
     detail: str  # user-readable explanation
+
+
+def _baseline_size(record: RegisteredFile) -> int:
+    """Size when the baseline was created (a baseline may be created after registration)."""
+    if record.baseline_size_bytes is not None:
+        return record.baseline_size_bytes
+    return record.size_bytes
 
 
 def can_verify(record: RegisteredFile | None) -> bool:
@@ -51,7 +58,7 @@ def compare_with_baseline(record: RegisteredFile, result: HashResult) -> Verific
             status=MATCH,
             baseline_sha256=record.baseline_sha256,
             current_sha256=result.sha256,
-            baseline_size=record.size_bytes,
+            baseline_size=_baseline_size(record),
             current_size=result.size,
             detail=(
                 "The file's current SHA-256 matches its trusted baseline. "
@@ -62,7 +69,7 @@ def compare_with_baseline(record: RegisteredFile, result: HashResult) -> Verific
         status=CHANGED,
         baseline_sha256=record.baseline_sha256,
         current_sha256=result.sha256,
-        baseline_size=record.size_bytes,
+        baseline_size=_baseline_size(record),
         current_size=result.size,
         detail=(
             "The file's current SHA-256 differs from its trusted baseline. "
@@ -97,7 +104,7 @@ def failure_result(record: RegisteredFile, error: HashingError) -> VerificationR
         status=status,
         baseline_sha256=record.baseline_sha256,
         current_sha256=None,
-        baseline_size=record.size_bytes,
+        baseline_size=_baseline_size(record),
         current_size=None,
         detail=detail,
     )

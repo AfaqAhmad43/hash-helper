@@ -90,3 +90,14 @@ def test_module_never_writes(monkeypatch):
     # The module has no storage-writing dependency at all.
     assert not hasattr(verification, "Store")
     assert not hasattr(verification, "add_registration")
+
+
+def test_changed_message_data_uses_the_size_recorded_with_the_baseline():
+    late = RegisteredFile(1, "C:/x/f.bin", "f.bin", 3, "t", ABC, "t2", 11)  # registered at 3 bytes, baselined at 11
+    result = compare_with_baseline(late, hashed(sha=OTHER, size=12))
+    assert (result.baseline_size, result.current_size) == (11, 12)
+    assert failure_result(late, HashingError("x", hashing.REASON_MISSING)).baseline_size == 11
+
+
+def test_falls_back_to_the_registration_size_when_no_baseline_size_is_known():
+    assert compare_with_baseline(record(size=3), hashed(sha=OTHER, size=4)).baseline_size == 3

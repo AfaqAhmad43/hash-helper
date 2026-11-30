@@ -26,10 +26,18 @@ from typing import Iterator
 
 from .hashing import HashResult
 
-# Version 1 was an unreleased development schema (one baseline row per file, no
-# protection index). Version 2 is the current, append-only baseline schema. A
-# database with any other version is reported and never modified or migrated.
-SCHEMA_VERSION = 2
+# Schema history:
+#   1  unreleased development schema (one baseline row per file, no protection
+#      index). Not supported: reported and left untouched, never migrated.
+#   2  append-only baselines, the single origin value 'initial_registration'.
+#      Migrated automatically to version 3 (see _migrate_2_to_3).
+#   3  current: adds the baseline origin 'explicit_later_creation'.
+# A database with any other version is reported and never modified.
+SCHEMA_VERSION = 3
+
+# Where a baseline came from (baselines.origin).
+ORIGIN_INITIAL_REGISTRATION = "initial_registration"  # created as part of the original authorized registration
+ORIGIN_EXPLICIT_LATER_CREATION = "explicit_later_creation"  # created later, via Create Baseline…
 _REQUIRED_OBJECTS = {
     ("table", "registered_files"),
     ("table", "baselines"),
@@ -49,7 +57,7 @@ STATUS_UNVERIFIED = "UNVERIFIED"
 # explicitly authorized replacement would add a NEW row (with its own origin,
 # via a schema migration) and keep the old one as history; it would not need to
 # mutate or delete anything, so these protections do not rule it out.
-_SCHEMA = """
+_REGISTERED_FILES_TABLE = """
 CREATE TABLE registered_files (
     id            INTEGER PRIMARY KEY,
     path          TEXT NOT NULL,
@@ -57,9 +65,11 @@ CREATE TABLE registered_files (
     file_name     TEXT NOT NULL,
     size_bytes    INTEGER NOT NULL CHECK (size_bytes >= 0),
     registered_at TEXT NOT NULL
-);
+)
+"""
 
-CREATE TABLE baselines (
+_BASELINES_TABLE = """
+CREATE TABLE {name} (
     id         INTEGER PRIMARY KEY,
     file_id    INTEGER NOT NULL REFERENCES registered_files(id),
     algorithm  TEXT NOT NULL CHECK (algorithm = 'SHA-256'),
@@ -67,21 +77,79 @@ CREATE TABLE baselines (
                CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
     size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
     created_at TEXT NOT NULL,
-    origin     TEXT NOT NULL CHECK (origin = 'initial_registration')
-);
-
-CREATE UNIQUE INDEX baselines_one_initial_per_file ON baselines (file_id)
-WHERE origin = 'initial_registration';
-
-CREATE TRIGGER baselines_no_update BEFORE UPDATE ON baselines
-BEGIN SELECT RAISE(ABORT, 'trusted baselines cannot be changed'); END;
-
-CREATE TRIGGER baselines_no_delete BEFORE DELETE ON baselines
-BEGIN SELECT RAISE(ABORT, 'trusted baselines cannot be deleted'); END;
-
-CREATE TRIGGER registered_files_no_delete BEFORE DELETE ON registered_files
-BEGIN SELECT RAISE(ABORT, 'registered-file records cannot be deleted'); END;
+    origin     TEXT NOT NULL
+               CHECK (origin IN ('initial_registration', 'explicit_later_creation'))
+)
 """
+
+# Both origins are "the initial baseline": a file may have only one of them, so a
+# later explicit creation can never become a second baseline next to an original.
+_BASELINE_PROTECTIONS = (  # these belong to the baselines table: dropping it drops them
+    """
+CREATE UNIQUE INDEX baselines_one_initial_per_file ON baselines (file_id)
+WHERE origin IN ('initial_registration', 'explicit_later_creation')
+""",
+    """
+CREATE TRIGGER baselines_no_update BEFORE UPDATE ON baselines
+BEGIN SELECT RAISE(ABORT, 'trusted baselines cannot be changed'); END
+""",
+    """
+CREATE TRIGGER baselines_no_delete BEFORE DELETE ON baselines
+BEGIN SELECT RAISE(ABORT, 'trusted baselines cannot be deleted'); END
+""",
+)
+
+_FILE_PROTECTIONS = (  # these belong to registered_files, which the migration never touches
+    """
+CREATE TRIGGER registered_files_no_delete BEFORE DELETE ON registered_files
+BEGIN SELECT RAISE(ABORT, 'registered-file records cannot be deleted'); END
+""",
+)
+
+_SCHEMA = (
+    _REGISTERED_FILES_TABLE,
+    _BASELINES_TABLE.format(name="baselines"),
+    *_BASELINE_PROTECTIONS,
+    *_FILE_PROTECTIONS,
+)
+
+_BASELINE_COLUMNS = "id, file_id, algorithm, sha256, size_bytes, created_at, origin"
+
+
+def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
+    """Schema 2 -> 3: allow the baseline origin 'explicit_later_creation'.
+
+    SQLite cannot change a CHECK constraint in place, so the baselines table is
+    rebuilt: the rows are copied unchanged (same ids, hashes, timestamps and
+    origins) into a table with the new constraint, the copy is verified, the old
+    table is dropped, and the protections (index and triggers, which go with the
+    old table) are recreated. The caller runs this inside one transaction, so
+    any failure here leaves the database exactly as it was.
+    """
+    conn.execute(_BASELINES_TABLE.format(name="baselines_v3"))
+    conn.execute(
+        f"INSERT INTO baselines_v3 ({_BASELINE_COLUMNS}) "
+        f"SELECT {_BASELINE_COLUMNS} FROM baselines ORDER BY id"
+    )
+    old_rows = conn.execute("SELECT count(*) FROM baselines").fetchone()[0]
+    new_rows = conn.execute("SELECT count(*) FROM baselines_v3").fetchone()[0]
+    differing = conn.execute(
+        f"SELECT count(*) FROM (SELECT {_BASELINE_COLUMNS} FROM baselines "
+        f"EXCEPT SELECT {_BASELINE_COLUMNS} FROM baselines_v3)"
+    ).fetchone()[0]
+    if old_rows != new_rows or differing:
+        raise StorageError(
+            "The database upgrade was cancelled because the copied baselines did not match "
+            "the originals. The database has not been modified."
+        )
+    conn.execute("DROP TABLE baselines")  # also drops its index and triggers
+    conn.execute("ALTER TABLE baselines_v3 RENAME TO baselines")
+    for statement in _BASELINE_PROTECTIONS:
+        conn.execute(statement)
+
+
+# Supported upgrades: old schema version -> the function that upgrades it by one version.
+_MIGRATIONS = {2: _migrate_2_to_3}
 
 
 class StorageError(Exception):
@@ -90,6 +158,14 @@ class StorageError(Exception):
 
 class AlreadyRegisteredError(StorageError):
     """The file is already registered; its record and baseline were left alone."""
+
+
+class NotRegisteredError(StorageError):
+    """No such registration exists, so nothing was written."""
+
+
+class BaselineExistsError(StorageError):
+    """The registration already has a baseline; it was left unchanged."""
 
 
 @dataclass(frozen=True)
@@ -101,6 +177,7 @@ class RegisteredFile:
     registered_at: str  # UTC, ISO 8601
     baseline_sha256: str | None
     baseline_created_at: str | None
+    baseline_size_bytes: int | None = None  # size of the file when the baseline was created
 
     @property
     def status(self) -> str:
@@ -137,6 +214,7 @@ class Store:
 
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._conn = connection
+        self.migrated_from: int | None = None  # set when this open upgraded an older schema
 
     @classmethod
     def open(cls, database_path: str | os.PathLike[str]) -> "Store":
@@ -174,12 +252,40 @@ class Store:
         if version == 0:
             self._initialize_schema(path)
         elif version < SCHEMA_VERSION:
-            raise StorageError(
-                f"The database at {path} uses an older, unsupported schema (version {version}; "
-                f"this version of Hash-Helper needs {SCHEMA_VERSION}). It has not been modified, "
-                "and no automatic migration is available."
-            )
+            if version not in _MIGRATIONS:
+                raise StorageError(
+                    f"The database at {path} uses an older, unsupported schema (version {version}; "
+                    f"this version of Hash-Helper needs {SCHEMA_VERSION}). It has not been modified, "
+                    "and no automatic migration is available."
+                )
+            self._migrate(path, version)
         self._verify_schema(path)
+
+    def _migrate(self, path: Path, version: int) -> None:
+        """Upgrade a supported older schema, one step at a time.
+
+        Every step runs in ONE transaction: it either completes (new structure,
+        all data intact, new version number) or leaves the database exactly as it
+        was. The old structure is checked first, and the data is verified before
+        the old table is dropped, so a database that does not look right is
+        rejected without being touched.
+        """
+        original = version
+        while version < SCHEMA_VERSION:
+            with self._transaction():
+                if self._conn.execute("PRAGMA user_version").fetchone()[0] != version:
+                    return  # another process migrated it just now
+                self._verify_schema(path)  # raises (and rolls back) if it is not the expected old schema
+                _MIGRATIONS[version](self._conn)
+                violations = self._conn.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise StorageError(
+                        f"The upgrade of the database at {path} was cancelled because it found "
+                        "inconsistent records. The database has not been modified."
+                    )
+                self._conn.execute(f"PRAGMA user_version = {version + 1}")
+            version += 1
+        self.migrated_from = original
 
     def _verify_schema(self, path: Path) -> None:
         """Refuse a database whose structure or protections differ from the expected schema."""
@@ -209,9 +315,8 @@ class Store:
                     f"The file at {path} is not a recognised Hash-Helper database; "
                     "it has not been modified."
                 )
-            for statement in _SCHEMA.split("\n\n"):  # one statement per blank-line-separated block
-                if statement.strip():
-                    self._conn.execute(statement)
+            for statement in _SCHEMA:
+                self._conn.execute(statement)
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager
@@ -278,7 +383,60 @@ class Store:
             raise StorageError(f"The registration could not be saved (nothing was recorded): {exc}") from exc
         except sqlite3.Error as exc:
             raise StorageError(f"The registration could not be saved (nothing was recorded): {exc}") from exc
-        return RegisteredFile(file_id, absolute, file_name, size_bytes, now, None, None)
+        return RegisteredFile(file_id, absolute, file_name, size_bytes, now, None, None, None)
+
+    def add_initial_baseline(self, file_id: int, result: HashResult) -> RegisteredFile:
+        """Create the initial baseline for an EXISTING registration that has none.
+
+        ``result`` must come from a completed, reliable hash of the registered
+        file. In one transaction this confirms that the registration exists,
+        that ``result`` is for the registered path (never a different file), and
+        that no baseline exists yet, and then inserts the baseline. The
+        registration record itself is not touched. An existing baseline is never
+        replaced, updated or deleted: BaselineExistsError is raised instead, and
+        on any failure the transaction is rolled back and nothing remains.
+        """
+        now = _utc_now()
+        try:
+            with self._transaction():
+                row = self._conn.execute(
+                    "SELECT id, path, path_key, file_name, size_bytes, registered_at "
+                    "FROM registered_files WHERE id = ?",
+                    (file_id,),
+                ).fetchone()
+                if row is None:
+                    raise NotRegisteredError(
+                        "This file is not registered, so no baseline was created."
+                    )
+                _id, path, registered_key, file_name, registered_size, registered_at = row
+                if registered_key != path_key(result.path):
+                    raise StorageError(
+                        "The hashed file is not the registered file, so no baseline was created."
+                    )
+                if self._conn.execute(
+                    "SELECT 1 FROM baselines WHERE file_id = ?", (file_id,)
+                ).fetchone():
+                    raise BaselineExistsError(
+                        "This registration already has a baseline. It was not changed."
+                    )
+                self._conn.execute(
+                    "INSERT INTO baselines (file_id, algorithm, sha256, size_bytes, created_at, origin) "
+                    "VALUES (?, 'SHA-256', ?, ?, ?, ?)",
+                    (file_id, result.sha256, result.size, now, ORIGIN_EXPLICIT_LATER_CREATION),
+                )
+        except StorageError:
+            raise
+        except sqlite3.IntegrityError as exc:
+            # The unique index rejected a second initial baseline (e.g. another instance won).
+            raise BaselineExistsError(
+                "This registration already has a baseline, or the baseline is invalid. "
+                "Nothing was recorded."
+            ) from exc
+        except sqlite3.Error as exc:
+            raise StorageError(f"The baseline could not be saved (nothing was recorded): {exc}") from exc
+        return RegisteredFile(
+            file_id, path, file_name, registered_size, registered_at, result.sha256, now, result.size
+        )
 
     def add_registration(self, result: HashResult) -> RegisteredFile:
         """Record the file AND its initial baseline atomically.
@@ -300,8 +458,8 @@ class Store:
                 ).lastrowid
                 self._conn.execute(
                     "INSERT INTO baselines (file_id, algorithm, sha256, size_bytes, created_at, origin) "
-                    "VALUES (?, 'SHA-256', ?, ?, ?, 'initial_registration')",
-                    (file_id, result.sha256, result.size, now),
+                    "VALUES (?, 'SHA-256', ?, ?, ?, ?)",
+                    (file_id, result.sha256, result.size, now, ORIGIN_INITIAL_REGISTRATION),
                 )
         except sqlite3.IntegrityError as exc:
             if self.get_by_path(result.path) is not None:
@@ -313,11 +471,11 @@ class Store:
             raise StorageError(f"The registration could not be saved (nothing was recorded): {exc}") from exc
         # Built from what was just committed, so a read failure cannot make a
         # successful registration look like a failed one.
-        return RegisteredFile(file_id, absolute, file_name, result.size, now, result.sha256, now)
+        return RegisteredFile(file_id, absolute, file_name, result.size, now, result.sha256, now, result.size)
 
 
 _SELECT = (
-    "SELECT f.id, f.path, f.file_name, f.size_bytes, f.registered_at, b.sha256, b.created_at "
+    "SELECT f.id, f.path, f.file_name, f.size_bytes, f.registered_at, b.sha256, b.created_at, b.size_bytes "
     "FROM registered_files f LEFT JOIN baselines b "
     "ON b.id = (SELECT MAX(id) FROM baselines WHERE file_id = f.id)"
 )

@@ -466,7 +466,7 @@ def test_changed_then_restored_matches_again(app, window, abc_file, db_path, mon
     abc_file.write_bytes(b"something else entirely")
     verify(app, window, abc_file)
     assert integrity(window).startswith("CHANGED")
-    assert "Size at registration: 3 bytes" in window._status.text()
+    assert "Size when the baseline was created: 3 bytes" in window._status.text()
     abc_file.write_bytes(b"abc")
     verify(app, window, abc_file)
     assert integrity(window).startswith("MATCH")
@@ -1279,3 +1279,491 @@ def test_registration_without_baseline_inserts_no_baseline_row_at_the_sql_level(
     finally:
         store._conn.set_authorizer(None)
     assert inserted == ["registered_files"]
+
+
+# -- Slice 6: create a baseline for an existing registration --------------------------------------------
+
+
+from hash_helper.hashing import hash_file as real_hash_file  # noqa: E402
+from hash_helper.storage import BaselineExistsError  # noqa: E402
+
+
+def authorize_baseline(monkeypatch, answer=True):
+    asked = []
+    monkeypatch.setattr(
+        MainWindow, "_confirm_baseline_creation", lambda self, path: asked.append(path) or answer
+    )
+    return asked
+
+
+def make_unbaselined(app, window, path, monkeypatch, data=b"abc"):
+    path.write_bytes(data)
+    register_nobaseline(app, window, path, monkeypatch)
+    return window._list.selected_record()
+
+
+def create_baseline(app, window, name):
+    window._list.selectRow(row_for(window, name))
+    window.create_baseline_selected()
+    wait_until_idle(app, window)
+
+
+def baseline_rows(db_path):
+    return db_dump(db_path)[1]
+
+
+def test_create_baseline_button_is_only_enabled_for_a_registration_without_one(app, window, tmp_path, monkeypatch):
+    assert window._list_baseline_button.text() == "Create Baseline…"
+    assert not window._list_baseline_button.isEnabled()  # nothing selected
+    with_baseline = tmp_path / "with.bin"
+    with_baseline.write_bytes(b"abc")
+    register(app, window, with_baseline, monkeypatch)
+    window._list.selectRow(row_for(window, "with.bin"))
+    assert not window._list_baseline_button.isEnabled()  # already has a baseline
+    make_unbaselined(app, window, tmp_path / "without.bin", monkeypatch, b"hello")
+    window._list.selectRow(row_for(window, "without.bin"))
+    assert window._list_baseline_button.isEnabled()
+    window._list.selectRow(row_for(window, "with.bin"))
+    assert not window._list_baseline_button.isEnabled()
+
+
+def test_create_baseline_is_unavailable_without_storage_or_while_busy(app, plain_window, window, abc_file, monkeypatch):
+    assert not plain_window._list_baseline_button.isEnabled()
+    plain_window.create_baseline_selected()
+    assert plain_window._thread is None
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    window._list.selectRow(0)
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    window.calculate_hash()
+    assert not window._list_baseline_button.isEnabled()
+    asked = authorize_baseline(monkeypatch, True)
+    window.create_baseline_selected()
+    assert asked == []
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+
+
+def test_baseline_dialog_defaults_to_cancel_and_explains_the_read(app, window, monkeypatch):
+    seen = {}
+
+    def fake_exec(self):
+        seen["default"], seen["escape"] = self.defaultButton().text(), self.escapeButton().text()
+        seen["buttons"] = sorted(b.text() for b in self.buttons())
+        seen["text"] = self.text() + self.informativeText()
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    assert window._confirm_baseline_creation("C:/x/f.bin") is False
+    assert seen["default"] == "Cancel" and seen["escape"] == "Cancel"
+    assert seen["buttons"] == ["Cancel", "Create Baseline"]
+    assert "will be read now to calculate its SHA-256" in seen["text"]
+    assert "not be modified" in seen["text"] and "registration is kept" in seen["text"]
+
+
+def test_create_baseline_success(app, window, abc_file, store, db_path, monkeypatch):
+    registered = make_unbaselined(app, window, abc_file, monkeypatch)
+    assert baseline_rows(db_path) == []
+    asked = authorize_baseline(monkeypatch, True)
+    create_baseline(app, window, "abc.txt")
+    assert asked == [str(abc_file)]
+    record = store.get_by_path(abc_file)
+    assert (record.id, record.registered_at, record.size_bytes) == (registered.id, registered.registered_at, 3)
+    assert record.baseline_sha256 == ABC
+    assert row_counts(db_path) == (1, 1)
+    assert "Baseline created" in window._status.text() and "UNVERIFIED" in window._status.text()
+    assert window._digest.text() == ABC and window._values["Baseline SHA-256"].text() == ABC
+    assert window._values["Integrity status"].text().startswith("UNVERIFIED")
+    rows = table_rows(window)
+    assert [r[0] for r in rows] == ["abc.txt"] and rows[0][3] == "UNVERIFIED" and rows[0][4] == "—"
+    assert window._list.selected_id() == registered.id
+    assert not window._list_baseline_button.isEnabled()  # now it has one
+    assert abc_file.read_bytes() == b"abc"
+
+
+def test_file_can_be_verified_normally_after_baseline_creation(app, window, abc_file, db_path, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    authorize_baseline(monkeypatch, True)
+    create_baseline(app, window, "abc.txt")
+    before = baseline_rows(db_path)
+    list_verify(app, window, "abc.txt")
+    assert table_rows(window)[0][3] == "MATCH" and integrity(window).startswith("MATCH")
+    abc_file.write_bytes(b"abd")
+    list_verify(app, window, "abc.txt")
+    assert table_rows(window)[0][3] == "CHANGED"
+    verify(app, window, abc_file)  # the top button works too
+    assert integrity(window).startswith("CHANGED")
+    assert baseline_rows(db_path) == before
+
+
+def test_changed_message_uses_the_size_from_when_the_baseline_was_created(app, window, abc_file, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch, b"abc")
+    abc_file.write_bytes(b"grown to 11")  # edited before the baseline is authorized
+    authorize_baseline(monkeypatch, True)
+    create_baseline(app, window, "abc.txt")
+    abc_file.write_bytes(b"x")
+    list_verify(app, window, "abc.txt")
+    assert "Size when the baseline was created: 11 bytes" in window._status.text()
+
+
+def test_declining_authorization_creates_nothing(app, window, abc_file, db_path, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    forbid_reading(monkeypatch)
+    asked = authorize_baseline(monkeypatch, False)
+    window._list.selectRow(0)
+    window.create_baseline_selected()
+    assert asked == [str(abc_file)] and window._thread is None  # nothing was even hashed
+    assert "cancelled" in window._status.text() and "Nothing was recorded" in window._status.text()
+    assert db_dump(db_path) == before
+
+
+def test_no_row_selected_does_nothing(app, window, abc_file, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    window._list.clearSelection()
+    asked = authorize_baseline(monkeypatch, True)
+    window.create_baseline_selected()
+    assert asked == [] and "Select a registered file" in window._status.text()
+
+
+def test_existing_baseline_is_protected_even_if_the_list_is_stale(app, window, store, tmp_path, db_path, monkeypatch):
+    registered = make_unbaselined(app, window, tmp_path / "late.bin", monkeypatch)
+    window._list.selectRow(0)
+    other = tmp_path / "late.bin"
+    store.add_initial_baseline(registered.id, real_hash_file(other))
+    before = db_dump(db_path)  # the list still shows the row as baseline-free
+    asked = authorize_baseline(monkeypatch, True)
+    forbid_reading(monkeypatch)
+    window.create_baseline_selected()
+    assert asked == [] and window._thread is None  # no prompt, nothing hashed
+    assert "already has a baseline" in window._status.text()
+    assert db_dump(db_path) == before
+
+
+def test_a_baseline_appearing_during_hashing_is_not_overwritten(app, window, abc_file, store, db_path, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    authorize_baseline(monkeypatch, True)
+
+    def lose_the_race(file_id, result):
+        raise BaselineExistsError("This registration already has a baseline. It was not changed.")
+
+    monkeypatch.setattr(store, "add_initial_baseline", lose_the_race)
+    create_baseline(app, window, "abc.txt")
+    assert "already has a baseline" in window._status.text()
+    assert window._digest.text() == "" and row_counts(db_path) == (1, 0)
+
+
+def test_missing_file_creates_no_baseline(app, window, abc_file, db_path, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    abc_file.unlink()
+    authorize_baseline(monkeypatch, True)
+    create_baseline(app, window, "abc.txt")
+    assert "Baseline creation failed" in window._status.text() and "File not found" in window._status.text()
+    assert "registration is unchanged" in window._status.text()
+    assert db_dump(db_path) == before and window._digest.text() == ""
+
+
+@pytest.mark.parametrize(
+    "reason, text",
+    [
+        ("inaccessible", "Access denied"),
+        ("read_error", "Could not read"),
+        ("changed", "The file changed while it was being read, so no hash was produced."),
+    ],
+)
+def test_unreadable_or_changing_file_creates_no_baseline(app, window, abc_file, db_path, monkeypatch, reason, text):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    authorize_baseline(monkeypatch, True)
+    monkeypatch.setattr(main_window, "hash_file", lambda *a, **k: (_ for _ in ()).throw(HashingError(text, reason)))
+    create_baseline(app, window, "abc.txt")
+    assert "Baseline creation failed" in window._status.text() and text in window._status.text()
+    assert db_dump(db_path) == before and window._digest.text() == ""
+    assert window._select_button.isEnabled()
+
+
+def test_file_changed_during_real_hashing_creates_no_baseline(app, window, tmp_path, db_path, monkeypatch):
+    """The real hashing code's change detection, not a mock."""
+    path = tmp_path / "moving.bin"
+    make_unbaselined(app, window, path, monkeypatch, b"a" * 30_000)
+    os.utime(path, ns=(1_500_000_000_000_000_000,) * 2)
+    before = db_dump(db_path)
+    from hash_helper import hashing as real_hashing
+
+    real = real_hashing.hash_file
+
+    def hashing_while_edited(p, **kwargs):
+        progress = kwargs.get("progress_callback")
+        fired = []
+
+        def edit(done, total):
+            if done >= 10_000 and not fired:
+                fired.append(1)
+                with open(path, "r+b") as f:  # the test's own file changes mid-read
+                    f.seek(20_000)
+                    f.write(b"ZZZZ")
+            if progress:
+                progress(done, total)
+
+        return real(p, chunk_size=10_000, progress_callback=edit, cancel_check=kwargs.get("cancel_check"))
+
+    monkeypatch.setattr(main_window, "hash_file", hashing_while_edited)
+    authorize_baseline(monkeypatch, True)
+    create_baseline(app, window, "moving.bin")
+    assert "changed while it was being read" in window._status.text()
+    assert db_dump(db_path) == before
+
+
+def test_unexpected_error_creates_no_baseline(app, window, abc_file, db_path, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    authorize_baseline(monkeypatch, True)
+    monkeypatch.setattr(main_window, "hash_file", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    create_baseline(app, window, "abc.txt")
+    assert "Baseline creation failed" in window._status.text()
+    assert db_dump(db_path) == before
+
+
+def test_cancelling_while_hashing_creates_nothing(app, window, abc_file, db_path, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    authorize_baseline(monkeypatch, True)
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    window._list.selectRow(0)
+    window.create_baseline_selected()
+    assert window._cancel_button.isEnabled() and not window._list.isEnabled()
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert "Cancelled" in window._status.text() and "No baseline was created" in window._status.text()
+    assert db_dump(db_path) == before
+    assert window._list_baseline_button.isEnabled()  # still available afterwards
+
+
+def test_closing_the_window_while_hashing_creates_nothing(app, store, abc_file, db_path, monkeypatch):
+    authorize_nobaseline(monkeypatch, True)
+    w = MainWindow(store=store)
+    w.select_path(str(abc_file))
+    w.register_without_baseline()
+    before = db_dump(db_path)
+    authorize_baseline(monkeypatch, True)
+    monkeypatch.setattr(main_window, "hash_file", slow_hash)
+    w._list.selectRow(0)
+    w.create_baseline_selected()
+    w.close()
+    for _ in range(50):
+        app.processEvents()
+        time.sleep(0.002)
+    assert db_dump(db_path) == before
+
+
+def test_storage_failure_creates_no_baseline(app, window, abc_file, store, db_path, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    before = db_dump(db_path)
+    authorize_baseline(monkeypatch, True)
+
+    def fail(file_id, result):
+        raise StorageError("disk full (nothing was recorded)")
+
+    monkeypatch.setattr(store, "add_initial_baseline", fail)
+    create_baseline(app, window, "abc.txt")
+    assert "Baseline creation failed" in window._status.text() and "Nothing was recorded" in window._status.text()
+    assert window._digest.text() == "" and db_dump(db_path) == before
+
+
+def test_baseline_persists_across_restart_and_verifies(app, abc_file, db_path, monkeypatch):
+    authorize_nobaseline(monkeypatch, True)
+    authorize_baseline(monkeypatch, True)
+    first = Store.open(db_path)
+    w = MainWindow(store=first)
+    w.select_path(str(abc_file))
+    w.register_without_baseline()
+    create_baseline(app, w, "abc.txt")
+    w.close()
+    first.close()
+    second = Store.open(db_path)
+    restarted = MainWindow(store=second)
+    try:
+        restarted.show()
+        assert table_rows(restarted)[0][3] == "UNVERIFIED"
+        restarted._list.selectRow(0)
+        assert not restarted._list_baseline_button.isEnabled()  # the baseline survived the restart
+        list_verify(app, restarted, "abc.txt")
+        assert table_rows(restarted)[0][3] == "MATCH"
+        assert row_counts(db_path) == (1, 1)
+    finally:
+        restarted.close()
+        second.close()
+
+
+def test_creating_a_baseline_never_touches_other_registrations(app, window, tmp_path, db_path, monkeypatch):
+    a = tmp_path / "a.bin"
+    a.write_bytes(b"abc")
+    register(app, window, a, monkeypatch)
+    make_unbaselined(app, window, tmp_path / "b.bin", monkeypatch, b"hello")
+    a_rows = [r for r in baseline_rows(db_path)]
+    authorize_baseline(monkeypatch, True)
+    create_baseline(app, window, "b.bin")
+    after = baseline_rows(db_path)
+    assert after[: len(a_rows)] == a_rows and len(after) == 2  # a's baseline row is byte-for-byte the same
+
+
+def test_no_baseline_can_be_created_for_an_unregistered_file(app, window, abc_file, db_path, monkeypatch):
+    asked = authorize_baseline(monkeypatch, True)
+    window.select_path(str(abc_file))  # chosen with the file dialog, never registered
+    window.create_baseline_selected()
+    assert asked == [] and window._thread is None
+    assert "Select a registered file" in window._status.text()
+    assert row_counts(db_path) == (0, 0)
+
+
+def test_baseline_creation_does_not_modify_the_file(app, window, tmp_path, monkeypatch):
+    path = tmp_path / "keep" / "track.bin"
+    path.parent.mkdir()
+    make_unbaselined(app, window, path, monkeypatch, os.urandom(30_000))
+    os.chmod(path, 0o444)
+    try:
+        snap = lambda: (path.read_bytes(), os.stat(path).st_mtime_ns, os.stat(path).st_mode, sorted(os.listdir(path.parent)))
+        before = snap()
+        authorize_baseline(monkeypatch, True)
+        create_baseline(app, window, "track.bin")
+        assert "Baseline created" in window._status.text() and snap() == before
+    finally:
+        os.chmod(path, 0o666)
+
+
+def test_baseline_rows_are_only_written_by_the_authorized_operation(app, window, store, abc_file, monkeypatch):
+    """Everything except an authorized Create Baseline must never write to the baselines table."""
+    inserted_into_baselines = []
+
+    def authorizer(action, table, *rest):
+        if action in (sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+            inserted_into_baselines.append(("forbidden", action, table))
+        if action == sqlite3.SQLITE_INSERT and table == "baselines":
+            inserted_into_baselines.append(("insert", table))
+        return sqlite3.SQLITE_OK
+
+    store._conn.set_authorizer(authorizer)
+    try:
+        make_unbaselined(app, window, abc_file, monkeypatch)  # registration without a baseline
+        window.select_path(str(abc_file))
+        window.verify_selected()  # refused, creates nothing
+        window.calculate_hash()
+        wait_until_idle(app, window)  # plain hashing
+        window.register_selected()  # refused: already registered
+        list_verify(app, window, "abc.txt")  # refused
+        window.refresh_list()
+        authorize_baseline(monkeypatch, False)
+        window._list.selectRow(0)
+        window.create_baseline_selected()  # declined
+        assert inserted_into_baselines == []
+        authorize_baseline(monkeypatch, True)
+        create_baseline(app, window, "abc.txt")  # the one authorized operation
+    finally:
+        store._conn.set_authorizer(None)
+    assert inserted_into_baselines == [("insert", "baselines")]
+
+
+def test_messages_point_to_create_baseline(app, window, abc_file, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    window.select_path(str(abc_file))
+    window.verify_selected()
+    assert "Create Baseline…" in window._status.text()
+    window.register_selected()
+    assert "already registered without a baseline" in window._status.text()
+    assert "Create Baseline…" in window._status.text()
+
+
+def test_failure_messages_read_as_separate_sentences(app, window, abc_file, monkeypatch):
+    make_unbaselined(app, window, abc_file, monkeypatch)
+    abc_file.unlink()
+    authorize_baseline(monkeypatch, True)
+    create_baseline(app, window, "abc.txt")
+    assert "abc.txt. No baseline was created" in window._status.text()  # a full stop after the file name
+    assert main_window._sentence("Done.") == "Done." and main_window._sentence("File not found: x") == "File not found: x."
+
+
+# -- baseline provenance and migration, through the window -------------------------------------------
+
+import hashlib  # noqa: E402
+
+from hash_helper.storage import path_key  # noqa: E402
+from v2_database import V2_SCHEMA  # noqa: E402
+
+
+def db_origins(db_path):
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute(
+            "SELECT f.file_name, b.origin FROM baselines b JOIN registered_files f ON f.id = b.file_id ORDER BY b.id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def test_each_gui_workflow_records_its_own_baseline_origin(app, window, tmp_path, db_path, monkeypatch):
+    at_registration = tmp_path / "at_registration.bin"
+    at_registration.write_bytes(b"abc")
+    register(app, window, at_registration, monkeypatch)
+    later = tmp_path / "later.bin"
+    make_unbaselined(app, window, later, monkeypatch, b"hello")
+    never = tmp_path / "never.bin"
+    make_unbaselined(app, window, never, monkeypatch, b"zzz")
+    assert db_origins(db_path) == [("at_registration.bin", "initial_registration")]
+    authorize_baseline(monkeypatch, True)
+    create_baseline(app, window, "later.bin")
+    assert db_origins(db_path) == [
+        ("at_registration.bin", "initial_registration"),
+        ("later.bin", "explicit_later_creation"),
+    ]  # never.bin has no baseline, hence no origin
+    assert row_counts(db_path) == (3, 2)
+
+
+def make_v2_library(db_path, files):
+    """A populated schema-2 database whose registered files really exist (synthetic, in tmp)."""
+    conn = sqlite3.connect(db_path)
+    conn.executescript(V2_SCHEMA)
+    for i, (path, data, with_baseline) in enumerate(files, start=1):
+        path.write_bytes(data)
+        conn.execute(
+            "INSERT INTO registered_files VALUES (?,?,?,?,?,?)",
+            (i, str(path), path_key(path), path.name, len(data), "2026-11-20T09:00:00+00:00"),
+        )
+        if with_baseline:
+            conn.execute(
+                "INSERT INTO baselines VALUES (?,?,?,?,?,?,?)",
+                (i, i, "SHA-256", hashlib.sha256(data).hexdigest(), len(data),
+                 "2026-11-20T09:00:00+00:00", "initial_registration"),
+            )
+    conn.execute("PRAGMA user_version = 2")
+    conn.commit()
+    conn.close()
+
+
+def test_window_opens_a_migrated_database_and_everything_still_works(app, tmp_path, monkeypatch):
+    db_path = tmp_path / "old" / "hash_helper.db"
+    db_path.parent.mkdir()
+    old_a, old_b = tmp_path / "old_a.bin", tmp_path / "old_b.bin"
+    make_v2_library(db_path, [(old_a, b"abc", True), (old_b, b"hello", False)])
+    store = Store.open(db_path)
+    w = MainWindow(store=store)
+    try:
+        w.show()
+        assert "upgraded from schema version 2 to 3" in w._status.text()
+        assert "No registrations or baselines were changed" in w._status.text()
+        assert {r[0]: r[3] for r in table_rows(w)} == {"old_a.bin": "UNVERIFIED", "old_b.bin": "UNVERIFIED"}
+        list_verify(app, w, "old_a.bin")  # the migrated baseline verifies normally
+        assert table_rows(w)[row_for(w, "old_a.bin")][3] == "MATCH"
+        authorize_baseline(monkeypatch, True)  # and the baseline-less registration can get its baseline
+        create_baseline(app, w, "old_b.bin")
+        assert "Baseline created" in w._status.text()
+        assert db_origins(db_path) == [("old_a.bin", "initial_registration"), ("old_b.bin", "explicit_later_creation")]
+        list_verify(app, w, "old_b.bin")
+        assert table_rows(w)[row_for(w, "old_b.bin")][3] == "MATCH"
+    finally:
+        w.close()
+        store.close()
+
+
+def test_no_upgrade_notice_for_a_fresh_or_already_current_database(app, store, window):
+    assert "upgraded" not in window._status.text()
+    assert window._status.text() == "Select a file to review it."

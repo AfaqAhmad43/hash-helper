@@ -8,6 +8,10 @@
   the file WITHOUT reading its contents and without creating any baseline. The
   file stays UNVERIFIED and cannot be verified until a trusted baseline is
   explicitly authorized. This is an intentional mode, not an error.
+* "Create Baseline…" (in the registered-file list) is the only way to add a
+  baseline to a registration that has none. It needs explicit authorization,
+  hashes the file, and only after a successful hash adds the baseline to the
+  existing registration. An existing baseline is never replaced.
 * "Verify Against Baseline" hashes a registered file and compares the digest
   with its stored baseline. It only reads the database, never writes to it,
   and its result is shown but not stored.
@@ -46,7 +50,14 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .file_list import RegisteredFileTable
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
-from .storage import AlreadyRegisteredError, RegisteredFile, StorageError, Store
+from .storage import (
+    AlreadyRegisteredError,
+    BaselineExistsError,
+    RegisteredFile,
+    SCHEMA_VERSION,
+    StorageError,
+    Store,
+)
 from .verification import CHANGED, can_verify, compare_with_baseline, failure_result
 
 _INFO_ROWS = (
@@ -59,11 +70,17 @@ _INFO_ROWS = (
     "Integrity status",
 )
 
-_MODE_HASH, _MODE_REGISTER, _MODE_VERIFY = "hash", "register", "verify"
+_MODE_HASH, _MODE_REGISTER, _MODE_VERIFY, _MODE_BASELINE = "hash", "register", "verify", "baseline"
 
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _sentence(message: str) -> str:
+    """Make sure a message ends with a full stop, so another sentence can follow it."""
+    message = message.rstrip()
+    return message if message.endswith((".", "!", "?")) else message + "."
 
 
 def format_size(size: int) -> str:
@@ -124,6 +141,7 @@ class MainWindow(QMainWindow):
         self._selected_path: str | None = None
         self._mode = _MODE_HASH
         self._verify_record: RegisteredFile | None = None
+        self._baseline_record: RegisteredFile | None = None
         self._closing = False
         self._thread: QThread | None = None
         self._worker: HashWorker | None = None
@@ -165,7 +183,7 @@ class MainWindow(QMainWindow):
         self._progress.setRange(0, 100)
         self._progress.setVisible(False)
 
-        self._status = QLabel("Select a file to review it.")
+        self._status = QLabel(self._startup_message())
         self._status.setWordWrap(True)
 
         self._digest = QLineEdit()
@@ -194,10 +212,16 @@ class MainWindow(QMainWindow):
         self._list_note.setWordWrap(True)
         self._list_verify_button = QPushButton("Verify Selected File")
         self._list_verify_button.clicked.connect(self.verify_list_selection)
+        self._list_baseline_button = QPushButton("Create Baseline…")
+        self._list_baseline_button.setToolTip(
+            "Available for a selected file that was registered without a baseline."
+        )
+        self._list_baseline_button.clicked.connect(self.create_baseline_selected)
         self._list_refresh_button = QPushButton("Refresh List")
         self._list_refresh_button.clicked.connect(self.refresh_list)
         list_buttons = QHBoxLayout()
         list_buttons.addWidget(self._list_verify_button)
+        list_buttons.addWidget(self._list_baseline_button)
         list_buttons.addWidget(self._list_refresh_button)
         list_buttons.addStretch(1)
         list_hint = QLabel(
@@ -234,6 +258,15 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self._update_buttons()
         self.refresh_list()
+
+    def _startup_message(self) -> str:
+        message = "Select a file to review it."
+        if self._store is not None and self._store.migrated_from is not None:
+            message = (
+                f"The local database was upgraded from schema version {self._store.migrated_from} "
+                f"to {SCHEMA_VERSION}. No registrations or baselines were changed. " + message
+            )
+        return message
 
     # -- actions -----------------------------------------------------------
 
@@ -290,7 +323,8 @@ class MainWindow(QMainWindow):
             self._status.setText(
                 "This file has no trusted baseline, so it cannot be verified. Verification requires "
                 "an explicitly authorized trusted baseline; none has been created, and verifying "
-                "never creates one."
+                "never creates one. To authorize one, select the file in the registered-file list "
+                "and choose “Create Baseline…”."
             )
             return
         self._verify_record = record
@@ -306,6 +340,53 @@ class MainWindow(QMainWindow):
             return
         self.select_path(record.path, allow_unavailable=True)
         self.verify_selected()
+
+    def create_baseline_selected(self) -> None:
+        """Create the initial baseline for the selected registration that has none.
+
+        Needs explicit authorization first. The file is then hashed with the
+        existing hashing code, and only a successful hash is recorded.
+        """
+        if self._thread is not None or self._store is None:
+            return
+        listed = self._list.selected_record()
+        if listed is None:
+            self._status.setText("Select a registered file in the list first.")
+            return
+        try:
+            record = self._store.get_by_path(listed.path)  # the list may be out of date
+        except StorageError as exc:
+            self._status.setText(f"Baseline creation failed: {exc}")
+            return
+        if record is None:
+            self.refresh_list()
+            self._status.setText("This file is no longer registered. Nothing was recorded.")
+            return
+        if record.baseline_sha256 is not None:
+            self.refresh_list()
+            self._status.setText(
+                "This registration already has a baseline. It was not changed, and baselines "
+                "cannot be replaced in this version."
+            )
+            return
+        self.select_path(record.path, allow_unavailable=True)
+        if not self._confirm_baseline_creation(record.path):
+            self._status.setText("Baseline creation cancelled. Nothing was recorded.")
+            return
+        self._baseline_record = record
+        self._start(_MODE_BASELINE)
+
+    def _confirm_baseline_creation(self, path: str) -> bool:
+        """Explicit authorization to read the file and create its initial baseline."""
+        return self._ask_authorization(
+            "Authorize baseline creation",
+            f"Create a trusted baseline for this registered file?\n\n{path}",
+            "The file will be read now to calculate its SHA-256, and that hash will be recorded "
+            "as its trusted baseline, the reference for all future verification. The file "
+            "itself will not be modified, and its registration is kept. Baselines cannot be "
+            "replaced in this version.",
+            "Create Baseline",
+        )
 
     def refresh_list(self) -> None:
         """Reload the registered files from the database (read-only)."""
@@ -407,8 +488,8 @@ class MainWindow(QMainWindow):
         self._values["Registration"].setText(f"Already registered on {existing.registered_at} (UTC)")
         if existing.baseline_sha256 is None:
             self._status.setText(
-                "This file is already registered without a baseline. Nothing was changed. "
-                "Adding a baseline to an existing registration is not supported yet."
+                "This file is already registered without a baseline. Nothing was changed. To create "
+                "its baseline, select it in the registered-file list and choose “Create Baseline…”."
             )
         else:
             self._status.setText(
@@ -494,6 +575,7 @@ class MainWindow(QMainWindow):
         self._status.setText(
             {
                 _MODE_REGISTER: "Calculating the baseline hash…",
+                _MODE_BASELINE: "Calculating the baseline hash…",
                 _MODE_VERIFY: "Calculating the current hash to compare with the baseline…",
             }.get(mode, "Calculating SHA-256…")
         )
@@ -516,6 +598,8 @@ class MainWindow(QMainWindow):
             self._finish_verification(result)
         elif mode == _MODE_REGISTER:
             self._persist_registration(result)
+        elif mode == _MODE_BASELINE:
+            self._persist_baseline(result)
         else:
             self._status.setText("Done. This hash was not stored or registered.")
         self._update_buttons()
@@ -532,10 +616,38 @@ class MainWindow(QMainWindow):
         message = f"{outcome.status}: {outcome.detail}"
         if outcome.status == CHANGED:
             message += (
-                f" Size at registration: {format_size(outcome.baseline_size)}; "
+                f" Size when the baseline was created: {format_size(outcome.baseline_size)}; "
                 f"size now: {format_size(outcome.current_size or 0)}."
             )
         self._status.setText(message + " This result was not saved.")
+
+    def _persist_baseline(self, result: HashResult) -> None:
+        record, self._baseline_record = self._baseline_record, None
+        if self._store is None or record is None:  # cannot happen: the action requires both
+            self._digest.clear()
+            self._status.setText("Baseline creation failed. Nothing was recorded.")
+            return
+        try:
+            updated = self._store.add_initial_baseline(record.id, result)
+        except BaselineExistsError as exc:
+            self._digest.clear()
+            self.refresh_list()
+            self._status.setText(str(exc))
+        except StorageError as exc:
+            self._digest.clear()
+            self._status.setText(f"Baseline creation failed: {_sentence(str(exc))} Nothing was recorded.")
+        else:
+            self.refresh_list()
+            self._list.select_id(updated.id)
+            self._values["Registration"].setText(f"Registered on {updated.registered_at} (UTC)")
+            self._values["Baseline SHA-256"].setText(updated.baseline_sha256 or "—")
+            self._values["Integrity status"].setText(
+                f"{updated.status} — baseline created; not yet verified against it"
+            )
+            self._status.setText(
+                "Baseline created. The file's current SHA-256 is now its trusted baseline. "
+                "It has not been verified yet, so its status is UNVERIFIED; you can verify it now."
+            )
 
     def _persist_registration(self, result: HashResult) -> None:
         if self._store is None:  # cannot happen: registration requires storage
@@ -569,8 +681,14 @@ class MainWindow(QMainWindow):
         self._finish_worker()
         if self._closing:
             return
+        self._baseline_record = None
         if mode == _MODE_REGISTER:
-            self._status.setText(f"Registration failed: {message} Nothing was recorded.")
+            self._status.setText(f"Registration failed: {_sentence(message)} Nothing was recorded.")
+        elif mode == _MODE_BASELINE:
+            self._status.setText(
+                f"Baseline creation failed: {_sentence(message)} No baseline was created, and the "
+                "registration is unchanged."
+            )
         elif mode == _MODE_VERIFY:
             outcome = failure_result(record, HashingError(message, reason)) if record else None
             if outcome is not None:
@@ -581,7 +699,7 @@ class MainWindow(QMainWindow):
             else:
                 self._values["Integrity status"].setText("—")
                 self._status.setText(
-                    f"Verification could not be completed: {message} "
+                    f"Verification could not be completed: {_sentence(message)} "
                     "No MATCH or CHANGED result was produced, and the trusted baseline is unchanged."
                 )
         else:
@@ -592,10 +710,13 @@ class MainWindow(QMainWindow):
     def _on_cancelled(self) -> None:
         mode = self._mode
         self._verify_record = None
+        self._baseline_record = None
         self._finish_worker()
         if self._closing:
             return
-        if mode == _MODE_VERIFY:
+        if mode == _MODE_BASELINE:
+            self._status.setText("Cancelled. No baseline was created. Nothing was recorded.")
+        elif mode == _MODE_VERIFY:
             self._values["Integrity status"].setText("—")
             self._status.setText("Cancelled. No verification result was produced.")
         else:
@@ -656,6 +777,10 @@ class MainWindow(QMainWindow):
         self._list.setEnabled(not busy)  # no conflicting operations while one is running
         self._list_verify_button.setEnabled(
             has_store and not busy and self._list.selected_record() is not None
+        )
+        selected = self._list.selected_record()
+        self._list_baseline_button.setEnabled(
+            has_store and not busy and selected is not None and selected.baseline_sha256 is None
         )
         self._list_refresh_button.setEnabled(has_store and not busy)
 

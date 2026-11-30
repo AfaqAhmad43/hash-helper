@@ -8,7 +8,7 @@ It supports general file-integrity management, with particular emphasis on audio
 
 ## Project Status
 
-Early development. Slices 1 to 5 are implemented.
+Early development. Slices 1 to 6 are implemented: a file can be registered with or without a baseline, given its initial baseline later, listed, and verified.
 
 **Implemented:**
 
@@ -16,7 +16,8 @@ Early development. Slices 1 to 5 are implemented.
 - **Calculate SHA-256** (informational only): standard-library `hashlib`, read in chunks, with progress and cancel. The digest can be copied to the clipboard. Nothing is registered or stored.
 - **Register and Create Baseline…**: after an explicit authorization prompt (which defaults to Cancel), the file is hashed and recorded together with its initial SHA-256 baseline in a single atomic database transaction. Afterwards the file's status is shown as **UNVERIFIED**: a baseline exists, but the file has not yet been verified against it.
 - **Register Without Baseline…**: an intentional registration mode. After its own authorization prompt (default Cancel), the file is recorded **without reading or hashing its contents** and without any baseline. It appears in the list as **UNVERIFIED**, and Hash-Helper explains that meaningful integrity verification requires an explicitly authorized trusted baseline. Verifying such a file (from the top button or the list) is refused with that explanation, and verification never creates a baseline.
-- A file that is already registered is never re-registered, and its baseline is never replaced. If a file was registered without a baseline, registering it again (either way) is refused: adding a baseline to an existing registration is not supported yet. A failed, cancelled, or interrupted registration records nothing.
+- A file that is already registered is never re-registered, and its baseline is never replaced. If a file was registered without a baseline, registering it again (either way) is refused; use **Create Baseline…** instead. A failed, cancelled, or interrupted registration records nothing.
+- **Create Baseline…** (in the registered-files list): the way to give a registration that has no baseline its initial trusted baseline. It is enabled only when the selected registration has none. After an authorization prompt (default Cancel) that explains the file will be read to calculate its SHA-256, the file is hashed with the same hashing code (including its error handling and detection of a file changing while it is read), and **only after a successful hash** the baseline is added to the existing registration in one transaction. The registration's identity and record are kept, and the file can be verified normally afterwards. A missing, unreadable, changing, or cancelled attempt records nothing. An existing baseline is never replaced, updated, or deleted (baselines are append-only), a duplicate attempt is rejected, and a baseline can only be created for a file that is already registered, using that file's own path.
 - **Verify Against Baseline**: for a file that is registered and has a trusted baseline, the file is hashed and compared with the stored baseline, and the result is shown with both hashes and an explanation:
   - **MATCH**: the current SHA-256 equals the baseline.
   - **CHANGED**: it differs. The original baseline is kept; a difference alone does not show corruption or tampering.
@@ -36,9 +37,12 @@ Selected files are only ever opened read-only. Registering or verifying a file n
 - SQLite via Python's standard library, in `%LOCALAPPDATA%\Hash-Helper\hash_helper.db`. Set `HASH_HELPER_DATA_DIR` to use a different folder (the automated tests always do).
 - A file's identity is its selected path, normalized as `os.path.normcase(os.path.normpath(os.path.abspath(path)))`. Symbolic links are not resolved.
 - A registration and its initial baseline are saved in one transaction, so nothing partial is ever stored. Baselines are append-only: the database rejects updating or deleting a baseline, or deleting a registered-file record, and allows only one initial baseline per file. Baseline replacement is not supported in this version.
-- The database records its schema version (currently 2) and is checked against the expected structure and protections on every start. If it is corrupt, not a Hash-Helper database, has an older unsupported schema (including the unreleased development schema, version 1), or comes from a newer version, Hash-Helper reports the problem, disables registration, and leaves the file untouched. There is no automatic migration, reset, or deletion.
+- Every baseline records where it came from (`origin`): **`initial_registration`** for a baseline created as part of the original authorized *Register and Create Baseline…* workflow, and **`explicit_later_creation`** for a baseline created afterwards through *Create Baseline…* for an existing registration. A file can have only one of them, never both.
+- The database records its schema version, currently **3** (version 3 added the `explicit_later_creation` origin), and is checked against the expected structure and protections on every start.
+- **Safe migration:** a version-2 database is upgraded to version 3 automatically and safely. The upgrade runs in a single transaction that rebuilds the baselines table, verifies that every baseline was copied identically, and recreates the append-only protections, so a failure or interruption (including a crash) leaves the database exactly as it was. All registrations and baselines, with their hashes, timestamps, and `initial_registration` origins, are kept unchanged, and the app tells you once that the upgrade happened. A new database is created directly at version 3. No backup is made, and an upgraded database can no longer be opened by an older version of Hash-Helper.
+- If the database is corrupt, not a Hash-Helper database, does not match the expected structure, has an unsupported older schema (including the unreleased development schema, version 1), or comes from a newer version, Hash-Helper reports the problem, disables registration, and leaves the file untouched. It is never reset, recreated, or deleted.
 
-**Not yet implemented:** creating a baseline for a file that was registered without one, folder discovery, batch registration, bulk verification, verification history, the Dashboard/History/Settings areas, the operation log, and everything else described in `docs/PROJECT_FOUNDATION.md`.
+**Not yet implemented:** folder discovery, batch registration, bulk verification, verification history, the Dashboard/History/Settings areas, the operation log, and everything else described in `docs/PROJECT_FOUNDATION.md`.
 
 ## Running and Testing
 
