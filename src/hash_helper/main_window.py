@@ -4,6 +4,10 @@
 * "Register and Create Baseline…" asks for explicit authorization, then hashes
   the file and records it together with its trusted baseline in one atomic
   step. A baseline is never created without that authorization.
+* "Register Without Baseline…" asks for explicit authorization, then records
+  the file WITHOUT reading its contents and without creating any baseline. The
+  file stays UNVERIFIED and cannot be verified until a trusted baseline is
+  explicitly authorized. This is an intentional mode, not an error.
 * "Verify Against Baseline" hashes a registered file and compares the digest
   with its stored baseline. It only reads the database, never writes to it,
   and its result is shown but not stored.
@@ -18,6 +22,7 @@ Selected files are only ever opened read-only.
 from __future__ import annotations
 
 import os
+import stat
 from datetime import datetime
 from pathlib import Path
 
@@ -129,21 +134,21 @@ class MainWindow(QMainWindow):
         self._hash_button.clicked.connect(self.calculate_hash)
         self._register_button = QPushButton("Register and Create Baseline…")
         self._register_button.clicked.connect(self.register_selected)
+        self._register_nobaseline_button = QPushButton("Register Without Baseline…")
+        self._register_nobaseline_button.clicked.connect(self.register_without_baseline)
         self._verify_button = QPushButton("Verify Against Baseline")
         self._verify_button.clicked.connect(self.verify_selected)
         self._cancel_button = QPushButton("Cancel")
         self._cancel_button.clicked.connect(self._cancel_hashing)
 
         buttons = QHBoxLayout()
-        for button in (
-            self._select_button,
-            self._hash_button,
-            self._register_button,
-            self._verify_button,
-            self._cancel_button,
-        ):
+        for button in (self._select_button, self._hash_button, self._verify_button, self._cancel_button):
             buttons.addWidget(button)
         buttons.addStretch(1)
+        register_buttons = QHBoxLayout()
+        register_buttons.addWidget(self._register_button)
+        register_buttons.addWidget(self._register_nobaseline_button)
+        register_buttons.addStretch(1)
 
         self._values: dict[str, QLabel] = {}
         info = QGridLayout()
@@ -210,6 +215,7 @@ class MainWindow(QMainWindow):
 
         layout = QVBoxLayout()
         layout.addLayout(buttons)
+        layout.addLayout(register_buttons)
         layout.addLayout(info)
         layout.addWidget(QLabel("SHA-256:"))
         layout.addLayout(digest_row)
@@ -282,8 +288,9 @@ class MainWindow(QMainWindow):
             self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
             self._values["Integrity status"].setText(record.status)
             self._status.setText(
-                "This file has no trusted baseline, so it cannot be verified. "
-                "Meaningful verification needs an explicitly authorized baseline."
+                "This file has no trusted baseline, so it cannot be verified. Verification requires "
+                "an explicitly authorized trusted baseline; none has been created, and verifying "
+                "never creates one."
             )
             return
         self._verify_record = record
@@ -319,7 +326,7 @@ class MainWindow(QMainWindow):
         self._list.setVisible(bool(records))
         self._list_note.setText(
             "No files are registered yet. Select a file above and choose "
-            "“Register and Create Baseline…” to add one."
+            "“Register and Create Baseline…” or “Register Without Baseline…” to add one."
         )
         self._list_note.setVisible(not records)
         self._update_buttons()
@@ -331,34 +338,115 @@ class MainWindow(QMainWindow):
         if self._store is None:
             self._status.setText("Registration is unavailable: local storage could not be opened.")
             return
-        try:
-            existing = self._store.get_by_path(self._selected_path)
-        except StorageError as exc:
-            self._status.setText(f"Registration failed: {exc}")
-            return
-        if existing is not None:
-            self._values["Registration"].setText(f"Already registered on {existing.registered_at} (UTC)")
-            self._status.setText(
-                "This file is already registered. Its record and baseline were not changed."
-            )
+        if self._already_registered():
             return
         if not self._confirm_registration(self._selected_path):
             self._status.setText("Registration cancelled. Nothing was recorded.")
             return
         self._start(_MODE_REGISTER)
 
+    def register_without_baseline(self) -> None:
+        """Ask for explicit authorization, then record the file with NO baseline.
+
+        The file's contents are never read or hashed here (only its metadata is
+        looked at), and no baseline is created. The file stays UNVERIFIED.
+        """
+        if self._thread is not None or self._selected_path is None:
+            return
+        if self._store is None:
+            self._status.setText("Registration is unavailable: local storage could not be opened.")
+            return
+        if self._already_registered():
+            return
+        path = self._selected_path
+        if not self._confirm_registration_without_baseline(path):
+            self._status.setText("Registration cancelled. Nothing was recorded.")
+            return
+        try:
+            info = os.stat(path)  # metadata only: the contents are not read
+        except OSError as exc:
+            self._status.setText(
+                f"Registration failed: could not access the file ({exc.strerror or exc}). "
+                "Nothing was recorded."
+            )
+            return
+        if not stat.S_ISREG(info.st_mode):
+            self._status.setText("Registration failed: this is not a regular file. Nothing was recorded.")
+            return
+        try:
+            record = self._store.add_registration_without_baseline(path, info.st_size)
+        except AlreadyRegisteredError as exc:
+            self._status.setText(str(exc))
+            return
+        except StorageError as exc:
+            self._status.setText(f"Registration failed: {exc}")
+            return
+        self._digest.clear()
+        self.refresh_list()  # the new file appears in the list as UNVERIFIED
+        self._list.select_id(record.id)
+        self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
+        self._values["Baseline SHA-256"].setText("None (registered without a baseline)")
+        self._values["Integrity status"].setText(f"{record.status} — no trusted baseline")
+        self._status.setText(
+            "Registered without a baseline. The file's contents were not read and no baseline "
+            "was created. Its status is UNVERIFIED: meaningful integrity verification requires "
+            "an explicitly authorized trusted baseline."
+        )
+        self._update_buttons()
+
+    def _already_registered(self) -> bool:
+        """Explain and return True if the selected file is already registered (or the lookup failed)."""
+        assert self._store is not None and self._selected_path is not None
+        try:
+            existing = self._store.get_by_path(self._selected_path)
+        except StorageError as exc:
+            self._status.setText(f"Registration failed: {exc}")
+            return True
+        if existing is None:
+            return False
+        self._values["Registration"].setText(f"Already registered on {existing.registered_at} (UTC)")
+        if existing.baseline_sha256 is None:
+            self._status.setText(
+                "This file is already registered without a baseline. Nothing was changed. "
+                "Adding a baseline to an existing registration is not supported yet."
+            )
+        else:
+            self._status.setText(
+                "This file is already registered. Its record and baseline were not changed."
+            )
+        return True
+
     def _confirm_registration(self, path: str) -> bool:
         """Explicit authorization for registration AND initial baseline creation."""
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setWindowTitle("Authorize registration and baseline")
-        box.setText(f"Register this file and create its initial SHA-256 baseline?\n\n{path}")
-        box.setInformativeText(
+        return self._ask_authorization(
+            "Authorize registration and baseline",
+            f"Register this file and create its initial SHA-256 baseline?\n\n{path}",
             "The file's current contents will be read now, and the resulting hash will be "
             "recorded as its trusted baseline, the reference for all future verification. "
-            "The file itself will not be modified. Baselines cannot be replaced in this version."
+            "The file itself will not be modified. Baselines cannot be replaced in this version.",
+            "Register and Create Baseline",
         )
-        accept = box.addButton("Register and Create Baseline", QMessageBox.ButtonRole.AcceptRole)
+
+    def _confirm_registration_without_baseline(self, path: str) -> bool:
+        """Explicit authorization to register WITHOUT creating a baseline."""
+        return self._ask_authorization(
+            "Authorize registration without a baseline",
+            f"Register this file WITHOUT a baseline?\n\n{path}",
+            "The file will be added to your registered files, but its contents will not be "
+            "read and no trusted baseline will be created. It will show as UNVERIFIED and "
+            "cannot be verified until a trusted baseline is explicitly authorized. "
+            "The file itself will not be modified.",
+            "Register Without Baseline",
+        )
+
+    def _ask_authorization(self, title: str, text: str, informative: str, accept_label: str) -> bool:
+        """A modal question whose default (and Escape) answer is Cancel."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(title)
+        box.setText(text)
+        box.setInformativeText(informative)
+        accept = box.addButton(accept_label, QMessageBox.ButtonRole.AcceptRole)
         cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(cancel)
         box.setEscapeButton(cancel)
@@ -559,6 +647,7 @@ class MainWindow(QMainWindow):
         self._select_button.setEnabled(not busy)
         self._hash_button.setEnabled(has_file and not busy)
         self._register_button.setEnabled(has_file and not busy and self._store is not None)
+        self._register_nobaseline_button.setEnabled(has_file and not busy and self._store is not None)
         self._verify_button.setEnabled(has_file and not busy and self._store is not None)
         self._cancel_button.setEnabled(busy)
         self._copy_button.setEnabled(bool(self._digest.text()) and not busy)

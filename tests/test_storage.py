@@ -475,3 +475,101 @@ def test_listing_failure_is_reported(store, monkeypatch):
             store.list_registered()
     finally:
         store._conn = real  # so the fixture can close the real connection
+
+
+# -- registration WITHOUT a baseline ----------------------------------------------------------
+
+
+def test_register_without_baseline_records_file_only(tmp_path, store, db_path):
+    path = synthetic(tmp_path, "plain.bin", b"hello")
+    record = store.add_registration_without_baseline(path, 5)
+    assert record.file_name == "plain.bin" and record.path == os.path.abspath(path)
+    assert record.size_bytes == 5 and record.registered_at
+    assert record.baseline_sha256 is None and record.baseline_created_at is None
+    assert record.status == "UNVERIFIED"
+    assert store.get_by_path(path) == record
+    assert len(rows(db_path, "registered_files")) == 1
+    assert rows(db_path, "baselines") == []  # never an implicit baseline
+
+
+def test_register_without_baseline_never_reads_the_file(tmp_path, store):
+    missing = tmp_path / "does_not_exist.bin"  # a read would fail: only the path and a size are used
+    record = store.add_registration_without_baseline(missing, 123)
+    assert record.size_bytes == 123 and record.baseline_sha256 is None
+
+
+def test_register_without_baseline_only_inserts_a_file_row(tmp_path, store):
+    inserted = []
+
+    def authorizer(action, table, *rest):
+        if action == sqlite3.SQLITE_INSERT:
+            inserted.append(table)
+        return sqlite3.SQLITE_OK
+
+    store._conn.set_authorizer(authorizer)
+    try:
+        store.add_registration_without_baseline(synthetic(tmp_path), 3)
+    finally:
+        store._conn.set_authorizer(None)
+    assert inserted == ["registered_files"]
+
+
+def test_registration_without_baseline_persists_across_reopen(tmp_path, db_path):
+    path = synthetic(tmp_path)
+    first = Store.open(db_path)
+    first.add_registration_without_baseline(path, 3)
+    first.close()
+    second = Store.open(db_path)
+    try:
+        record = second.get_by_path(path)
+        assert record is not None and record.baseline_sha256 is None
+        assert [r.file_name for r in second.list_registered()] == ["song.bin"]
+    finally:
+        second.close()
+
+
+def test_duplicate_without_baseline_is_refused_and_leaves_record_alone(tmp_path, store, db_path):
+    path = synthetic(tmp_path)
+    first = store.add_registration_without_baseline(path, 3)
+    with pytest.raises(AlreadyRegisteredError):
+        store.add_registration_without_baseline(path, 99)
+    assert store.get_by_path(path) == first
+    assert len(rows(db_path, "registered_files")) == 1
+
+
+def test_existing_baseline_registration_is_never_touched(tmp_path, store, db_path):
+    path = synthetic(tmp_path)
+    with_baseline = store.add_registration(hash_file(path))
+    before = (rows(db_path, "registered_files"), rows(db_path, "baselines"))
+    with pytest.raises(AlreadyRegisteredError):
+        store.add_registration_without_baseline(path, 3)
+    assert (rows(db_path, "registered_files"), rows(db_path, "baselines")) == before
+    assert store.get_by_path(path) == with_baseline
+
+
+def test_baseline_registration_cannot_add_a_baseline_to_an_unbaselined_file(tmp_path, store, db_path):
+    """Registering with a baseline later must not silently create one for an existing record."""
+    path = synthetic(tmp_path)
+    store.add_registration_without_baseline(path, 3)
+    with pytest.raises(AlreadyRegisteredError):
+        store.add_registration(hash_file(path))
+    assert rows(db_path, "baselines") == []
+    assert store.get_by_path(path).baseline_sha256 is None
+
+
+def test_failed_registration_without_baseline_leaves_no_record(tmp_path, store, db_path):
+    with pytest.raises(StorageError):
+        store.add_registration_without_baseline(synthetic(tmp_path), -1)  # violates the size check
+    assert rows(db_path, "registered_files") == [] and rows(db_path, "baselines") == []
+    assert store.add_registration_without_baseline(synthetic(tmp_path), 3).baseline_sha256 is None
+
+
+def test_both_kinds_are_listed_together(tmp_path, store):
+    store.add_registration(hash_file(synthetic(tmp_path, "with.bin")))
+    store.add_registration_without_baseline(synthetic(tmp_path, "without.bin"), 3)
+    records = store.list_registered()
+    assert [(r.file_name, r.baseline_sha256 is not None) for r in records] == [
+        ("with.bin", True),
+        ("without.bin", False),
+    ]
+    assert all(r.status == "UNVERIFIED" for r in records)

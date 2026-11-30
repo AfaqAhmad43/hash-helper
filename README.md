@@ -8,14 +8,15 @@ It supports general file-integrity management, with particular emphasis on audio
 
 ## Project Status
 
-Early development. Slices 1 to 4 are implemented.
+Early development. Slices 1 to 5 are implemented.
 
 **Implemented:**
 
 - Select one file with the native file dialog and review its name, location, size, and modification time. Nothing is hashed or stored at this point.
 - **Calculate SHA-256** (informational only): standard-library `hashlib`, read in chunks, with progress and cancel. The digest can be copied to the clipboard. Nothing is registered or stored.
 - **Register and Create Baseline…**: after an explicit authorization prompt (which defaults to Cancel), the file is hashed and recorded together with its initial SHA-256 baseline in a single atomic database transaction. Afterwards the file's status is shown as **UNVERIFIED**: a baseline exists, but the file has not yet been verified against it.
-- A file that is already registered is never re-registered, and its baseline is never replaced. A failed, cancelled, or interrupted registration records nothing.
+- **Register Without Baseline…**: an intentional registration mode. After its own authorization prompt (default Cancel), the file is recorded **without reading or hashing its contents** and without any baseline. It appears in the list as **UNVERIFIED**, and Hash-Helper explains that meaningful integrity verification requires an explicitly authorized trusted baseline. Verifying such a file (from the top button or the list) is refused with that explanation, and verification never creates a baseline.
+- A file that is already registered is never re-registered, and its baseline is never replaced. If a file was registered without a baseline, registering it again (either way) is refused: adding a baseline to an existing registration is not supported yet. A failed, cancelled, or interrupted registration records nothing.
 - **Verify Against Baseline**: for a file that is registered and has a trusted baseline, the file is hashed and compared with the stored baseline, and the result is shown with both hashes and an explanation:
   - **MATCH**: the current SHA-256 equals the baseline.
   - **CHANGED**: it differs. The original baseline is kept; a difference alone does not show corruption or tampering.
@@ -37,7 +38,7 @@ Selected files are only ever opened read-only. Registering or verifying a file n
 - A registration and its initial baseline are saved in one transaction, so nothing partial is ever stored. Baselines are append-only: the database rejects updating or deleting a baseline, or deleting a registered-file record, and allows only one initial baseline per file. Baseline replacement is not supported in this version.
 - The database records its schema version (currently 2) and is checked against the expected structure and protections on every start. If it is corrupt, not a Hash-Helper database, has an older unsupported schema (including the unreleased development schema, version 1), or comes from a newer version, Hash-Helper reports the problem, disables registration, and leaves the file untouched. There is no automatic migration, reset, or deletion.
 
-**Not yet implemented:** registration without a baseline, folder discovery, batch registration, bulk verification, verification history, the Dashboard/History/Settings areas, the operation log, and everything else described in `docs/PROJECT_FOUNDATION.md`.
+**Not yet implemented:** creating a baseline for a file that was registered without one, folder discovery, batch registration, bulk verification, verification history, the Dashboard/History/Settings areas, the operation log, and everything else described in `docs/PROJECT_FOUNDATION.md`.
 
 ## Running and Testing
 

@@ -248,6 +248,38 @@ class Store:
             raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
         return [_to_record(row) for row in rows]
 
+    def add_registration_without_baseline(
+        self, path: str | os.PathLike[str], size_bytes: int
+    ) -> RegisteredFile:
+        """Record a file WITHOUT a trusted baseline (an intentional, valid mode).
+
+        The file's contents are not read here: ``size_bytes`` comes from file
+        metadata supplied by the caller. No baseline row is ever created, so the
+        file stays UNVERIFIED until a baseline is explicitly authorized. If the
+        path is already registered nothing is written (AlreadyRegisteredError);
+        on any other failure the transaction is rolled back and nothing remains.
+        """
+        key = path_key(path)
+        absolute = os.path.abspath(path)
+        file_name = Path(path).name
+        now = _utc_now()
+        try:
+            with self._transaction():
+                file_id = self._conn.execute(
+                    "INSERT INTO registered_files (path, path_key, file_name, size_bytes, registered_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (absolute, key, file_name, size_bytes, now),
+                ).lastrowid
+        except sqlite3.IntegrityError as exc:
+            if self.get_by_path(path) is not None:
+                raise AlreadyRegisteredError(
+                    "This file is already registered. Its existing record was not changed."
+                ) from exc
+            raise StorageError(f"The registration could not be saved (nothing was recorded): {exc}") from exc
+        except sqlite3.Error as exc:
+            raise StorageError(f"The registration could not be saved (nothing was recorded): {exc}") from exc
+        return RegisteredFile(file_id, absolute, file_name, size_bytes, now, None, None)
+
     def add_registration(self, result: HashResult) -> RegisteredFile:
         """Record the file AND its initial baseline atomically.
 
