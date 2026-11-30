@@ -436,3 +436,42 @@ def test_registration_result_does_not_depend_on_a_read_back(tmp_path, store, mon
     record = store.add_registration(hash_file(path))  # must still report the committed registration
     monkeypatch.undo()
     assert store.get_by_path(path) == record
+
+
+# -- listing registered files (read-only) ---------------------------------------------------
+
+
+def test_list_registered_empty(store):
+    assert store.list_registered() == []
+
+
+def test_list_registered_returns_all_in_registration_order(tmp_path, store):
+    a = store.add_registration(hash_file(synthetic(tmp_path, "a.bin", b"abc")))
+    b = store.add_registration(hash_file(synthetic(tmp_path, "b.bin", b"hello")))
+    records = store.list_registered()
+    assert records == [a, b]
+    assert [r.file_name for r in records] == ["a.bin", "b.bin"]
+    assert all(r.baseline_sha256 and r.status == "UNVERIFIED" for r in records)
+
+
+def test_listing_does_not_write(tmp_path, store, db_path):
+    store.add_registration(hash_file(synthetic(tmp_path)))
+    before, changes = rows(db_path, "baselines"), store._conn.total_changes
+    store.list_registered()
+    assert rows(db_path, "baselines") == before
+    assert store._conn.total_changes == changes
+
+
+def test_listing_failure_is_reported(store, monkeypatch):
+    real = store._conn
+
+    class Broken:
+        def execute(self, *a, **k):
+            raise sqlite3.OperationalError("disk I/O error")
+
+    store._conn = Broken()
+    try:
+        with pytest.raises(StorageError, match="Could not read"):
+            store.list_registered()
+    finally:
+        store._conn = real  # so the fixture can close the real connection
