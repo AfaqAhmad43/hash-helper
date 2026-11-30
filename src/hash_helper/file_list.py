@@ -118,6 +118,11 @@ class RegisteredFileTable(QTableWidget):
                 item.setFont(font)
                 if checked_at:
                     item.setToolTip(f"Result of a verification run at {checked_at} in this session. Not stored.")
+                elif record.baseline_sha256 is None:
+                    item.setToolTip(
+                        "Registered without a baseline. It cannot be verified until a trusted "
+                        "baseline is explicitly authorized."
+                    )
                 else:
                     item.setToolTip("Not verified in this session.")
             self.setItem(row, column, item)

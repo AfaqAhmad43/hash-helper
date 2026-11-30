@@ -4,6 +4,19 @@
 * "Register and Create Baseline…" asks for explicit authorization, then hashes
   the file and records it together with its trusted baseline in one atomic
   step. A baseline is never created without that authorization.
+* "Register Without Baseline…" asks for explicit authorization, then records
+  the file WITHOUT reading its contents and without creating any baseline. The
+  file stays UNVERIFIED and cannot be verified until a trusted baseline is
+  explicitly authorized. This is an intentional mode, not an error.
+* "Discover Folder…" lists the ordinary files under a folder (recursively, never
+  following links, junctions or reparse points) in a preview table. Discovery
+  only lists files: nothing is read, hashed, registered or stored. A discovered
+  file can then be registered, one at a time, with the same authorized workflows
+  as any other file.
+* "Create Baseline…" (in the registered-file list) is the only way to add a
+  baseline to a registration that has none. It needs explicit authorization,
+  hashes the file, and only after a successful hash adds the baseline to the
+  existing registration. An existing baseline is never replaced.
 * "Verify Against Baseline" hashes a registered file and compares the digest
   with its stored baseline. It only reads the database, never writes to it,
   and its result is shown but not stored.
@@ -18,12 +31,14 @@ Selected files are only ever opened read-only.
 from __future__ import annotations
 
 import os
+import stat
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QGridLayout,
     QGroupBox,
@@ -34,14 +49,26 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from . import __version__
+from .batch import BatchRegistrar, BatchSummary, FileOutcome
+from .discovery import DiscoveryResult
+from .discovery_view import NOT_REGISTERED, DiscoveredFileTable, DiscoveryWorker
 from .file_list import RegisteredFileTable
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
-from .storage import AlreadyRegisteredError, RegisteredFile, StorageError, Store
+from .storage import (
+    AlreadyRegisteredError,
+    BaselineExistsError,
+    RegisteredFile,
+    SCHEMA_VERSION,
+    StorageError,
+    Store,
+    path_key,
+)
 from .verification import CHANGED, can_verify, compare_with_baseline, failure_result
 
 _INFO_ROWS = (
@@ -54,11 +81,47 @@ _INFO_ROWS = (
     "Integrity status",
 )
 
-_MODE_HASH, _MODE_REGISTER, _MODE_VERIFY = "hash", "register", "verify"
+_MODE_HASH, _MODE_REGISTER, _MODE_VERIFY, _MODE_BASELINE = "hash", "register", "verify", "baseline"
+_MODE_SCAN = "scan"
+_MODE_BATCH = "batch"
 
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _sentence(message: str) -> str:
+    """Make sure a message ends with a full stop, so another sentence can follow it."""
+    message = message.rstrip()
+    return message if message.endswith((".", "!", "?")) else message + "."
+
+
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    return f"{count:,} {singular if count == 1 else (plural or singular + 's')}"
+
+
+def _scan_summary(result: DiscoveryResult) -> str:
+    """One clear, honest sentence-set about what a scan found (and did not)."""
+    if result.error:
+        return f"Discovery could not start: {_sentence(result.error)} Nothing was read or stored."
+    files = _plural(len(result.files), "file")
+    folders = _plural(result.folders_scanned, "folder")
+    if result.cancelled:
+        text = f"Scan cancelled, so the results are incomplete: {files} found in {folders} before it stopped."
+    elif result.files:
+        text = f"Found {files} in {folders}."
+    else:
+        text = f"No files were found in this folder ({folders} scanned)."
+    if result.skipped:
+        text += (
+            f" {_plural(len(result.skipped), 'entry', 'entries')} skipped; each is listed with its reason."
+        )
+    if result.hidden_skipped:
+        text += (
+            f" {_plural(result.hidden_skipped, 'hidden entry', 'hidden entries')} not included "
+            "(tick “Include hidden files” and scan again to see them)."
+        )
+    return text + " Nothing has been hashed, registered, or stored."
 
 
 def format_size(size: int) -> str:
@@ -113,22 +176,29 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"Hash-Helper {__version__}")
         self.setMinimumWidth(820)
+        self.resize(1040, 820)
 
         self._store = store
         self._storage_problem = storage_problem
         self._selected_path: str | None = None
         self._mode = _MODE_HASH
         self._verify_record: RegisteredFile | None = None
+        self._baseline_record: RegisteredFile | None = None
         self._closing = False
         self._thread: QThread | None = None
-        self._worker: HashWorker | None = None
+        self._worker: HashWorker | DiscoveryWorker | None = None
+        self._batch: BatchRegistrar | None = None
 
         self._select_button = QPushButton("Select File…")
         self._select_button.clicked.connect(self.choose_file)
+        self._discover_button = QPushButton("Discover Folder…")
+        self._discover_button.clicked.connect(self.choose_folder)
         self._hash_button = QPushButton("Calculate SHA-256")
         self._hash_button.clicked.connect(self.calculate_hash)
         self._register_button = QPushButton("Register and Create Baseline…")
         self._register_button.clicked.connect(self.register_selected)
+        self._register_nobaseline_button = QPushButton("Register Without Baseline…")
+        self._register_nobaseline_button.clicked.connect(self.register_without_baseline)
         self._verify_button = QPushButton("Verify Against Baseline")
         self._verify_button.clicked.connect(self.verify_selected)
         self._cancel_button = QPushButton("Cancel")
@@ -137,13 +207,17 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         for button in (
             self._select_button,
+            self._discover_button,
             self._hash_button,
-            self._register_button,
             self._verify_button,
             self._cancel_button,
         ):
             buttons.addWidget(button)
         buttons.addStretch(1)
+        register_buttons = QHBoxLayout()
+        register_buttons.addWidget(self._register_button)
+        register_buttons.addWidget(self._register_nobaseline_button)
+        register_buttons.addStretch(1)
 
         self._values: dict[str, QLabel] = {}
         info = QGridLayout()
@@ -160,7 +234,7 @@ class MainWindow(QMainWindow):
         self._progress.setRange(0, 100)
         self._progress.setVisible(False)
 
-        self._status = QLabel("Select a file to review it.")
+        self._status = QLabel(self._startup_message())
         self._status.setWordWrap(True)
 
         self._digest = QLineEdit()
@@ -189,10 +263,16 @@ class MainWindow(QMainWindow):
         self._list_note.setWordWrap(True)
         self._list_verify_button = QPushButton("Verify Selected File")
         self._list_verify_button.clicked.connect(self.verify_list_selection)
+        self._list_baseline_button = QPushButton("Create Baseline…")
+        self._list_baseline_button.setToolTip(
+            "Available for a selected file that was registered without a baseline."
+        )
+        self._list_baseline_button.clicked.connect(self.create_baseline_selected)
         self._list_refresh_button = QPushButton("Refresh List")
         self._list_refresh_button.clicked.connect(self.refresh_list)
         list_buttons = QHBoxLayout()
         list_buttons.addWidget(self._list_verify_button)
+        list_buttons.addWidget(self._list_baseline_button)
         list_buttons.addWidget(self._list_refresh_button)
         list_buttons.addStretch(1)
         list_hint = QLabel(
@@ -208,8 +288,69 @@ class MainWindow(QMainWindow):
         list_layout.addLayout(list_buttons)
         list_layout.addWidget(list_hint)
 
+        self._discovery_table = DiscoveredFileTable()
+        self._discovery_table.setMinimumHeight(150)
+        self._discovery_table.itemSelectionChanged.connect(self._update_buttons)
+        self._discovery_summary = QLabel(
+            "Choose “Discover Folder…” to list the files in a folder and its subfolders. "
+            "Discovery only lists files: nothing is read, hashed, registered, or stored."
+        )
+        self._discovery_summary.setWordWrap(True)
+        self._hidden_checkbox = QCheckBox("Include hidden files")
+        self._hidden_checkbox.setToolTip("Applies to the next scan. Hidden files are left out by default.")
+        self._select_all_button = QPushButton("Select All")
+        self._select_all_button.setToolTip("Selects every eligible file: not skipped, and not already registered.")
+        self._select_all_button.clicked.connect(self.select_all_discovered)
+        self._clear_selection_button = QPushButton("Clear Selection")
+        self._clear_selection_button.clicked.connect(self.clear_discovery_selection)
+        self._selection_label = QLabel()
+        selection_row = QHBoxLayout()
+        selection_row.addWidget(self._select_all_button)
+        selection_row.addWidget(self._clear_selection_button)
+        selection_row.addWidget(self._selection_label, 1)
+        self._disc_register_button = QPushButton("Register This File with Baseline…")
+        self._disc_register_button.clicked.connect(lambda: self.register_discovered(True))
+        self._disc_register_nobaseline_button = QPushButton("Register This File Without Baseline…")
+        self._disc_register_nobaseline_button.clicked.connect(lambda: self.register_discovered(False))
+        self._batch_baseline_button = QPushButton("Register Selected with Baselines…")
+        self._batch_baseline_button.clicked.connect(lambda: self.register_batch(True))
+        self._batch_nobaseline_button = QPushButton("Register Selected Without Baselines…")
+        self._batch_nobaseline_button.clicked.connect(lambda: self.register_batch(False))
+        one_file_row = QHBoxLayout()
+        one_file_row.addWidget(QLabel("One file (select a single row):"))
+        one_file_row.addWidget(self._disc_register_button)
+        one_file_row.addWidget(self._disc_register_nobaseline_button)
+        one_file_row.addStretch(1)
+        batch_row = QHBoxLayout()
+        batch_row.addWidget(QLabel("All selected files:"))
+        batch_row.addWidget(self._batch_baseline_button)
+        batch_row.addWidget(self._batch_nobaseline_button)
+        batch_row.addStretch(1)
+        discovery_hint = QLabel(
+            "Review the files, select one or more, and register them. Registration always needs "
+            "your explicit authorization, and nothing is registered automatically. Accessibility "
+            "shows file attributes only: whether a file can really be read is checked when it is opened."
+        )
+        discovery_hint.setWordWrap(True)
+        discovery_hint.setStyleSheet("color: gray;")
+        discovery_box = QGroupBox("Folder discovery")
+        discovery_layout = QVBoxLayout(discovery_box)
+        discovery_layout.addWidget(self._discovery_summary)
+        discovery_layout.addWidget(self._hidden_checkbox)
+        discovery_layout.addLayout(selection_row)
+        discovery_layout.addWidget(self._discovery_table, 1)
+        discovery_layout.addLayout(one_file_row)
+        discovery_layout.addLayout(batch_row)
+        discovery_layout.addWidget(discovery_hint)
+        self._discovery_box = discovery_box
+
+        self._tabs = QTabWidget()
+        self._tabs.addTab(list_box, "Registered files")
+        self._tabs.addTab(discovery_box, "Folder discovery")
+
         layout = QVBoxLayout()
         layout.addLayout(buttons)
+        layout.addLayout(register_buttons)
         layout.addLayout(info)
         layout.addWidget(QLabel("SHA-256:"))
         layout.addLayout(digest_row)
@@ -220,7 +361,7 @@ class MainWindow(QMainWindow):
             problem.setWordWrap(True)
             problem.setStyleSheet("color: #b00020;")
             layout.addWidget(problem)
-        layout.addWidget(list_box, 1)
+        layout.addWidget(self._tabs, 1)
         layout.addWidget(note)
 
         central = QWidget()
@@ -228,6 +369,60 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self._update_buttons()
         self.refresh_list()
+
+    @Slot(int, int, str)
+    def _on_scan_progress(self, files: int, folders: int, current: str) -> None:
+        self._discovery_summary.setText(
+            f"Scanning… {files:,} file(s) in {folders:,} folder(s) so far. Current folder: {current}"
+        )
+
+    @Slot(object)
+    def _on_scan_done(self, result: DiscoveryResult) -> None:
+        self._finish_worker()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        if self._closing:
+            return
+        registered = {}
+        if self._store is not None:
+            try:
+                registered = {path_key(r.path): r for r in self._store.list_registered()}
+            except StorageError:
+                pass  # the preview still works; registration state just shows as not registered
+        self._discovery_table.show_result(result, registered)
+        summary = _scan_summary(result)
+        self._discovery_summary.setText(summary)
+        self._status.setText(summary.split(" Nothing has been")[0])
+        self._update_buttons()
+
+    @Slot(str)
+    def _on_scan_failed(self, message: str) -> None:
+        self._finish_worker()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        if self._closing:
+            return
+        self._discovery_summary.setText(f"Discovery failed: {_sentence(message)} Nothing was read or stored.")
+        self._status.setText(self._discovery_summary.text())
+        self._update_buttons()
+
+    def _note_registered(self, record: RegisteredFile) -> None:
+        """Keep the discovery preview in step with a registration or baseline change."""
+        self._discovery_table.mark_registered(record.path, record)
+        self._update_buttons()
+
+    def _busy(self) -> bool:
+        """True while any operation (hashing, a scan, or a batch) is running."""
+        return self._thread is not None or self._batch is not None
+
+    def _startup_message(self) -> str:
+        message = "Select a file to review it."
+        if self._store is not None and self._store.migrated_from is not None:
+            message = (
+                f"The local database was upgraded from schema version {self._store.migrated_from} "
+                f"to {SCHEMA_VERSION}. No registrations or baselines were changed. " + message
+            )
+        return message
 
     # -- actions -----------------------------------------------------------
 
@@ -237,6 +432,170 @@ class MainWindow(QMainWindow):
         if path:  # empty string means the user cancelled
             self.select_path(path)
 
+    def choose_folder(self) -> None:
+        """Show the native folder dialog, then scan the chosen folder (read-only)."""
+        path = QFileDialog.getExistingDirectory(self, "Select a folder to discover")
+        if path:  # empty string means the user cancelled
+            self.discover_folder(path)
+
+    def discover_folder(self, path: str) -> None:
+        """Start listing the files under ``path`` in the background. Nothing is read or stored."""
+        if self._busy():
+            return  # one operation at a time
+        self._discovery_table.clear_result()
+        self._tabs.setCurrentWidget(self._discovery_box)
+        self._mode = _MODE_SCAN
+        self._worker = DiscoveryWorker(path, self._hidden_checkbox.isChecked())
+        self._thread = QThread(self)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(self._on_scan_progress)
+        self._worker.finished_scan.connect(self._on_scan_done)
+        self._worker.failed.connect(self._on_scan_failed)
+        self._discovery_summary.setText(f"Scanning {path} …")
+        self._status.setText("Scanning the folder. Files are only listed, never read.")
+        self._progress.setRange(0, 0)  # busy indicator: the total is unknown
+        self._progress.setVisible(True)
+        self._thread.start()
+        self._update_buttons()
+
+    def select_all_discovered(self) -> None:
+        """Select every eligible discovered file (never skipped or already-registered ones)."""
+        if self._busy():
+            return
+        self._discovery_table.select_all_eligible()
+        self._update_buttons()
+
+    def clear_discovery_selection(self) -> None:
+        if self._busy():
+            return
+        self._discovery_table.clear_selection()
+        self._update_buttons()
+
+    def register_batch(self, with_baseline: bool) -> None:
+        """Register all selected, eligible discovered files after ONE explicit authorization.
+
+        Every file is re-checked, hashed (if requested) and saved on its own, so a
+        problem with one file never affects the others.
+        """
+        if self._busy() or self._store is None:
+            return
+        files = self._discovery_table.selected_eligible_files()
+        if not files:
+            self._status.setText("Select at least one eligible file in the discovery list first.")
+            return
+        if not self._confirm_batch(with_baseline, len(files)):
+            self._status.setText("Batch registration cancelled. Nothing was recorded.")
+            return
+        self._start_batch(files, with_baseline)
+
+    def _confirm_batch(self, with_baseline: bool, count: int) -> bool:
+        """Explicit authorization for a batch. The default (and Escape/close) answer is Cancel."""
+        files = f"{count} file" if count == 1 else f"{count} files"
+        common = (
+            "Each file is checked again just before it is processed and is saved on its own. A file "
+            "that is already registered, missing, unreadable, or that changes while being read is "
+            "skipped or reported, and files saved earlier stay registered. Existing registrations and "
+            "baselines are never changed or replaced, and the files themselves are never modified.\n\n"
+            "You can cancel at any time: no new files will start, the file being read stops at its next "
+            "read boundary (at most 1 MiB later) and is not registered, and files already registered "
+            "stay registered."
+        )
+        if with_baseline:
+            return self._ask_authorization(
+                "Authorize batch registration with baselines",
+                f"Register {files} and create their initial SHA-256 baselines?\n\n"
+                "Mode: registration WITH baselines.",
+                "Each file will be read in full to calculate its SHA-256, and that hash will be recorded "
+                "as its trusted baseline, the reference for all future verification.\n\n" + common,
+                "Register with Baselines",
+            )
+        return self._ask_authorization(
+            "Authorize batch registration without baselines",
+            f"Register {files} WITHOUT baselines?\n\nMode: registration WITHOUT baselines.",
+            "File contents will not be read and no trusted baselines will be created. The files will show "
+            "as UNVERIFIED and cannot be verified until a trusted baseline is explicitly authorized.\n\n"
+            + common,
+            "Register Without Baselines",
+        )
+
+    def _start_batch(self, files, with_baseline: bool) -> None:
+        paths = [f.path for f in files]
+        for path in paths:
+            self._discovery_table.set_batch_outcome(path, "Queued")
+        self._mode = _MODE_BATCH
+        self._batch = BatchRegistrar(
+            self._store, paths, with_baseline, make_worker=lambda path: HashWorker(path), parent=self
+        )
+        self._batch.progress.connect(self._on_batch_progress)
+        self._batch.file_finished.connect(self._on_batch_file)
+        self._batch.finished.connect(self._on_batch_done)
+        self._progress.setRange(0, len(paths))
+        self._progress.setValue(0)
+        self._progress.setVisible(True)
+        mode = "with baselines" if with_baseline else "without baselines"
+        self._discovery_summary.setText(f"Registering {len(paths)} files {mode}…")
+        self._status.setText(f"Batch registration started ({mode}). Each file is saved on its own.")
+        self._batch.start()
+        self._update_buttons()
+
+    @Slot(int, int, str, int, int, int)
+    def _on_batch_progress(self, done: int, total: int, current: str, registered: int, skipped: int, failed: int) -> None:
+        if self._closing:
+            return
+        self._progress.setMaximum(total)
+        self._progress.setValue(done)
+        where = f"Now processing: {current}." if current else "Last file finished."
+        self._discovery_summary.setText(
+            f"Completed {done} of {total} files. {where} "
+            f"{registered} registered, {skipped} skipped, {failed} failed."
+        )
+
+    @Slot(object)
+    def _on_batch_file(self, outcome: FileOutcome) -> None:
+        if self._closing:
+            return
+        self._discovery_table.set_batch_outcome(outcome.path, outcome.outcome, outcome.detail)
+        if outcome.record is not None:
+            self._discovery_table.mark_registered(outcome.path, outcome.record)
+
+    @Slot(object)
+    def _on_batch_done(self, summary: BatchSummary) -> None:
+        batch, self._batch = self._batch, None
+        if batch is not None:
+            batch.deleteLater()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        if self._closing:
+            return
+        for outcome in summary.outcomes:  # includes files that were never started
+            self._discovery_table.set_batch_outcome(outcome.path, outcome.outcome, outcome.detail)
+        self.refresh_list()
+        text = summary.text()
+        if summary.cancelled:
+            text += " Files already registered stay registered; the rest were left untouched."
+        self._discovery_summary.setText(text)
+        self._status.setText(text)
+        self._update_buttons()
+
+    def register_discovered(self, with_baseline: bool) -> None:
+        """Register the selected discovered file through the existing authorized workflows."""
+        if self._busy() or self._store is None:
+            return
+        entry = self._discovery_table.selected_file()
+        if entry is None:
+            self._status.setText("Select a discovered file in the list first.")
+            return
+        if self._discovery_table.selected_registration_text() != NOT_REGISTERED:
+            self._status.setText("This file is already registered. Nothing was changed.")
+            return
+        if not self.select_path(entry.path):  # e.g. the file vanished since the scan; explains why
+            return
+        if with_baseline:
+            self.register_selected()
+        else:
+            self.register_without_baseline()
+
     def select_path(self, path: str, *, allow_unavailable: bool = False) -> bool:
         """Show the file's details for review. Nothing is hashed or stored.
 
@@ -244,7 +603,7 @@ class MainWindow(QMainWindow):
         right now, so a registered file that has gone missing can still be
         verified (and reported as MISSING).
         """
-        if self._thread is not None:
+        if self._busy():
             return False  # one operation at a time
         self._clear_result()
         self._selected_path = None
@@ -262,7 +621,7 @@ class MainWindow(QMainWindow):
 
     def verify_selected(self) -> None:
         """Hash a registered file and compare it with its trusted baseline (read-only)."""
-        if self._thread is not None or self._selected_path is None:
+        if self._busy() or self._selected_path is None:
             return
         if self._store is None:
             self._status.setText("Verification is unavailable: local storage could not be opened.")
@@ -282,8 +641,10 @@ class MainWindow(QMainWindow):
             self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
             self._values["Integrity status"].setText(record.status)
             self._status.setText(
-                "This file has no trusted baseline, so it cannot be verified. "
-                "Meaningful verification needs an explicitly authorized baseline."
+                "This file has no trusted baseline, so it cannot be verified. Verification requires "
+                "an explicitly authorized trusted baseline; none has been created, and verifying "
+                "never creates one. To authorize one, select the file in the registered-file list "
+                "and choose “Create Baseline…”."
             )
             return
         self._verify_record = record
@@ -291,7 +652,7 @@ class MainWindow(QMainWindow):
 
     def verify_list_selection(self) -> None:
         """Verify the file selected in the registered-file list (same path as the button above)."""
-        if self._thread is not None or self._store is None:
+        if self._busy() or self._store is None:
             return
         record = self._list.selected_record()
         if record is None:
@@ -299,6 +660,53 @@ class MainWindow(QMainWindow):
             return
         self.select_path(record.path, allow_unavailable=True)
         self.verify_selected()
+
+    def create_baseline_selected(self) -> None:
+        """Create the initial baseline for the selected registration that has none.
+
+        Needs explicit authorization first. The file is then hashed with the
+        existing hashing code, and only a successful hash is recorded.
+        """
+        if self._busy() or self._store is None:
+            return
+        listed = self._list.selected_record()
+        if listed is None:
+            self._status.setText("Select a registered file in the list first.")
+            return
+        try:
+            record = self._store.get_by_path(listed.path)  # the list may be out of date
+        except StorageError as exc:
+            self._status.setText(f"Baseline creation failed: {exc}")
+            return
+        if record is None:
+            self.refresh_list()
+            self._status.setText("This file is no longer registered. Nothing was recorded.")
+            return
+        if record.baseline_sha256 is not None:
+            self.refresh_list()
+            self._status.setText(
+                "This registration already has a baseline. It was not changed, and baselines "
+                "cannot be replaced in this version."
+            )
+            return
+        self.select_path(record.path, allow_unavailable=True)
+        if not self._confirm_baseline_creation(record.path):
+            self._status.setText("Baseline creation cancelled. Nothing was recorded.")
+            return
+        self._baseline_record = record
+        self._start(_MODE_BASELINE)
+
+    def _confirm_baseline_creation(self, path: str) -> bool:
+        """Explicit authorization to read the file and create its initial baseline."""
+        return self._ask_authorization(
+            "Authorize baseline creation",
+            f"Create a trusted baseline for this registered file?\n\n{path}",
+            "The file will be read now to calculate its SHA-256, and that hash will be recorded "
+            "as its trusted baseline, the reference for all future verification. The file "
+            "itself will not be modified, and its registration is kept. Baselines cannot be "
+            "replaced in this version.",
+            "Create Baseline",
+        )
 
     def refresh_list(self) -> None:
         """Reload the registered files from the database (read-only)."""
@@ -319,46 +727,129 @@ class MainWindow(QMainWindow):
         self._list.setVisible(bool(records))
         self._list_note.setText(
             "No files are registered yet. Select a file above and choose "
-            "“Register and Create Baseline…” to add one."
+            "“Register and Create Baseline…” or “Register Without Baseline…” to add one."
         )
         self._list_note.setVisible(not records)
         self._update_buttons()
 
     def register_selected(self) -> None:
         """Ask for explicit authorization, then hash and register with a baseline."""
-        if self._thread is not None or self._selected_path is None:
+        if self._busy() or self._selected_path is None:
             return
         if self._store is None:
             self._status.setText("Registration is unavailable: local storage could not be opened.")
             return
-        try:
-            existing = self._store.get_by_path(self._selected_path)
-        except StorageError as exc:
-            self._status.setText(f"Registration failed: {exc}")
-            return
-        if existing is not None:
-            self._values["Registration"].setText(f"Already registered on {existing.registered_at} (UTC)")
-            self._status.setText(
-                "This file is already registered. Its record and baseline were not changed."
-            )
+        if self._already_registered():
             return
         if not self._confirm_registration(self._selected_path):
             self._status.setText("Registration cancelled. Nothing was recorded.")
             return
         self._start(_MODE_REGISTER)
 
+    def register_without_baseline(self) -> None:
+        """Ask for explicit authorization, then record the file with NO baseline.
+
+        The file's contents are never read or hashed here (only its metadata is
+        looked at), and no baseline is created. The file stays UNVERIFIED.
+        """
+        if self._busy() or self._selected_path is None:
+            return
+        if self._store is None:
+            self._status.setText("Registration is unavailable: local storage could not be opened.")
+            return
+        if self._already_registered():
+            return
+        path = self._selected_path
+        if not self._confirm_registration_without_baseline(path):
+            self._status.setText("Registration cancelled. Nothing was recorded.")
+            return
+        try:
+            info = os.stat(path)  # metadata only: the contents are not read
+        except OSError as exc:
+            self._status.setText(
+                f"Registration failed: could not access the file ({exc.strerror or exc}). "
+                "Nothing was recorded."
+            )
+            return
+        if not stat.S_ISREG(info.st_mode):
+            self._status.setText("Registration failed: this is not a regular file. Nothing was recorded.")
+            return
+        try:
+            record = self._store.add_registration_without_baseline(path, info.st_size)
+        except AlreadyRegisteredError as exc:
+            self._status.setText(str(exc))
+            return
+        except StorageError as exc:
+            self._status.setText(f"Registration failed: {exc}")
+            return
+        self._digest.clear()
+        self.refresh_list()  # the new file appears in the list as UNVERIFIED
+        self._list.select_id(record.id)
+        self._note_registered(record)
+        self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
+        self._values["Baseline SHA-256"].setText("None (registered without a baseline)")
+        self._values["Integrity status"].setText(f"{record.status} — no trusted baseline")
+        self._status.setText(
+            "Registered without a baseline. The file's contents were not read and no baseline "
+            "was created. Its status is UNVERIFIED: meaningful integrity verification requires "
+            "an explicitly authorized trusted baseline."
+        )
+        self._update_buttons()
+
+    def _already_registered(self) -> bool:
+        """Explain and return True if the selected file is already registered (or the lookup failed)."""
+        assert self._store is not None and self._selected_path is not None
+        try:
+            existing = self._store.get_by_path(self._selected_path)
+        except StorageError as exc:
+            self._status.setText(f"Registration failed: {exc}")
+            return True
+        if existing is None:
+            return False
+        self._values["Registration"].setText(f"Already registered on {existing.registered_at} (UTC)")
+        self._discovery_table.mark_registered(existing.path, existing)  # keep the preview accurate
+        if existing.baseline_sha256 is None:
+            self._status.setText(
+                "This file is already registered without a baseline. Nothing was changed. To create "
+                "its baseline, select it in the registered-file list and choose “Create Baseline…”."
+            )
+        else:
+            self._status.setText(
+                "This file is already registered. Its record and baseline were not changed."
+            )
+        return True
+
     def _confirm_registration(self, path: str) -> bool:
         """Explicit authorization for registration AND initial baseline creation."""
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setWindowTitle("Authorize registration and baseline")
-        box.setText(f"Register this file and create its initial SHA-256 baseline?\n\n{path}")
-        box.setInformativeText(
+        return self._ask_authorization(
+            "Authorize registration and baseline",
+            f"Register this file and create its initial SHA-256 baseline?\n\n{path}",
             "The file's current contents will be read now, and the resulting hash will be "
             "recorded as its trusted baseline, the reference for all future verification. "
-            "The file itself will not be modified. Baselines cannot be replaced in this version."
+            "The file itself will not be modified. Baselines cannot be replaced in this version.",
+            "Register and Create Baseline",
         )
-        accept = box.addButton("Register and Create Baseline", QMessageBox.ButtonRole.AcceptRole)
+
+    def _confirm_registration_without_baseline(self, path: str) -> bool:
+        """Explicit authorization to register WITHOUT creating a baseline."""
+        return self._ask_authorization(
+            "Authorize registration without a baseline",
+            f"Register this file WITHOUT a baseline?\n\n{path}",
+            "The file will be added to your registered files, but its contents will not be "
+            "read and no trusted baseline will be created. It will show as UNVERIFIED and "
+            "cannot be verified until a trusted baseline is explicitly authorized. "
+            "The file itself will not be modified.",
+            "Register Without Baseline",
+        )
+
+    def _ask_authorization(self, title: str, text: str, informative: str, accept_label: str) -> bool:
+        """A modal question whose default (and Escape) answer is Cancel."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(title)
+        box.setText(text)
+        box.setInformativeText(informative)
+        accept = box.addButton(accept_label, QMessageBox.ButtonRole.AcceptRole)
         cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(cancel)
         box.setEscapeButton(cancel)
@@ -372,6 +863,14 @@ class MainWindow(QMainWindow):
             self._status.setText("SHA-256 hash copied to the clipboard.")
 
     def _cancel_hashing(self) -> None:
+        if self._batch is not None:
+            self._batch.request_cancel()
+            self._cancel_button.setEnabled(False)
+            self._status.setText(
+                "Cancelling the batch: no new files will start, the file being read stops at its next "
+                "read boundary and is not registered, and files already registered stay registered."
+            )
+            return
         if self._worker is not None:
             self._worker.request_cancel()
             self._cancel_button.setEnabled(False)
@@ -380,7 +879,7 @@ class MainWindow(QMainWindow):
     # -- background hashing ----------------------------------------------------
 
     def _start(self, mode: str) -> None:
-        if self._thread is not None or self._selected_path is None:
+        if self._busy() or self._selected_path is None:
             return
         self._mode = mode
         # Every operation starts from a clean slate: a result from an earlier
@@ -406,6 +905,7 @@ class MainWindow(QMainWindow):
         self._status.setText(
             {
                 _MODE_REGISTER: "Calculating the baseline hash…",
+                _MODE_BASELINE: "Calculating the baseline hash…",
                 _MODE_VERIFY: "Calculating the current hash to compare with the baseline…",
             }.get(mode, "Calculating SHA-256…")
         )
@@ -428,6 +928,8 @@ class MainWindow(QMainWindow):
             self._finish_verification(result)
         elif mode == _MODE_REGISTER:
             self._persist_registration(result)
+        elif mode == _MODE_BASELINE:
+            self._persist_baseline(result)
         else:
             self._status.setText("Done. This hash was not stored or registered.")
         self._update_buttons()
@@ -444,10 +946,39 @@ class MainWindow(QMainWindow):
         message = f"{outcome.status}: {outcome.detail}"
         if outcome.status == CHANGED:
             message += (
-                f" Size at registration: {format_size(outcome.baseline_size)}; "
+                f" Size when the baseline was created: {format_size(outcome.baseline_size)}; "
                 f"size now: {format_size(outcome.current_size or 0)}."
             )
         self._status.setText(message + " This result was not saved.")
+
+    def _persist_baseline(self, result: HashResult) -> None:
+        record, self._baseline_record = self._baseline_record, None
+        if self._store is None or record is None:  # cannot happen: the action requires both
+            self._digest.clear()
+            self._status.setText("Baseline creation failed. Nothing was recorded.")
+            return
+        try:
+            updated = self._store.add_initial_baseline(record.id, result)
+        except BaselineExistsError as exc:
+            self._digest.clear()
+            self.refresh_list()
+            self._status.setText(str(exc))
+        except StorageError as exc:
+            self._digest.clear()
+            self._status.setText(f"Baseline creation failed: {_sentence(str(exc))} Nothing was recorded.")
+        else:
+            self.refresh_list()
+            self._list.select_id(updated.id)
+            self._note_registered(updated)
+            self._values["Registration"].setText(f"Registered on {updated.registered_at} (UTC)")
+            self._values["Baseline SHA-256"].setText(updated.baseline_sha256 or "—")
+            self._values["Integrity status"].setText(
+                f"{updated.status} — baseline created; not yet verified against it"
+            )
+            self._status.setText(
+                "Baseline created. The file's current SHA-256 is now its trusted baseline. "
+                "It has not been verified yet, so its status is UNVERIFIED; you can verify it now."
+            )
 
     def _persist_registration(self, result: HashResult) -> None:
         if self._store is None:  # cannot happen: registration requires storage
@@ -464,6 +995,7 @@ class MainWindow(QMainWindow):
         else:
             self.refresh_list()  # show the new registration in the list
             self._list.select_id(record.id)
+            self._note_registered(record)
             self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
             self._values["Baseline SHA-256"].setText(record.baseline_sha256 or "—")
             self._values["Integrity status"].setText(
@@ -481,8 +1013,14 @@ class MainWindow(QMainWindow):
         self._finish_worker()
         if self._closing:
             return
+        self._baseline_record = None
         if mode == _MODE_REGISTER:
-            self._status.setText(f"Registration failed: {message} Nothing was recorded.")
+            self._status.setText(f"Registration failed: {_sentence(message)} Nothing was recorded.")
+        elif mode == _MODE_BASELINE:
+            self._status.setText(
+                f"Baseline creation failed: {_sentence(message)} No baseline was created, and the "
+                "registration is unchanged."
+            )
         elif mode == _MODE_VERIFY:
             outcome = failure_result(record, HashingError(message, reason)) if record else None
             if outcome is not None:
@@ -493,7 +1031,7 @@ class MainWindow(QMainWindow):
             else:
                 self._values["Integrity status"].setText("—")
                 self._status.setText(
-                    f"Verification could not be completed: {message} "
+                    f"Verification could not be completed: {_sentence(message)} "
                     "No MATCH or CHANGED result was produced, and the trusted baseline is unchanged."
                 )
         else:
@@ -504,10 +1042,13 @@ class MainWindow(QMainWindow):
     def _on_cancelled(self) -> None:
         mode = self._mode
         self._verify_record = None
+        self._baseline_record = None
         self._finish_worker()
         if self._closing:
             return
-        if mode == _MODE_VERIFY:
+        if mode == _MODE_BASELINE:
+            self._status.setText("Cancelled. No baseline was created. Nothing was recorded.")
+        elif mode == _MODE_VERIFY:
             self._values["Integrity status"].setText("—")
             self._status.setText("Cancelled. No verification result was produced.")
         else:
@@ -554,11 +1095,34 @@ class MainWindow(QMainWindow):
         self._progress.setValue(0)
 
     def _update_buttons(self) -> None:
-        busy = self._thread is not None
+        busy = self._busy()
         has_file = self._selected_path is not None
         self._select_button.setEnabled(not busy)
+        self._discover_button.setEnabled(not busy)
+        self._hidden_checkbox.setEnabled(not busy)
+        self._discovery_table.setEnabled(not busy)
+        can_register = (
+            self._store is not None
+            and not busy
+            and self._discovery_table.selected_file() is not None
+            and self._discovery_table.selected_registration_text() == NOT_REGISTERED
+        )
+        self._disc_register_button.setEnabled(can_register)
+        self._disc_register_nobaseline_button.setEnabled(can_register)
+        table = self._discovery_table
+        can_batch = self._store is not None and not busy and bool(table.selected_eligible_files())
+        self._batch_baseline_button.setEnabled(can_batch)
+        self._batch_nobaseline_button.setEnabled(can_batch)
+        self._select_all_button.setEnabled(not busy and table.eligible_count() > 0)
+        self._clear_selection_button.setEnabled(not busy and table.selected_count() > 0)
+        self._selection_label.setText(
+            f"Selected: {table.selected_count()} · "
+            f"eligible to register: {len(table.selected_eligible_files())} of {table.selected_count()} selected · "
+            f"eligible in this list: {table.eligible_count()}"
+        )
         self._hash_button.setEnabled(has_file and not busy)
         self._register_button.setEnabled(has_file and not busy and self._store is not None)
+        self._register_nobaseline_button.setEnabled(has_file and not busy and self._store is not None)
         self._verify_button.setEnabled(has_file and not busy and self._store is not None)
         self._cancel_button.setEnabled(busy)
         self._copy_button.setEnabled(bool(self._digest.text()) and not busy)
@@ -567,6 +1131,10 @@ class MainWindow(QMainWindow):
         self._list.setEnabled(not busy)  # no conflicting operations while one is running
         self._list_verify_button.setEnabled(
             has_store and not busy and self._list.selected_record() is not None
+        )
+        selected = self._list.selected_record()
+        self._list_baseline_button.setEnabled(
+            has_store and not busy and selected is not None and selected.baseline_sha256 is None
         )
         self._list_refresh_button.setEnabled(has_store and not busy)
 
@@ -582,6 +1150,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         self._closing = True  # results that arrive after this are discarded, never recorded
+        if self._batch is not None:
+            self._batch.abort()  # cancel, wait for the hashing thread, and emit nothing more
+            self._batch = None
         if self._thread is not None:
             if self._worker is not None:
                 self._worker.request_cancel()

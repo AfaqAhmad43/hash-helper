@@ -92,3 +92,11 @@ def test_loading_nothing_empties_the_table(table):
     table.load([rec(1)])
     table.load([])
     assert table.rowCount() == 0 and table.selected_record() is None
+
+
+def test_tooltip_explains_a_file_registered_without_a_baseline(table):
+    no_baseline = RegisteredFile(7, r"C:\data\plain.bin", "plain.bin", 3, "2026-11-29T18:46:07+00:00", None, None)
+    table.load([rec(1), no_baseline])
+    assert table.cell_text(1, 3) == "UNVERIFIED"
+    assert "without a baseline" in table.item(1, 3).toolTip()
+    assert "without a baseline" not in table.item(0, 3).toolTip()
