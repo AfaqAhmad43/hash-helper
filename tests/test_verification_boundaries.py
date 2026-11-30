@@ -526,40 +526,88 @@ def test_a_run_start_that_failed_before_committing_leaves_no_record_at_all(app, 
 # -- Cancel pressed after hashing finished, but before the success slot runs ----------------------------------------------
 
 
-def test_a_cancel_after_the_hash_finished_but_before_the_success_slot_ran_is_consistent(
-    app, window, library, db_path, monkeypatch
-):
-    """Hashing completed and its result is queued for the GUI thread; Cancel is pressed before that slot runs."""
+def hash_finished_and_queued(app, window, library, monkeypatch, finish):
+    """Start a verification, let its hash FINISH (result queued for the GUI thread, slot not yet run), and return.
+
+    ``finish`` is "result" (a normal hash) or a HashingError to raise (a MISSING / INACCESSIBLE finding).
+    """
     from PySide6.QtCore import Qt
 
     release, emitted = threading.Event(), threading.Event()
 
     def gated(path, progress_callback=None, cancel_check=None, **kwargs):
         assert release.wait(10)
+        if finish != "result":
+            raise finish
         return hash_file(path)  # completes: the cancel has not been requested yet
 
     monkeypatch.setattr(main_window, "hash_file", gated)
     window.select_path(str(library))
     window.verify_selected()  # the worker is now blocked inside the gated hash
     worker = window._worker
+    signal = worker.succeeded if finish == "result" else worker.failed
     # a DIRECT connection runs in the worker thread at emit time, after the window's own (queued) slot was posted
-    worker.succeeded.connect(lambda result: emitted.set(), Qt.ConnectionType.DirectConnection)
+    signal.connect(lambda *args: emitted.set(), Qt.ConnectionType.DirectConnection)
     release.set()
-    assert emitted.wait(10)  # the result has been emitted and queued; the GUI thread has not processed it
+    assert emitted.wait(10)  # emitted and queued; the GUI thread has not processed it
     assert window._thread is not None and window._worker is worker
+
+
+@pytest.mark.parametrize("finish", ["result", HashingError("not found", "missing")], ids=["MATCH-hash", "MISSING-finding"])
+def test_a_cancel_before_persistence_begins_wins_and_the_unsaved_result_is_discarded(
+    app, window, library, db_path, monkeypatch, finish
+):
+    """The rule: a cancel that arrives before the result transaction begins wins."""
+    hash_finished_and_queued(app, window, library, monkeypatch, finish)
     assert history_counts(db_path) == (1, 1, 0, 0)  # nothing has been saved yet
-
-    window._cancel_hashing()  # Cancel arrives in exactly that window
+    window._cancel_hashing()  # Cancel arrives after the hash finished, before the slot that would save it
     assert window._status.text() == "Cancelling…" and not window._cancel_button.isEnabled()
-    wait_until_idle(app, window)  # the queued success slot now runs
+    wait_until_idle(app, window)  # the queued slot now runs, and finds the cancel
+    assert history_counts(db_path) == (1, 1, 0, 1)  # the result was discarded; the attempt is recorded as cancelled
+    assert rows(db_path, "SELECT state FROM verification_run_ends") == [("cancelled",)]
+    assert "Cancelled" in window._status.text() and "Saved to the verification history" not in window._status.text()
+    assert row(window)[3].startswith("Cancelled, no result") and window._digest.text() == ""
+    assert window._select_button.isEnabled() and not window._cancel_button.isEnabled()
+    check_integrity(db_path)
 
-    # database and UI agree: the hash had completed, so its result was saved and the run completed (not cancelled)
+
+def test_a_cancel_once_persistence_has_begun_lets_that_transaction_finish(app, window, library, store, db_path, monkeypatch):
+    """The other ordering: Cancel is pressed while the result transaction is running; it finishes and stands."""
+    log = StatementLog(store)
+    pressed = []
+
+    def press_cancel_mid_transaction():
+        pressed.append(window._status.text())
+        window._cancel_hashing()  # the hash is done, so there is nothing left to cancel
+
+    log.before["INSERT INTO verification_results"] = press_cancel_mid_transaction
+    verify(app, window, library)
+    log.restore()
+    assert pressed  # the cancel was pressed during the transaction
     assert history_counts(db_path) == (1, 1, 1, 1)
     assert rows(db_path, "SELECT state FROM verification_run_ends") == [("completed",)]
     assert rows(db_path, "SELECT outcome FROM verification_results") == [("MATCH",)]
-    assert "Saved to the verification history" in window._status.text() and "Cancelled" not in window._status.text()
-    assert row(window)[3].startswith("MATCH, recorded ")
-    assert window._select_button.isEnabled() and not window._cancel_button.isEnabled()
+    assert "Saved to the verification history" in window._status.text() and "Cancelling" not in window._status.text()
+    check_integrity(db_path)
+
+
+def test_closing_the_window_once_persistence_has_begun_lets_that_transaction_finish(app, store, library, db_path, monkeypatch):
+    w = MainWindow(store=store)
+    w.show()
+    log = StatementLog(store)
+    commits = {"n": 0}
+
+    def close_during_the_result_commit():
+        commits["n"] += 1
+        if commits["n"] == 2:  # 1 = the run's start, 2 = the result transaction
+            w.close()
+
+    log.before["COMMIT"] = close_during_the_result_commit
+    verify(app, w, library)
+    log.restore()
+    assert commits["n"] >= 2
+    assert history_counts(db_path) == (1, 1, 1, 1)  # the transaction finished: the result and its completed end
+    assert rows(db_path, "SELECT state FROM verification_run_ends") == [("completed",)]  # not a contradictory second end
     check_integrity(db_path)
 
 

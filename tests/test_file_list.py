@@ -160,3 +160,54 @@ def test_a_file_registered_without_a_baseline_says_so(table):
     assert table.cell_text(1, 3) == table.cell_text(1, 4) == NO_BASELINE
     assert "without a baseline" in table.item(1, 3).toolTip()
     assert "without a baseline" not in table.item(0, 3).toolTip()
+
+
+# -- multi-file runs: several selected rows, rows in progress, one row refreshed from the database -----------------------
+
+
+def select_rows(table, *rows):
+    model = table.selectionModel()
+    table.clearSelection()
+    for r in rows:
+        model.select(table.model().index(r, 0), model.SelectionFlag.Select | model.SelectionFlag.Rows)
+
+
+def test_several_rows_can_be_selected_and_single_row_helpers_need_exactly_one(table):
+    table.load([rec(1), rec(2), rec(3)])
+    select_rows(table, 2, 0)
+    assert [r.id for r in table.selected_records()] == [1, 3]  # in list order, whatever the click order
+    assert table.selected_count() == 2 and table.selected_ids() == [1, 3]
+    assert table.selected_record() is None and table.selected_id() is None
+    select_rows(table, 1)
+    assert table.selected_record().id == 2 and table.selected_id() == 2 and table.selected_count() == 1
+
+
+def test_a_reload_keeps_every_selected_row(table):
+    table.load([rec(1), rec(2), rec(3)])
+    select_rows(table, 0, 2)
+    table.load([rec(1), rec(2), rec(3), rec(4)])
+    assert table.selected_ids() == [1, 3]
+
+
+def test_a_file_in_a_running_run_shows_in_progress_until_its_result_is_stored(table):
+    older = result(1, "MATCH", at="2026-11-29T09:00:00+00:00")
+    table.load([rec(1), rec(2)], {1: history(1, attempt="MATCH", run_id=1, latest=older, definitive=older)})
+    table.set_pending([1, 2])
+    assert table.cell_text(0, 3) == "Verification in progress…" and table.cell_text(1, 3) == "Verification in progress…"
+    # the stored older result is still shown, and marked as older than the attempt that is running
+    assert table.cell_text(0, 4) == "MATCH, recorded 2026-11-29 09:00:00 UTC (historical), older than the latest attempt"
+    assert table.cell_text(1, 4) == "None yet"
+    new = result(2, "CHANGED", at="2026-11-30 10:00:00".replace(" ", "T") + "+00:00")
+    table.update_history(1, history(1, attempt="CHANGED", run_id=2, latest=new, definitive=new))
+    assert table.cell_text(0, 3).startswith("CHANGED, recorded ") and table.cell_text(1, 3) == "Verification in progress…"
+    table.set_pending(())
+    assert table.cell_text(1, 3) == "UNVERIFIED (never attempted)"  # nothing was stored for it
+
+
+def test_update_history_changes_only_its_row(table):
+    r = result(1, "MATCH")
+    table.load([rec(1), rec(2)])
+    table.update_history(1, history(1, attempt="MATCH", latest=r, definitive=r))
+    assert table.cell_text(0, 3).startswith("MATCH, recorded ") and table.cell_text(1, 3) == NEVER_ATTEMPTED
+    table.update_history(1, None)
+    assert table.cell_text(0, 3) == NEVER_ATTEMPTED

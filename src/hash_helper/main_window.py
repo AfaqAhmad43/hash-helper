@@ -25,7 +25,14 @@
   the file's current state. Verification never changes a baseline.
 * The registered-file list shows every registered file with its stored history:
   the latest attempt and the last definitive verification, each with its time.
-  "Verify Selected File" verifies the chosen row through the same path.
+  "Verify This File" verifies the chosen row through the same path.
+* "Verify Selected" and "Verify All Registered Files" verify several registered
+  files in ONE multi-file run (the same implementation for both). Only files with
+  a trusted baseline are eligible; the others are skipped with their reason, and a
+  baseline is never created. The run and every eligible target are recorded (with
+  each registration and baseline re-read) before any file is read; the files are
+  then hashed one after another, and each result is saved on its own, so saved
+  results survive a cancellation or a later failure.
 
 Selected files are only ever opened read-only.
 """
@@ -62,6 +69,7 @@ from .discovery import DiscoveryResult
 from .discovery_view import NOT_REGISTERED, DiscoveredFileTable, DiscoveryWorker
 from .file_list import RegisteredFileTable, format_utc
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
+from .multi_verify import RunSummary, VerificationRunner
 from .storage import (
     END_ABORTED,
     END_CANCELLED,
@@ -71,6 +79,9 @@ from .storage import (
     BaselineExistsError,
     RegisteredFile,
     SCHEMA_VERSION,
+    SKIP_NO_BASELINE,
+    SKIP_NOT_REGISTERED,
+    SkippedTarget,
     StorageError,
     Store,
     StoredResult,
@@ -161,6 +172,10 @@ class HashWorker(QObject):
         # A plain bool write is safe: the worker thread only ever reads it.
         self._cancel_requested = True
 
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel_requested
+
     @Slot()
     def run(self) -> None:
         try:
@@ -197,6 +212,8 @@ class MainWindow(QMainWindow):
         self._thread: QThread | None = None
         self._worker: HashWorker | DiscoveryWorker | None = None
         self._batch: BatchRegistrar | None = None
+        self._verifier: VerificationRunner | None = None  # a running multi-file verification
+        self._multi_skipped = ""
 
         self._select_button = QPushButton("Select File…")
         self._select_button.clicked.connect(self.choose_file)
@@ -270,8 +287,20 @@ class MainWindow(QMainWindow):
         self._list.itemSelectionChanged.connect(self._update_buttons)
         self._list_note = QLabel()
         self._list_note.setWordWrap(True)
-        self._list_verify_button = QPushButton("Verify Selected File")
+        self._list_verify_button = QPushButton("Verify This File")
+        self._list_verify_button.setToolTip("Verifies the one selected file.")
         self._list_verify_button.clicked.connect(self.verify_list_selection)
+        self._list_verify_selected_button = QPushButton("Verify Selected")
+        self._list_verify_selected_button.setToolTip(
+            "Verifies every selected file that has a trusted baseline, one after another, as one run."
+        )
+        self._list_verify_selected_button.clicked.connect(self.verify_selected_files)
+        self._list_verify_all_button = QPushButton("Verify All Registered Files")
+        self._list_verify_all_button.setToolTip(
+            "Verifies every registered file that has a trusted baseline, one after another, as one run. "
+            "Files without a baseline are skipped; none is ever created."
+        )
+        self._list_verify_all_button.clicked.connect(self.verify_all_registered)
         self._list_baseline_button = QPushButton("Create Baseline…")
         self._list_baseline_button.setToolTip(
             "Available for a selected file that was registered without a baseline."
@@ -281,6 +310,8 @@ class MainWindow(QMainWindow):
         self._list_refresh_button.clicked.connect(self.refresh_list)
         list_buttons = QHBoxLayout()
         list_buttons.addWidget(self._list_verify_button)
+        list_buttons.addWidget(self._list_verify_selected_button)
+        list_buttons.addWidget(self._list_verify_all_button)
         list_buttons.addWidget(self._list_baseline_button)
         list_buttons.addWidget(self._list_refresh_button)
         list_buttons.addStretch(1)
@@ -422,7 +453,7 @@ class MainWindow(QMainWindow):
 
     def _busy(self) -> bool:
         """True while any operation (hashing, a scan, or a batch) is running."""
-        return self._thread is not None or self._batch is not None
+        return self._thread is not None or self._batch is not None or self._verifier is not None
 
     def _startup_message(self) -> str:
         message = "Select a file to review it."
@@ -679,6 +710,126 @@ class MainWindow(QMainWindow):
         self.select_path(record.path, allow_unavailable=True)
         self.verify_selected()
 
+    # -- multi-file verification --------------------------------------------------------------------------
+
+    def verify_selected_files(self) -> None:
+        """Verify every selected registered file that has a trusted baseline, as one multi-file run."""
+        if self._busy() or self._store is None:
+            return
+        records = self._list.selected_records()
+        if not records:
+            self._status.setText("Select one or more registered files in the list first.")
+            return
+        self._start_multi_verification([r.id for r in records])
+
+    def verify_all_registered(self) -> None:
+        """Verify every registered file that has a trusted baseline, as one multi-file run.
+
+        The files are read from the database NOW, not taken from what the list shows, which may be stale.
+        """
+        if self._busy() or self._store is None:
+            return
+        try:
+            ids = [r.id for r in self._store.list_registered()]
+        except StorageError as exc:
+            self._status.setText(f"Verification did not start: {_sentence(str(exc))} No file was read.")
+            return
+        if not ids:
+            self.refresh_list()
+            self._status.setText("No files are registered, so there is nothing to verify.")
+            return
+        self._start_multi_verification(ids)
+
+    @staticmethod
+    def _skipped_text(skipped: tuple[SkippedTarget, ...]) -> str:
+        """Why files were left out, with counts and (some of) their names."""
+        if not skipped:
+            return ""
+        parts = []
+        for reason, label in (
+            (SKIP_NO_BASELINE, "with no trusted baseline (use “Create Baseline…” to authorize one)"),
+            (SKIP_NOT_REGISTERED, "no longer registered"),
+        ):
+            group = [s for s in skipped if s.reason == reason]
+            if group:
+                names = [os.path.basename(s.path) if s.path else f"file #{s.file_id}" for s in group]
+                shown = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+                parts.append(f"{_plural(len(group), 'file')} {label}: {shown}")
+        return "Skipped " + "; ".join(parts) + "."
+
+    def _start_multi_verification(self, ids: list[int]) -> None:
+        """Preflight and start. Registrations and baselines are re-read inside the start transaction."""
+        try:
+            started = self._store.begin_multi_verification(ids)  # type: ignore[union-attr]
+        except StorageError as exc:
+            self.refresh_list()
+            self._status.setText(
+                f"Verification did not start: {_sentence(str(exc))} No file was read, and no result was produced."
+            )
+            return
+        skipped = self._skipped_text(started.skipped)
+        if started.run_id is None:
+            self.refresh_list()
+            self._status.setText(
+                f"Verification did not start: none of the {_plural(len(ids), 'file')} can be verified. "
+                f"{skipped} Nothing was read or recorded."
+            )
+            return
+        self._multi_skipped = skipped
+        self._list.set_pending(t.record.id for t in started.targets)  # shown as "in progress" until saved
+        self._digest.clear()
+        self._progress.setValue(0)
+        self._values["Integrity status"].setText(f"Verifying {_plural(len(started.targets), 'file')}…")
+        self._verifier = VerificationRunner(self._store, started, lambda path: HashWorker(path), parent=self)
+        self._verifier.progress.connect(self._on_multi_progress)
+        self._verifier.file_saved.connect(self._on_multi_file_saved)
+        self._verifier.finished.connect(self._on_multi_finished)
+        self._status.setText(
+            f"Verifying {_plural(len(started.targets), 'eligible file')} one after another"
+            + (f"; {_plural(len(started.skipped), 'file')} skipped" if started.skipped else "")
+            + f". {skipped} A trusted baseline is never created or changed."
+        )
+        self._progress.setVisible(True)
+        self._update_buttons()
+        self._verifier.start()
+
+    @Slot(int, int, str)
+    def _on_multi_progress(self, done: int, total: int, name: str) -> None:
+        self._progress.setValue(100 if total == 0 else int(done * 100 / total))
+        if name:
+            self._status.setText(f"Verifying file {done + 1} of {total}: {name} …")
+
+    @Slot(int)
+    def _on_multi_file_saved(self, file_id: int) -> None:
+        """A result was committed: show that file's row from the DATABASE (never from what was calculated)."""
+        if self._store is None or self._closing:
+            return
+        try:
+            self._list.update_history(file_id, self._store.verification_overview([file_id]).get(file_id))
+        except StorageError:
+            pass  # the full refresh when the run finishes shows the stored state
+
+    @Slot(object)
+    def _on_multi_finished(self, summary: RunSummary) -> None:
+        verifier, self._verifier = self._verifier, None
+        if verifier is not None:
+            verifier.deleteLater()
+        if self._closing:
+            return
+        self._list.set_pending(())
+        self.refresh_list()  # the table is rebuilt from the database
+        self._values["Integrity status"].setText(
+            f"Run {summary.state}: {len(summary.saved)} of {summary.total} results saved"
+        )
+        text = summary.text()
+        if self._multi_skipped:
+            text += " " + self._multi_skipped
+        self._status.setText(
+            text + " Saved results are historical records of those moments, not proof of the files' current state."
+        )
+        self._multi_skipped = ""
+        self._update_buttons()
+
     def create_baseline_selected(self) -> None:
         """Create the initial baseline for the selected registration that has none.
 
@@ -890,6 +1041,14 @@ class MainWindow(QMainWindow):
             self._status.setText("SHA-256 hash copied to the clipboard.")
 
     def _cancel_hashing(self) -> None:
+        if self._verifier is not None:
+            self._verifier.request_cancel()
+            self._cancel_button.setEnabled(False)
+            self._status.setText(
+                "Cancelling the run: no new files will start, the file being read stops at its next read "
+                "boundary and is not recorded, and results already saved are kept."
+            )
+            return
         if self._batch is not None:
             self._batch.request_cancel()
             self._cancel_button.setEnabled(False)
@@ -947,8 +1106,12 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_succeeded(self, result: HashResult) -> None:
         mode = self._mode
+        cancel_won = self._verify_cancel_requested(mode)
         self._finish_worker()
         if self._closing:  # window closed mid-operation: record nothing
+            return
+        if cancel_won:  # cancelled before persistence began: the unsaved result is discarded
+            self._on_cancelled()
             return
         self._digest.setText(result.sha256)
         if mode == _MODE_VERIFY:
@@ -960,6 +1123,15 @@ class MainWindow(QMainWindow):
         else:
             self._status.setText("Done. This hash was not stored or registered.")
         self._update_buttons()
+
+    def _verify_cancel_requested(self, mode: str) -> bool:
+        """Was Cancel pressed for the verification whose hash has just finished (before anything is saved)?
+
+        The rule, the same as in multi-file verification: a cancel that arrives before persistence begins wins
+        and the unsaved result is discarded; once persistence has begun (it is one synchronous transaction on
+        this thread) it is allowed to finish, and a cancel can no longer reach it.
+        """
+        return mode == _MODE_VERIFY and getattr(self._worker, "cancel_requested", False)
 
     def _finish_verification(self, result: HashResult) -> None:
         record, self._verify_record = self._verify_record, None
@@ -1105,10 +1277,14 @@ class MainWindow(QMainWindow):
     @Slot(str, str)
     def _on_failed(self, message: str, reason: str) -> None:
         mode = self._mode
+        cancel_won = self._verify_cancel_requested(mode)
         record, self._verify_record = self._verify_record, None
         self._finish_worker()
         if self._closing:
             return  # closeEvent ends the run as cancelled
+        if cancel_won:  # cancelled before persistence began: the unsaved finding is discarded
+            self._on_cancelled()
+            return
         run, self._verify_run = self._verify_run, None
         self._baseline_record = None
         if mode == _MODE_REGISTER:
@@ -1241,6 +1417,8 @@ class MainWindow(QMainWindow):
         self._list_verify_button.setEnabled(
             has_store and not busy and self._list.selected_record() is not None
         )
+        self._list_verify_selected_button.setEnabled(has_store and not busy and self._list.selected_count() > 0)
+        self._list_verify_all_button.setEnabled(has_store and not busy and self._list.rowCount() > 0)
         selected = self._list.selected_record()
         self._list_baseline_button.setEnabled(
             has_store and not busy and selected is not None and selected.baseline_sha256 is None
@@ -1262,6 +1440,9 @@ class MainWindow(QMainWindow):
         if self._batch is not None:
             self._batch.abort()  # cancel, wait for the hashing thread, and emit nothing more
             self._batch = None
+        if self._verifier is not None:
+            self._verifier.abort()  # stop and wait for the hashing thread, end the run as cancelled, emit nothing
+            self._verifier = None
         if self._thread is not None:
             if self._worker is not None:
                 self._worker.request_cancel()

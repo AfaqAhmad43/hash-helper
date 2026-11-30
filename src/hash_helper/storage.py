@@ -421,6 +421,11 @@ SCOPE_SINGLE_FILE = "single_file"
 SCOPE_MULTI_FILE = "multi_file"  # reserved for bulk verification (a later slice)
 
 REASON_RESULT_NOT_SAVED = "result_not_saved"
+REASON_RESULT_UNCONFIRMED = "result_save_unconfirmed"  # the save failed and the database could not be read back
+
+# Why a registration was left out of a multi-file run (decided inside the start transaction).
+SKIP_NOT_REGISTERED = "no longer registered"
+SKIP_NO_BASELINE = "no trusted baseline"
 
 
 class NoBaselineError(StorageError):
@@ -435,6 +440,30 @@ class VerificationRun:
     file_id: int
     baseline_id: int
     started_at: str  # UTC, ISO 8601
+
+
+@dataclass(frozen=True)
+class RunTarget:
+    """One file a run will verify: its run/baseline reference and the registration as re-read at start."""
+
+    run: VerificationRun
+    record: RegisteredFile
+
+
+@dataclass(frozen=True)
+class SkippedTarget:
+    file_id: int
+    path: str | None  # None when the registration no longer exists
+    reason: str  # SKIP_NOT_REGISTERED or SKIP_NO_BASELINE
+
+
+@dataclass(frozen=True)
+class MultiRunStart:
+    """What a multi-file run started with. ``run_id`` is None when nothing was eligible (nothing was recorded)."""
+
+    run_id: int | None
+    targets: tuple[RunTarget, ...]
+    skipped: tuple[SkippedTarget, ...]
 
 
 @dataclass(frozen=True)
@@ -857,8 +886,13 @@ class Store:
         current_size: int | None = None,
         reason: str | None = None,
         detail: str | None = None,
+        complete_run: bool = True,
     ) -> StoredResult:
-        """Save the run's result AND mark the run completed, in ONE transaction.
+        """Save the run's result AND (by default) mark the run completed, in ONE transaction.
+
+        A multi-file run passes ``complete_run=False`` for every target but the last, so each result is
+        committed on its own and survives a later cancellation or failure; the last target's result is
+        committed together with the run's ``completed`` end.
 
         "Completed" means the application finished processing the run and recorded its outcome;
         the outcome itself (which may be INCOMPLETE) says whether the file was definitively verified.
@@ -872,10 +906,11 @@ class Store:
                     "current_size, reason, detail, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (run.run_id, run.file_id, run.baseline_id, outcome, current_sha256, current_size, reason, detail, now),
                 ).lastrowid
-                self._conn.execute(
-                    "INSERT INTO verification_run_ends (run_id, state, ended_at, reason) VALUES (?, ?, ?, NULL)",
-                    (run.run_id, END_COMPLETED, now),
-                )
+                if complete_run:
+                    self._conn.execute(
+                        "INSERT INTO verification_run_ends (run_id, state, ended_at, reason) VALUES (?, ?, ?, NULL)",
+                        (run.run_id, END_COMPLETED, now),
+                    )
                 saved = StoredResult(
                     result_id, run.run_id, run.file_id, run.baseline_id, outcome,
                     current_sha256, current_size, reason, detail, now,
@@ -883,6 +918,60 @@ class Store:
         except sqlite3.Error as exc:
             raise StorageError(f"The verification result could not be saved: {exc}") from exc
         return saved
+
+    def begin_multi_verification(self, file_ids) -> MultiRunStart:
+        """Start ONE ``multi_file`` run for the eligible files among ``file_ids`` (BEFORE any hashing).
+
+        In a single transaction every registration and baseline is RE-READ (nothing the caller or the
+        window remembered is trusted), files that are not registered or have no trusted baseline are
+        set aside with their reason, and the run plus every eligible target is inserted. If nothing is
+        eligible nothing is written and ``run_id`` is None. If anything fails nothing is recorded and
+        the caller must not hash any file. Baselines are never created or changed here.
+        """
+        ids = list(dict.fromkeys(file_ids))  # each file once, in the order given
+        now = _utc_now()
+        run_id: int | None = None
+        try:
+            with self._transaction():
+                eligible: list[tuple[RegisteredFile, int]] = []
+                skipped: list[SkippedTarget] = []
+                for file_id in ids:
+                    row = self._conn.execute(_SELECT_WITH_BASELINE_ID + " WHERE f.id = ?", (file_id,)).fetchone()
+                    if row is None:
+                        skipped.append(SkippedTarget(file_id, None, SKIP_NOT_REGISTERED))
+                        continue
+                    record, baseline_id = _to_record(row[:-1]), row[-1]
+                    if baseline_id is None:
+                        skipped.append(SkippedTarget(file_id, record.path, SKIP_NO_BASELINE))
+                    else:
+                        eligible.append((record, baseline_id))
+                if not eligible:
+                    return MultiRunStart(None, (), tuple(skipped))
+                run_id = self._conn.execute(
+                    "INSERT INTO verification_runs (scope, started_at) VALUES (?, ?)", (SCOPE_MULTI_FILE, now)
+                ).lastrowid
+                targets = []
+                for record, baseline_id in eligible:
+                    self._conn.execute(
+                        "INSERT INTO verification_run_targets (run_id, file_id, baseline_id) VALUES (?, ?, ?)",
+                        (run_id, record.id, baseline_id),
+                    )
+                    targets.append(RunTarget(VerificationRun(run_id, record.id, baseline_id, now), record))
+                started = MultiRunStart(run_id, tuple(targets), tuple(skipped))  # built before the commit
+        except StorageError:
+            raise
+        except sqlite3.Error as exc:
+            note = ""
+            if run_id is not None:
+                try:
+                    if self._conn.execute("SELECT 1 FROM verification_runs WHERE id = ?", (run_id,)).fetchone():
+                        note = " A record of this run may exist; it shows as “No completion recorded”."
+                except sqlite3.Error:
+                    note = " Whether a record of this run exists could not be checked."
+            raise StorageError(
+                f"The verification run could not be started and no file was read: {exc}.{note}"
+            ) from exc
+        return started
 
     def end_verification(self, run: VerificationRun, state: str, reason: str | None = None) -> None:
         """Record that a run ended WITHOUT completing: cancelled, or aborted (this application knew)."""
@@ -911,8 +1000,19 @@ class Store:
             raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
         return StoredResult(*row) if row else None
 
-    def verification_overview(self) -> dict[int, FileHistory]:
-        """Per file, the latest attempt, latest recorded result and latest definitive result. Read-only."""
+    def verification_overview(self, file_ids=None) -> dict[int, FileHistory]:
+        """Per file, the latest attempt, latest recorded result and latest definitive result. Read-only.
+
+        ``file_ids`` limits the answer to those files (a cheap refresh of single rows); None means all.
+        """
+        wanted = None if file_ids is None else set(file_ids)
+        if wanted is not None and len(wanted) <= 500:
+            marks = ",".join("?" * len(wanted))
+            return self._overview(f" AND t.file_id IN ({marks})", f" AND file_id IN ({marks})", tuple(wanted)) if wanted else {}
+        overview = self._overview("", "", ())
+        return overview if wanted is None else {k: v for k, v in overview.items() if k in wanted}
+
+    def _overview(self, attempt_filter: str, result_filter: str, params: tuple) -> dict[int, FileHistory]:
         try:
             attempts = self._conn.execute(
                 "SELECT t.file_id, t.run_id, r.started_at, e.state, e.reason, "
@@ -923,14 +1023,18 @@ class Store:
                 "LEFT JOIN verification_results res ON res.run_id = t.run_id AND res.file_id = t.file_id "
                 "LEFT JOIN verification_run_ends e ON e.run_id = t.run_id "
                 "WHERE t.run_id = (SELECT MAX(run_id) FROM verification_run_targets WHERE file_id = t.file_id)"
+                + attempt_filter,
+                params,
             ).fetchall()
             latest = self._conn.execute(
                 f"SELECT {_RESULT_COLUMNS} FROM verification_results "
-                "WHERE id IN (SELECT MAX(id) FROM verification_results GROUP BY file_id)"
+                f"WHERE id IN (SELECT MAX(id) FROM verification_results WHERE 1 = 1{result_filter} GROUP BY file_id)",
+                params,
             ).fetchall()
             definitive = self._conn.execute(
                 f"SELECT {_RESULT_COLUMNS} FROM verification_results WHERE id IN "
-                "(SELECT MAX(id) FROM verification_results WHERE outcome <> 'INCOMPLETE' GROUP BY file_id)"
+                f"(SELECT MAX(id) FROM verification_results WHERE outcome <> 'INCOMPLETE'{result_filter} GROUP BY file_id)",
+                params,
             ).fetchall()
         except sqlite3.Error as exc:
             raise StorageError(f"Could not read the Hash-Helper database: {exc}") from exc
@@ -951,6 +1055,12 @@ class Store:
             )
         return overview
 
+
+_SELECT_WITH_BASELINE_ID = (
+    "SELECT f.id, f.path, f.file_name, f.size_bytes, f.registered_at, b.sha256, b.created_at, b.size_bytes, b.id "
+    "FROM registered_files f LEFT JOIN baselines b "
+    "ON b.id = (SELECT MAX(id) FROM baselines WHERE file_id = f.id)"
+)
 
 _SELECT = (
     "SELECT f.id, f.path, f.file_name, f.size_bytes, f.registered_at, b.sha256, b.created_at, b.size_bytes "

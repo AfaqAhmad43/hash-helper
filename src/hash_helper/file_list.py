@@ -35,6 +35,7 @@ UNVERIFIED = "UNVERIFIED"
 NO_BASELINE = "No baseline"
 NEVER_ATTEMPTED = "UNVERIFIED (never attempted)"
 HISTORY_UNAVAILABLE = "History unavailable"
+IN_PROGRESS = "Verification in progress…"  # a file in the run that is running right now (known in memory, not stored)
 HEADERS = ("File name", "Full path", "Registered (UTC)", "Latest attempt", "Last definitive verification")
 _NAME, _PATH, _REGISTERED, _ATTEMPT, _DEFINITIVE = range(5)
 
@@ -78,13 +79,17 @@ def attempt_text(history: FileHistory) -> str:
     return f"{state}, recorded {when}"
 
 
-def definitive_text(history: FileHistory) -> str:
-    """The last definitive finding: historical, timestamped, and marked when it is not the newest attempt."""
+def definitive_text(history: FileHistory, newer_attempt_pending: bool = False) -> str:
+    """The last definitive finding: historical, timestamped, and marked when it is not the newest attempt.
+
+    ``newer_attempt_pending``: the file is part of a verification run that is still running, so whatever
+    finding is stored is older than that attempt.
+    """
     result = history.definitive
     if result is None:
         return "None yet"
     text = f"{result.outcome}, recorded {format_utc(result.checked_at)} UTC (historical)"
-    if not history.definitive_is_latest_attempt:
+    if newer_attempt_pending or not history.definitive_is_latest_attempt:
         text += ", older than the latest attempt"
     return text
 
@@ -96,7 +101,7 @@ class RegisteredFileTable(QTableWidget):
         self.verticalHeader().setVisible(False)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setAlternatingRowColors(True)
         self.setWordWrap(False)
         self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
@@ -105,6 +110,7 @@ class RegisteredFileTable(QTableWidget):
         header.setSectionResizeMode(_PATH, QHeaderView.ResizeMode.Stretch)
         self._records: list[RegisteredFile] = []
         self._history = _NO_ATTEMPTS  # None: the history could not be loaded
+        self._pending: set[int] = set()  # files in the verification run that is running now, not yet saved
 
     # -- data ----------------------------------------------------------------
 
@@ -115,33 +121,81 @@ class RegisteredFileTable(QTableWidget):
         without an entry has never been attempted (the default). ``None`` means the
         history could not be loaded, which is shown as such rather than as "never attempted".
         """
-        selected_id = self.selected_id()
+        selected = self.selected_ids()
         self._records = list(records)
         self._history = None if history is None else dict(history)
         self.setRowCount(len(self._records))
         for row in range(len(self._records)):
             self._fill_row(row)
-        if selected_id is not None:
-            self.select_id(selected_id)
+        self.select_ids(selected)
+
+    def set_pending(self, record_ids) -> None:
+        """Mark the files of the run that is running now. They show "in progress" until their result is stored."""
+        self._pending = set(record_ids)
+        for row in range(len(self._records)):
+            self._fill_row(row)
+
+    def update_history(self, record_id: int, history: FileHistory | None) -> None:
+        """Show one file's freshly stored history (read from the database) without reloading the table."""
+        self._pending.discard(record_id)
+        if self._history is None:
+            return
+        if history is None:
+            self._history.pop(record_id, None)
+        else:
+            self._history[record_id] = history
+        for row, record in enumerate(self._records):
+            if record.id == record_id:
+                self._fill_row(row)
 
     def history_of(self, record_id: int) -> FileHistory | None:
         return (self._history or {}).get(record_id)
 
     # -- selection -----------------------------------------------------------
 
+    def _selected_rows(self) -> list[int]:
+        model = self.selectionModel()
+        return sorted(index.row() for index in model.selectedRows()) if model else []
+
+    def selected_records(self) -> list[RegisteredFile]:
+        """Every selected registration, in list order."""
+        return [self._records[row] for row in self._selected_rows() if row < len(self._records)]
+
+    def selected_ids(self) -> list[int]:
+        return [record.id for record in self.selected_records()]
+
+    def selected_count(self) -> int:
+        return len(self.selected_records())
+
     def selected_id(self) -> int | None:
-        rows = self.selectionModel().selectedRows() if self.selectionModel() else []
-        return self._records[rows[0].row()].id if rows else None
+        """The selected file's id, or None unless exactly one row is selected."""
+        ids = self.selected_ids()
+        return ids[0] if len(ids) == 1 else None
 
     def selected_record(self) -> RegisteredFile | None:
-        rows = self.selectionModel().selectedRows() if self.selectionModel() else []
-        return self._records[rows[0].row()] if rows else None
+        """The selected registration, or None unless exactly one row is selected (single-file actions)."""
+        records = self.selected_records()
+        return records[0] if len(records) == 1 else None
 
     def select_id(self, record_id: int) -> None:
         for row, record in enumerate(self._records):
             if record.id == record_id:
                 self.selectRow(row)
                 return
+
+    def select_ids(self, record_ids) -> None:
+        """Select exactly these rows (those that exist), leaving anything else unselected."""
+        wanted = set(record_ids)
+        model = self.selectionModel()
+        if model is None:
+            return
+        self.clearSelection()
+        if not wanted:
+            return
+        flags = model.SelectionFlag.Select | model.SelectionFlag.Rows
+        for row, record in enumerate(self._records):
+            if record.id in wanted:
+                model.select(self.model().index(row, 0), flags)
 
     # -- helpers ---------------------------------------------------------------
 
@@ -152,7 +206,20 @@ class RegisteredFileTable(QTableWidget):
     def _fill_row(self, row: int) -> None:
         record = self._records[row]
         history = (self._history or {}).get(record.id)
-        if self._history is None:
+        if record.id in self._pending:
+            attempt = IN_PROGRESS
+            definitive = definitive_text(history, True) if history is not None else "None yet"
+            key = UNVERIFIED
+            attempt_tip = (
+                "This file is part of a verification run that is still running. Its result is saved, and "
+                "shown here, as soon as it is known."
+            )
+            definitive_tip = (
+                HISTORICAL_TOOLTIP
+                if history is not None and history.definitive
+                else "No MATCH, CHANGED, MISSING or INACCESSIBLE result is stored for this file."
+            )
+        elif self._history is None:
             attempt, definitive = HISTORY_UNAVAILABLE, HISTORY_UNAVAILABLE
             attempt_tip = definitive_tip = "The stored verification history could not be loaded."
             key = UNVERIFIED
