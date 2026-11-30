@@ -1767,3 +1767,397 @@ def test_window_opens_a_migrated_database_and_everything_still_works(app, tmp_pa
 def test_no_upgrade_notice_for_a_fresh_or_already_current_database(app, store, window):
     assert "upgraded" not in window._status.text()
     assert window._status.text() == "Select a file to review it."
+
+
+# -- Slice 7: folder discovery and preview ------------------------------------------------------------------------
+
+import subprocess  # noqa: E402
+
+from hash_helper import discovery, discovery_view  # noqa: E402
+from hash_helper.discovery import DiscoveredFile, DiscoveryResult  # noqa: E402
+
+
+def make_folder(tmp_path, name="library"):
+    root = tmp_path / name
+    for relative, data in {
+        "a.txt": b"abc",
+        "README": b"no extension",
+        "disc1/track1.flac": b"flac one",
+        "disc1/track2.mp3": b"mp3 two",
+        "disc2/deeper/x.dat": b"x",
+    }.items():
+        p = root / relative
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    (root / "empty").mkdir()
+    return root
+
+
+def scan(app, window, folder):
+    window.discover_folder(str(folder))
+    wait_until_idle(app, window)
+
+
+def disc_rows(window):
+    t = window._discovery_table
+    return [[t.cell_text(r, c) for c in range(t.columnCount())] for r in range(t.rowCount())]
+
+
+def disc_row(window, name):
+    return next(r for r in disc_rows(window) if r[0] == name)
+
+
+def select_disc(window, name):
+    t = window._discovery_table
+    t.selectRow(next(i for i in range(t.rowCount()) if t.cell_text(i, 0) == name))
+
+
+def tree_snapshot(root):
+    out = {}
+    for current, dirs, files in os.walk(root):
+        for n in dirs + files:
+            p = os.path.join(current, n)
+            out[os.path.relpath(p, root)] = (os.stat(p).st_mtime_ns, open(p, "rb").read() if os.path.isfile(p) else None)
+    return out
+
+
+def test_initial_discovery_state(app, window):
+    assert window._discover_button.text() == "Discover Folder…" and window._discover_button.isEnabled()
+    assert not window._hidden_checkbox.isChecked()
+    assert "nothing is read, hashed, registered, or stored" in window._discovery_summary.text()
+    assert window._discovery_table.rowCount() == 0
+    assert not window._disc_register_button.isEnabled() and not window._disc_register_nobaseline_button.isEnabled()
+
+
+def test_folder_dialog_cancel_does_nothing(app, window, monkeypatch):
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: "")
+    window.choose_folder()
+    assert window._thread is None and window._discovery_table.rowCount() == 0
+
+
+def test_folder_dialog_selection_starts_a_scan(app, window, tmp_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(folder))
+    window.choose_folder()
+    wait_until_idle(app, window)
+    assert len(disc_rows(window)) == 5
+
+
+def test_scan_shows_every_file_with_its_details_and_registers_nothing(app, window, tmp_path, db_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    forbid_reading(monkeypatch)  # discovery must never read or hash a file
+    before = tree_snapshot(folder)
+    scan(app, window, folder)
+    rows = disc_rows(window)
+    assert sorted(r[0] for r in rows) == ["README", "a.txt", "track1.flac", "track2.mp3", "x.dat"]
+    a = disc_row(window, "a.txt")
+    assert a[1] == str(folder / "a.txt") and a[2] == "3 bytes" and a[3] == "Found" and a[4] and a[5] == "Not registered"
+    assert window._tabs.currentWidget() is window._discovery_box
+    assert "Found 5 files in 5 folders" in window._discovery_summary.text()  # library, disc1, disc2, deeper, empty
+    assert "Nothing has been hashed, registered, or stored" in window._discovery_summary.text()
+    assert row_counts(db_path) == (0, 0) and window._list.rowCount() == 0  # nothing registered automatically
+    assert tree_snapshot(folder) == before  # and no file was touched
+
+
+def test_an_empty_folder_gives_an_empty_state(app, window, tmp_path):
+    empty = tmp_path / "nothing"
+    empty.mkdir()
+    scan(app, window, empty)
+    assert window._discovery_table.rowCount() == 0
+    assert "No files were found" in window._discovery_summary.text()
+
+
+def test_a_missing_or_invalid_folder_is_reported(app, window, tmp_path):
+    scan(app, window, tmp_path / "does_not_exist")
+    assert "Discovery could not start" in window._discovery_summary.text() and "not found" in window._discovery_summary.text()
+    plain = tmp_path / "file.txt"
+    plain.write_bytes(b"x")
+    scan(app, window, plain)
+    assert "not a folder" in window._discovery_summary.text()
+    assert window._discovery_table.rowCount() == 0 and window._select_button.isEnabled()
+
+
+def test_hidden_files_are_left_out_unless_requested(app, window, tmp_path):
+    folder = make_folder(tmp_path)
+    hidden = folder / ("secret.txt" if os.name == "nt" else ".secret.txt")
+    hidden.write_bytes(b"h")
+    if os.name == "nt":
+        import ctypes
+
+        assert ctypes.windll.kernel32.SetFileAttributesW(str(hidden), 0x2)
+    scan(app, window, folder)
+    assert hidden.name not in [r[0] for r in disc_rows(window)]
+    assert "1 hidden entry not included" in window._discovery_summary.text()
+    window._hidden_checkbox.setChecked(True)
+    scan(app, window, folder)
+    assert hidden.name in [r[0] for r in disc_rows(window)]
+    assert "hidden entry" not in window._discovery_summary.text()
+
+
+def test_skipped_entries_are_listed_with_their_reason_and_cannot_be_registered(app, window, tmp_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    locked = str(folder / "disc1")
+    real = os.scandir
+
+    def deny(path):
+        if path == locked:
+            raise PermissionError(13, "Access is denied")
+        return real(path)
+
+    monkeypatch.setattr(discovery.os, "scandir", deny)
+    scan(app, window, folder)
+    skipped = disc_row(window, "disc1")
+    assert skipped[3] == "Skipped: folder not accessible" and "Access is denied" in skipped[4] and skipped[5] == "—"
+    assert "1 entry skipped" in window._discovery_summary.text()
+    assert {"track1.flac", "track2.mp3"}.isdisjoint(r[0] for r in disc_rows(window))  # only that subtree is missing
+    assert {"a.txt", "README", "x.dat"} <= {r[0] for r in disc_rows(window)}
+    select_disc(window, "disc1")
+    assert not window._disc_register_button.isEnabled() and not window._disc_register_nobaseline_button.isEnabled()
+    window.register_discovered(True)
+    assert "Select a discovered file" in window._status.text()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junctions")
+def test_a_junction_is_skipped_and_nothing_outside_the_folder_appears(app, window, tmp_path):
+    folder = make_folder(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_bytes(b"s")
+    link = folder / "shortcut"
+    out = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True, text=True)
+    if out.returncode != 0:
+        pytest.skip("cannot create a junction here")
+    try:
+        scan(app, window, folder)
+        names = [r[0] for r in disc_rows(window)]
+        assert "secret.txt" not in names
+        row = disc_row(window, "shortcut")
+        assert row[3] == "Skipped: link or reparse point"
+        assert len([n for n in names if n != "shortcut"]) == 5  # the five real files, once each
+    finally:
+        os.rmdir(link)  # removes only the link
+
+
+def test_a_junction_cannot_be_chosen_as_the_folder(app, window, tmp_path):
+    if os.name != "nt":
+        pytest.skip("Windows junctions")
+    real = make_folder(tmp_path)
+    link = tmp_path / "linkroot"
+    out = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)], capture_output=True, text=True)
+    if out.returncode != 0:
+        pytest.skip("cannot create a junction here")
+    try:
+        scan(app, window, link)
+        assert "Discovery could not start" in window._discovery_summary.text() and "junction" in window._discovery_summary.text()
+        assert window._discovery_table.rowCount() == 0
+    finally:
+        os.rmdir(link)
+
+
+def slow_discover(root, include_hidden=False, cancel_check=None, progress_callback=None):
+    result = DiscoveryResult(root=root)
+    result.files.append(DiscoveredFile("partial.txt", os.path.join(root, "partial.txt"), 1, "details"))
+    result.folders_scanned = 1
+    if progress_callback:
+        progress_callback(1, 1, root)
+    while not cancel_check():
+        time.sleep(0.005)
+    result.cancelled = True
+    return result
+
+
+def test_a_scan_can_be_cancelled_and_shows_partial_results_as_incomplete(app, window, tmp_path, db_path, monkeypatch):
+    monkeypatch.setattr(discovery_view, "discover", slow_discover)
+    window.discover_folder(str(tmp_path))
+    app.processEvents()
+    assert window._thread is not None and window._cancel_button.isEnabled()
+    assert window._progress.maximum() == 0  # a busy indicator while scanning
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert "Scan cancelled, so the results are incomplete" in window._discovery_summary.text()
+    assert [r[0] for r in disc_rows(window)] == ["partial.txt"]
+    assert row_counts(db_path) == (0, 0) and window._select_button.isEnabled()
+    assert window._progress.maximum() == 100  # restored for the other operations
+
+
+def test_everything_is_locked_while_scanning(app, window, tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery_view, "discover", slow_discover)
+    window.discover_folder(str(tmp_path))
+    app.processEvents()
+    thread = window._thread
+    for control in (window._select_button, window._discover_button, window._hidden_checkbox, window._discovery_table,
+                    window._list, window._list_refresh_button, window._register_button, window._hash_button):
+        assert not control.isEnabled()
+    window.discover_folder(str(tmp_path))  # a second scan must not start
+    window.select_path(str(tmp_path))
+    assert window._thread is thread
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert window._discover_button.isEnabled() and window._hidden_checkbox.isEnabled()
+
+
+def test_an_unexpected_scan_error_is_reported_without_crashing(app, window, tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery_view, "discover", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    scan(app, window, tmp_path)
+    assert "Discovery failed" in window._discovery_summary.text() and "boom" in window._discovery_summary.text()
+    assert window._discover_button.isEnabled()
+
+
+def test_scanning_never_writes_to_the_database_or_reads_files(app, window, store, tmp_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    forbid_reading(monkeypatch)
+    attempts = []
+    writes = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_CREATE_TABLE,
+              sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_TRANSACTION}
+
+    def authorizer(action, *args):
+        if action in writes:
+            attempts.append(action)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    store._conn.set_authorizer(authorizer)
+    try:
+        scan(app, window, folder)
+        select_disc(window, "a.txt")
+    finally:
+        store._conn.set_authorizer(None)
+    assert len(disc_rows(window)) == 5 and attempts == []
+
+
+def test_closing_during_a_scan_is_safe(app, store, tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery_view, "discover", slow_discover)
+    w = MainWindow(store=store)
+    w.show()
+    w.discover_folder(str(tmp_path))
+    w.close()
+    for _ in range(50):
+        app.processEvents()
+        time.sleep(0.002)
+    assert w._thread is None
+
+
+# individual registration of discovered files
+
+def test_selecting_a_discovered_file_enables_the_registration_buttons(app, window, tmp_path):
+    scan(app, window, make_folder(tmp_path))
+    assert not window._disc_register_button.isEnabled()
+    select_disc(window, "a.txt")
+    assert window._disc_register_button.isEnabled() and window._disc_register_nobaseline_button.isEnabled()
+
+
+def test_register_discovered_file_with_a_baseline(app, window, store, tmp_path, db_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    scan(app, window, folder)
+    asked = authorize(monkeypatch, True)
+    select_disc(window, "a.txt")
+    window.register_discovered(True)
+    wait_until_idle(app, window)
+    assert asked == [str(folder / "a.txt")]  # the existing authorization dialog was used
+    record = store.get_by_path(folder / "a.txt")
+    assert record is not None and record.baseline_sha256 == ABC
+    assert row_counts(db_path) == (1, 1)  # exactly the one file the user chose
+    assert disc_row(window, "a.txt")[5] == "Registered, with baseline"
+    assert disc_row(window, "README")[5] == "Not registered"  # the rest of the folder is untouched
+    assert [r[0] for r in table_rows(window)] == ["a.txt"] and table_rows(window)[0][3] == "UNVERIFIED"
+    assert not window._disc_register_button.isEnabled()  # now it is registered
+
+
+def test_register_discovered_file_without_a_baseline(app, window, store, tmp_path, db_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    scan(app, window, folder)
+    forbid_reading(monkeypatch)  # registering without a baseline never reads the file
+    asked = authorize_nobaseline(monkeypatch, True)
+    select_disc(window, "README")
+    window.register_discovered(False)
+    assert asked == [str(folder / "README")]
+    assert store.get_by_path(folder / "README").baseline_sha256 is None
+    assert row_counts(db_path) == (1, 0)
+    assert disc_row(window, "README")[5] == "Registered, no baseline"
+    assert [r[0] for r in table_rows(window)] == ["README"] and table_rows(window)[0][3] == "UNVERIFIED"
+
+
+def test_declining_authorization_registers_nothing(app, window, tmp_path, db_path, monkeypatch):
+    scan(app, window, make_folder(tmp_path))
+    authorize(monkeypatch, False)
+    authorize_nobaseline(monkeypatch, False)
+    select_disc(window, "a.txt")
+    window.register_discovered(True)
+    window.register_discovered(False)
+    assert row_counts(db_path) == (0, 0) and disc_row(window, "a.txt")[5] == "Not registered"
+    assert "Nothing was recorded" in window._status.text()
+
+
+def test_registration_is_never_offered_without_an_explicit_choice(app, window, tmp_path, db_path):
+    scan(app, window, make_folder(tmp_path))
+    window.register_discovered(True)  # nothing selected
+    assert "Select a discovered file" in window._status.text() and row_counts(db_path) == (0, 0)
+
+
+def test_a_file_registered_before_the_scan_is_shown_as_registered(app, window, store, tmp_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    add_to_library(store, folder / "a.txt", b"abc")
+    window.refresh_list()
+    scan(app, window, folder)
+    assert disc_row(window, "a.txt")[5] == "Registered, with baseline"
+    select_disc(window, "a.txt")
+    assert not window._disc_register_button.isEnabled()
+    asked = authorize(monkeypatch, True)
+    window.register_discovered(True)  # a direct call is refused too
+    assert asked == [] and "already registered" in window._status.text()
+
+
+def test_a_file_that_vanished_since_the_scan_is_not_registered(app, window, tmp_path, db_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    scan(app, window, folder)
+    (folder / "a.txt").unlink()  # the test's own synthetic file
+    asked = authorize(monkeypatch, True)
+    select_disc(window, "a.txt")
+    window.register_discovered(True)
+    assert asked == [] and "Could not access the file" in window._status.text()
+    assert row_counts(db_path) == (0, 0)
+
+
+def test_registered_discovered_files_work_with_the_list_and_verification(app, window, store, tmp_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    scan(app, window, folder)
+    authorize(monkeypatch, True)
+    select_disc(window, "a.txt")
+    window.register_discovered(True)
+    wait_until_idle(app, window)
+    list_verify(app, window, "a.txt")
+    assert table_rows(window)[0][3] == "MATCH"
+    (folder / "a.txt").write_bytes(b"abd")
+    list_verify(app, window, "a.txt")
+    assert table_rows(window)[0][3] == "CHANGED"
+
+
+def test_creating_a_baseline_later_updates_the_discovery_preview(app, window, tmp_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    scan(app, window, folder)
+    authorize_nobaseline(monkeypatch, True)
+    select_disc(window, "a.txt")
+    window.register_discovered(False)
+    assert disc_row(window, "a.txt")[5] == "Registered, no baseline"
+    authorize_baseline(monkeypatch, True)
+    create_baseline(app, window, "a.txt")
+    assert disc_row(window, "a.txt")[5] == "Registered, with baseline"
+
+
+def test_a_rescan_reflects_what_is_registered(app, window, tmp_path, monkeypatch):
+    folder = make_folder(tmp_path)
+    scan(app, window, folder)
+    authorize(monkeypatch, True)
+    select_disc(window, "a.txt")
+    window.register_discovered(True)
+    wait_until_idle(app, window)
+    scan(app, window, folder)
+    assert disc_row(window, "a.txt")[5] == "Registered, with baseline" and disc_row(window, "README")[5] == "Not registered"
+
+
+def test_registration_buttons_are_unavailable_without_storage(app, plain_window, tmp_path):
+    scan(app, plain_window, make_folder(tmp_path))
+    select_disc(plain_window, "a.txt")
+    assert not plain_window._disc_register_button.isEnabled()
+    plain_window.register_discovered(True)
+    assert plain_window._thread is None

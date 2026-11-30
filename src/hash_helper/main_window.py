@@ -8,6 +8,11 @@
   the file WITHOUT reading its contents and without creating any baseline. The
   file stays UNVERIFIED and cannot be verified until a trusted baseline is
   explicitly authorized. This is an intentional mode, not an error.
+* "Discover Folder…" lists the ordinary files under a folder (recursively, never
+  following links, junctions or reparse points) in a preview table. Discovery
+  only lists files: nothing is read, hashed, registered or stored. A discovered
+  file can then be registered, one at a time, with the same authorized workflows
+  as any other file.
 * "Create Baseline…" (in the registered-file list) is the only way to add a
   baseline to a registration that has none. It needs explicit authorization,
   hashes the file, and only after a successful hash adds the baseline to the
@@ -33,6 +38,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QGridLayout,
     QGroupBox,
@@ -43,11 +49,14 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from . import __version__
+from .discovery import DiscoveryResult
+from .discovery_view import NOT_REGISTERED, DiscoveredFileTable, DiscoveryWorker
 from .file_list import RegisteredFileTable
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
 from .storage import (
@@ -57,6 +66,7 @@ from .storage import (
     SCHEMA_VERSION,
     StorageError,
     Store,
+    path_key,
 )
 from .verification import CHANGED, can_verify, compare_with_baseline, failure_result
 
@@ -71,6 +81,7 @@ _INFO_ROWS = (
 )
 
 _MODE_HASH, _MODE_REGISTER, _MODE_VERIFY, _MODE_BASELINE = "hash", "register", "verify", "baseline"
+_MODE_SCAN = "scan"
 
 
 def _now() -> str:
@@ -81,6 +92,34 @@ def _sentence(message: str) -> str:
     """Make sure a message ends with a full stop, so another sentence can follow it."""
     message = message.rstrip()
     return message if message.endswith((".", "!", "?")) else message + "."
+
+
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    return f"{count:,} {singular if count == 1 else (plural or singular + 's')}"
+
+
+def _scan_summary(result: DiscoveryResult) -> str:
+    """One clear, honest sentence-set about what a scan found (and did not)."""
+    if result.error:
+        return f"Discovery could not start: {_sentence(result.error)} Nothing was read or stored."
+    files = _plural(len(result.files), "file")
+    folders = _plural(result.folders_scanned, "folder")
+    if result.cancelled:
+        text = f"Scan cancelled, so the results are incomplete: {files} found in {folders} before it stopped."
+    elif result.files:
+        text = f"Found {files} in {folders}."
+    else:
+        text = f"No files were found in this folder ({folders} scanned)."
+    if result.skipped:
+        text += (
+            f" {_plural(len(result.skipped), 'entry', 'entries')} skipped; each is listed with its reason."
+        )
+    if result.hidden_skipped:
+        text += (
+            f" {_plural(result.hidden_skipped, 'hidden entry', 'hidden entries')} not included "
+            "(tick “Include hidden files” and scan again to see them)."
+        )
+    return text + " Nothing has been hashed, registered, or stored."
 
 
 def format_size(size: int) -> str:
@@ -135,6 +174,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"Hash-Helper {__version__}")
         self.setMinimumWidth(820)
+        self.resize(1040, 820)
 
         self._store = store
         self._storage_problem = storage_problem
@@ -144,10 +184,12 @@ class MainWindow(QMainWindow):
         self._baseline_record: RegisteredFile | None = None
         self._closing = False
         self._thread: QThread | None = None
-        self._worker: HashWorker | None = None
+        self._worker: HashWorker | DiscoveryWorker | None = None
 
         self._select_button = QPushButton("Select File…")
         self._select_button.clicked.connect(self.choose_file)
+        self._discover_button = QPushButton("Discover Folder…")
+        self._discover_button.clicked.connect(self.choose_folder)
         self._hash_button = QPushButton("Calculate SHA-256")
         self._hash_button.clicked.connect(self.calculate_hash)
         self._register_button = QPushButton("Register and Create Baseline…")
@@ -160,7 +202,13 @@ class MainWindow(QMainWindow):
         self._cancel_button.clicked.connect(self._cancel_hashing)
 
         buttons = QHBoxLayout()
-        for button in (self._select_button, self._hash_button, self._verify_button, self._cancel_button):
+        for button in (
+            self._select_button,
+            self._discover_button,
+            self._hash_button,
+            self._verify_button,
+            self._cancel_button,
+        ):
             buttons.addWidget(button)
         buttons.addStretch(1)
         register_buttons = QHBoxLayout()
@@ -237,6 +285,44 @@ class MainWindow(QMainWindow):
         list_layout.addLayout(list_buttons)
         list_layout.addWidget(list_hint)
 
+        self._discovery_table = DiscoveredFileTable()
+        self._discovery_table.setMinimumHeight(150)
+        self._discovery_table.itemSelectionChanged.connect(self._update_buttons)
+        self._discovery_summary = QLabel(
+            "Choose “Discover Folder…” to list the files in a folder and its subfolders. "
+            "Discovery only lists files: nothing is read, hashed, registered, or stored."
+        )
+        self._discovery_summary.setWordWrap(True)
+        self._hidden_checkbox = QCheckBox("Include hidden files")
+        self._hidden_checkbox.setToolTip("Applies to the next scan. Hidden files are left out by default.")
+        self._disc_register_button = QPushButton("Register Selected and Create Baseline…")
+        self._disc_register_button.clicked.connect(lambda: self.register_discovered(True))
+        self._disc_register_nobaseline_button = QPushButton("Register Selected Without Baseline…")
+        self._disc_register_nobaseline_button.clicked.connect(lambda: self.register_discovered(False))
+        discovery_buttons = QHBoxLayout()
+        discovery_buttons.addWidget(self._disc_register_button)
+        discovery_buttons.addWidget(self._disc_register_nobaseline_button)
+        discovery_buttons.addStretch(1)
+        discovery_hint = QLabel(
+            "Review the files, select one, and register it. Each registration needs its own "
+            "authorization. Nothing is registered automatically. Accessibility shows file "
+            "attributes only: whether a file can really be read is checked when it is opened."
+        )
+        discovery_hint.setWordWrap(True)
+        discovery_hint.setStyleSheet("color: gray;")
+        discovery_box = QGroupBox("Folder discovery")
+        discovery_layout = QVBoxLayout(discovery_box)
+        discovery_layout.addWidget(self._discovery_summary)
+        discovery_layout.addWidget(self._hidden_checkbox)
+        discovery_layout.addWidget(self._discovery_table, 1)
+        discovery_layout.addLayout(discovery_buttons)
+        discovery_layout.addWidget(discovery_hint)
+        self._discovery_box = discovery_box
+
+        self._tabs = QTabWidget()
+        self._tabs.addTab(list_box, "Registered files")
+        self._tabs.addTab(discovery_box, "Folder discovery")
+
         layout = QVBoxLayout()
         layout.addLayout(buttons)
         layout.addLayout(register_buttons)
@@ -250,7 +336,7 @@ class MainWindow(QMainWindow):
             problem.setWordWrap(True)
             problem.setStyleSheet("color: #b00020;")
             layout.addWidget(problem)
-        layout.addWidget(list_box, 1)
+        layout.addWidget(self._tabs, 1)
         layout.addWidget(note)
 
         central = QWidget()
@@ -258,6 +344,47 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self._update_buttons()
         self.refresh_list()
+
+    @Slot(int, int, str)
+    def _on_scan_progress(self, files: int, folders: int, current: str) -> None:
+        self._discovery_summary.setText(
+            f"Scanning… {files:,} file(s) in {folders:,} folder(s) so far. Current folder: {current}"
+        )
+
+    @Slot(object)
+    def _on_scan_done(self, result: DiscoveryResult) -> None:
+        self._finish_worker()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        if self._closing:
+            return
+        registered = {}
+        if self._store is not None:
+            try:
+                registered = {path_key(r.path): r for r in self._store.list_registered()}
+            except StorageError:
+                pass  # the preview still works; registration state just shows as not registered
+        self._discovery_table.show_result(result, registered)
+        summary = _scan_summary(result)
+        self._discovery_summary.setText(summary)
+        self._status.setText(summary.split(" Nothing has been")[0])
+        self._update_buttons()
+
+    @Slot(str)
+    def _on_scan_failed(self, message: str) -> None:
+        self._finish_worker()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        if self._closing:
+            return
+        self._discovery_summary.setText(f"Discovery failed: {_sentence(message)} Nothing was read or stored.")
+        self._status.setText(self._discovery_summary.text())
+        self._update_buttons()
+
+    def _note_registered(self, record: RegisteredFile) -> None:
+        """Keep the discovery preview in step with a registration or baseline change."""
+        self._discovery_table.mark_registered(record.path, record)
+        self._update_buttons()
 
     def _startup_message(self) -> str:
         message = "Select a file to review it."
@@ -275,6 +402,51 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Select a file")
         if path:  # empty string means the user cancelled
             self.select_path(path)
+
+    def choose_folder(self) -> None:
+        """Show the native folder dialog, then scan the chosen folder (read-only)."""
+        path = QFileDialog.getExistingDirectory(self, "Select a folder to discover")
+        if path:  # empty string means the user cancelled
+            self.discover_folder(path)
+
+    def discover_folder(self, path: str) -> None:
+        """Start listing the files under ``path`` in the background. Nothing is read or stored."""
+        if self._thread is not None:
+            return  # one operation at a time
+        self._discovery_table.clear_result()
+        self._tabs.setCurrentWidget(self._discovery_box)
+        self._mode = _MODE_SCAN
+        self._worker = DiscoveryWorker(path, self._hidden_checkbox.isChecked())
+        self._thread = QThread(self)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(self._on_scan_progress)
+        self._worker.finished_scan.connect(self._on_scan_done)
+        self._worker.failed.connect(self._on_scan_failed)
+        self._discovery_summary.setText(f"Scanning {path} …")
+        self._status.setText("Scanning the folder. Files are only listed, never read.")
+        self._progress.setRange(0, 0)  # busy indicator: the total is unknown
+        self._progress.setVisible(True)
+        self._thread.start()
+        self._update_buttons()
+
+    def register_discovered(self, with_baseline: bool) -> None:
+        """Register the selected discovered file through the existing authorized workflows."""
+        if self._thread is not None or self._store is None:
+            return
+        entry = self._discovery_table.selected_file()
+        if entry is None:
+            self._status.setText("Select a discovered file in the list first.")
+            return
+        if self._discovery_table.selected_registration_text() != NOT_REGISTERED:
+            self._status.setText("This file is already registered. Nothing was changed.")
+            return
+        if not self.select_path(entry.path):  # e.g. the file vanished since the scan; explains why
+            return
+        if with_baseline:
+            self.register_selected()
+        else:
+            self.register_without_baseline()
 
     def select_path(self, path: str, *, allow_unavailable: bool = False) -> bool:
         """Show the file's details for review. Nothing is hashed or stored.
@@ -465,6 +637,7 @@ class MainWindow(QMainWindow):
         self._digest.clear()
         self.refresh_list()  # the new file appears in the list as UNVERIFIED
         self._list.select_id(record.id)
+        self._note_registered(record)
         self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
         self._values["Baseline SHA-256"].setText("None (registered without a baseline)")
         self._values["Integrity status"].setText(f"{record.status} — no trusted baseline")
@@ -486,6 +659,7 @@ class MainWindow(QMainWindow):
         if existing is None:
             return False
         self._values["Registration"].setText(f"Already registered on {existing.registered_at} (UTC)")
+        self._discovery_table.mark_registered(existing.path, existing)  # keep the preview accurate
         if existing.baseline_sha256 is None:
             self._status.setText(
                 "This file is already registered without a baseline. Nothing was changed. To create "
@@ -639,6 +813,7 @@ class MainWindow(QMainWindow):
         else:
             self.refresh_list()
             self._list.select_id(updated.id)
+            self._note_registered(updated)
             self._values["Registration"].setText(f"Registered on {updated.registered_at} (UTC)")
             self._values["Baseline SHA-256"].setText(updated.baseline_sha256 or "—")
             self._values["Integrity status"].setText(
@@ -664,6 +839,7 @@ class MainWindow(QMainWindow):
         else:
             self.refresh_list()  # show the new registration in the list
             self._list.select_id(record.id)
+            self._note_registered(record)
             self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
             self._values["Baseline SHA-256"].setText(record.baseline_sha256 or "—")
             self._values["Integrity status"].setText(
@@ -766,6 +942,17 @@ class MainWindow(QMainWindow):
         busy = self._thread is not None
         has_file = self._selected_path is not None
         self._select_button.setEnabled(not busy)
+        self._discover_button.setEnabled(not busy)
+        self._hidden_checkbox.setEnabled(not busy)
+        self._discovery_table.setEnabled(not busy)
+        can_register = (
+            self._store is not None
+            and not busy
+            and self._discovery_table.selected_file() is not None
+            and self._discovery_table.selected_registration_text() == NOT_REGISTERED
+        )
+        self._disc_register_button.setEnabled(can_register)
+        self._disc_register_nobaseline_button.setEnabled(can_register)
         self._hash_button.setEnabled(has_file and not busy)
         self._register_button.setEnabled(has_file and not busy and self._store is not None)
         self._register_nobaseline_button.setEnabled(has_file and not busy and self._store is not None)

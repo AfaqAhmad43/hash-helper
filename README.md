@@ -8,12 +8,17 @@ It supports general file-integrity management, with particular emphasis on audio
 
 ## Project Status
 
-Early development. Slices 1 to 6 are implemented: a file can be registered with or without a baseline, given its initial baseline later, listed, and verified.
+Early development. Slices 1 to 7 are implemented: files can be discovered in a folder, registered (with or without a baseline), given a baseline later, listed, and verified.
 
 **Implemented:**
 
 - Select one file with the native file dialog and review its name, location, size, and modification time. Nothing is hashed or stored at this point.
 - **Calculate SHA-256** (informational only): standard-library `hashlib`, read in chunks, with progress and cancel. The digest can be copied to the clipboard. Nothing is registered or stored.
+- **Discover Folder…** (the *Folder discovery* tab): choose a folder and Hash-Helper lists the ordinary files under it, recursively, in a reviewable preview table (file name, full path, size, outcome, accessibility details, and whether the file is already registered). Every extension is included, and so are files without one. Discovery runs in the background with a cancel button and shows its progress, and a cancelled scan is clearly labelled incomplete.
+  - **Discovery is observational.** It only lists files: it never opens or reads a file, never calculates a hash, never writes anything (to the files, the folders, or the database), and never registers anything or creates a baseline.
+  - **Links are never followed.** Symbolic links, junctions, and every other reparse point (found from the Windows file attributes, not only the symlink flag) are listed as skipped, so the scan cannot leave the selected folder or loop. A selected folder that is itself a link or junction is refused. Reparse-point *files*, such as cloud-storage placeholders, are skipped too, because they cannot be told apart from redirections safely; they are listed with the reason, and can still be registered with **Select File…**.
+  - **Problems are reported, not fatal.** An inaccessible folder or file, an entry that vanishes during the scan, or an unexpected filesystem error is listed with its reason, and the scan carries on with everything else. Hidden files are left out by default (the summary says how many), and **Include hidden files** adds them on the next scan.
+  - **Registration is individual and authorized.** Select one discovered file and use **Register Selected and Create Baseline…** or **Register Selected Without Baseline…**. These are the existing registration workflows with the same authorization prompts, hashing, and error handling, and the preview row updates afterwards. There is no batch registration, and nothing is ever registered automatically.
 - **Register and Create Baseline…**: after an explicit authorization prompt (which defaults to Cancel), the file is hashed and recorded together with its initial SHA-256 baseline in a single atomic database transaction. Afterwards the file's status is shown as **UNVERIFIED**: a baseline exists, but the file has not yet been verified against it.
 - **Register Without Baseline…**: an intentional registration mode. After its own authorization prompt (default Cancel), the file is recorded **without reading or hashing its contents** and without any baseline. It appears in the list as **UNVERIFIED**, and Hash-Helper explains that meaningful integrity verification requires an explicitly authorized trusted baseline. Verifying such a file (from the top button or the list) is refused with that explanation, and verification never creates a baseline.
 - A file that is already registered is never re-registered, and its baseline is never replaced. If a file was registered without a baseline, registering it again (either way) is refused; use **Create Baseline…** instead. A failed, cancelled, or interrupted registration records nothing.
@@ -42,7 +47,7 @@ Selected files are only ever opened read-only. Registering or verifying a file n
 - **Safe migration:** a version-2 database is upgraded to version 3 automatically and safely. The upgrade runs in a single transaction that rebuilds the baselines table, verifies that every baseline was copied identically, and recreates the append-only protections, so a failure or interruption (including a crash) leaves the database exactly as it was. All registrations and baselines, with their hashes, timestamps, and `initial_registration` origins, are kept unchanged, and the app tells you once that the upgrade happened. A new database is created directly at version 3. No backup is made, and an upgraded database can no longer be opened by an older version of Hash-Helper.
 - If the database is corrupt, not a Hash-Helper database, does not match the expected structure, has an unsupported older schema (including the unreleased development schema, version 1), or comes from a newer version, Hash-Helper reports the problem, disables registration, and leaves the file untouched. It is never reset, recreated, or deleted.
 
-**Not yet implemented:** folder discovery, batch registration, bulk verification, verification history, the Dashboard/History/Settings areas, the operation log, and everything else described in `docs/PROJECT_FOUNDATION.md`.
+**Not yet implemented:** batch registration, bulk verification, verification history, the Dashboard/History/Settings areas, the operation log, and everything else described in `docs/PROJECT_FOUNDATION.md`.
 
 ## Running and Testing
 
