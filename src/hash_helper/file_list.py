@@ -30,7 +30,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QHeaderView, QTableView
 
 from .storage import (
@@ -42,7 +42,9 @@ from .storage import (
     FileHistory,
     RegisteredFile,
 )
-from .verification import CHANGED, INACCESSIBLE, MATCH, MISSING
+from .ui import status as ui_status
+from .ui import theme, tokens as tk
+from .ui.delegates import MONO_RIGHT, MUTED, ROW_PROBLEM_ROLE, STATUS, STATUS_KEY_ROLE, install_table_style
 
 _NO_ATTEMPTS = MappingProxyType({})  # a library in which nothing has been verified
 UNVERIFIED = "UNVERIFIED"
@@ -65,20 +67,6 @@ HISTORICAL_TOOLTIP = (
     "the file may have changed since. Verify again to check it now."
 )
 
-# Stored results are history, so none is drawn in a reassuring colour: MATCH is neutral grey.
-_NEUTRAL = "#5d6d7e"
-_COLORS = {
-    MATCH: _NEUTRAL,
-    CHANGED: "#c0392b",
-    MISSING: "#b9770e",
-    INACCESSIBLE: "#b9770e",
-    OUTCOME_INCOMPLETE: "#b9770e",
-    ATTEMPT_CANCELLED: _NEUTRAL,
-    ATTEMPT_ABORTED: "#b9770e",
-    ATTEMPT_NO_COMPLETION: "#b9770e",
-    UNVERIFIED: "#7f8c8d",
-}
-
 # Status filter. Every choice is about what is STORED (the last definitive result, or the latest attempt),
 # never about a file's current state. A file can match more than one choice, for example a file whose last
 # definitive result is MATCH and whose latest attempt did not finish.
@@ -95,7 +83,12 @@ STATUS_FILTERS = (
     ("Latest attempt not finished", CAT_UNFINISHED),
 )
 MAX_SELECTION_RANGES = 25_000  # see RegisteredFileTable.select_ids
-_OUTCOME_BITS = {MATCH: CAT_MATCH, CHANGED: CAT_CHANGED, MISSING: CAT_MISSING, INACCESSIBLE: CAT_INACCESSIBLE}
+_OUTCOME_BITS = {
+    ui_status.OUTCOME_MATCH: CAT_MATCH,
+    ui_status.OUTCOME_CHANGED: CAT_CHANGED,
+    ui_status.OUTCOME_MISSING: CAT_MISSING,
+    ui_status.OUTCOME_INACCESSIBLE: CAT_INACCESSIBLE,
+}
 
 
 def format_utc(iso_timestamp: str) -> str:
@@ -148,7 +141,7 @@ def format_size_compact(size: int) -> str:
 class _Row:
     """What one row shows. Built on demand, only for rows the view actually asks about."""
 
-    __slots__ = ("size", "size_tip", "attempt", "attempt_tip", "attempt_color", "definitive", "definitive_tip", "definitive_color")
+    __slots__ = ("size", "size_tip", "attempt", "attempt_tip", "attempt_key", "definitive", "definitive_tip", "definitive_key", "problem")
 
     def __init__(self, record: RegisteredFile, history_loaded: bool, history: FileHistory | None, pending: bool) -> None:
         self.size = format_size_compact(record.size_bytes)
@@ -159,7 +152,7 @@ class _Row:
         if pending:
             attempt = IN_PROGRESS
             definitive = definitive_text(history, True) if history is not None else "None yet"
-            key = UNVERIFIED
+            key = tk.UNFINISHED
             attempt_tip = (
                 "This file is part of a verification run that is still running. Its result is saved, and "
                 "shown here, as soon as it is known."
@@ -172,10 +165,10 @@ class _Row:
         elif not history_loaded:
             attempt, definitive = HISTORY_UNAVAILABLE, HISTORY_UNAVAILABLE
             attempt_tip = definitive_tip = "The stored verification history could not be loaded."
-            key = UNVERIFIED
+            key = None
         elif history is not None:
             attempt, definitive = attempt_text(history), definitive_text(history)
-            key = history.attempt_state
+            key = ui_status.key_for_attempt(history.attempt_state)
             attempt_tip = "The newest verification attempt for this file." + (
                 f" Reason: {history.attempt_reason}." if history.attempt_reason else ""
             )
@@ -192,25 +185,29 @@ class _Row:
                 )
         elif record.baseline_sha256 is None:
             attempt = definitive = NO_BASELINE
-            key = UNVERIFIED
+            key = tk.NO_BASELINE
             attempt_tip = definitive_tip = (
                 "Registered without a baseline. It cannot be verified until a trusted "
                 "baseline is explicitly authorized."
             )
         else:
             attempt, definitive = NEVER_ATTEMPTED, "None yet"
-            key = UNVERIFIED
+            key = tk.NEVER
             attempt_tip = "No verification has been attempted for this file."
             definitive_tip = "No verification result is stored for this file."
-        self.attempt, self.attempt_tip = attempt, attempt_tip
-        self.attempt_color = _COLORS.get(key, _COLORS[UNVERIFIED])
+        self.attempt, self.attempt_tip, self.attempt_key = attempt, attempt_tip, key
         self.definitive, self.definitive_tip = definitive, definitive_tip
-        result = history.definitive if history else None
-        self.definitive_color = _COLORS.get(result.outcome, _NEUTRAL) if result else _NEUTRAL
+        result = history.definitive if history and history_loaded else None
+        if not history_loaded:
+            self.definitive_key = None
+        elif result is not None:
+            self.definitive_key = ui_status.key_for_outcome(result.outcome)
+        else:
+            self.definitive_key = tk.NO_BASELINE if record.baseline_sha256 is None and history is None else None
+        self.problem = ui_status.problem_key(result.outcome) if result is not None else None
 
 
 _BRUSHES: dict[str, QBrush] = {}
-_bold_font: QFont | None = None
 
 
 def _brush(color: str) -> QBrush:
@@ -218,14 +215,6 @@ def _brush(color: str) -> QBrush:
     if brush is None:
         brush = _BRUSHES[color] = QBrush(QColor(color))
     return brush
-
-
-def _bold() -> QFont:
-    global _bold_font
-    if _bold_font is None:
-        _bold_font = QFont(QApplication.font())
-        _bold_font.setBold(True)
-    return _bold_font
 
 
 class RegisteredFilesModel(QAbstractTableModel):
@@ -259,6 +248,9 @@ class RegisteredFilesModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802 (Qt naming)
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
             return HEADERS[section]
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.TextAlignmentRole:
+            right = section == SIZE  # sizes are right-aligned, so their header is too
+            return int((Qt.AlignmentFlag.AlignRight if right else Qt.AlignmentFlag.AlignLeft) | Qt.AlignmentFlag.AlignVCenter)
         return None
 
     def flags(self, index):
@@ -295,14 +287,21 @@ class RegisteredFilesModel(QAbstractTableModel):
             if column == DEFINITIVE:
                 return self._row(record_index).definitive_tip
             return None
-        if role == Qt.ItemDataRole.ForegroundRole:
+        if role == STATUS_KEY_ROLE:
             if column == ATTEMPT:
-                return _brush(self._row(record_index).attempt_color)
+                return self._row(record_index).attempt_key
             if column == DEFINITIVE:
-                return _brush(self._row(record_index).definitive_color)
+                return self._row(record_index).definitive_key
             return None
-        if role == Qt.ItemDataRole.FontRole and column == ATTEMPT:
-            return _bold()
+        if role == ROW_PROBLEM_ROLE:
+            return self._row(record_index).problem if column == NAME else None
+        if role == Qt.ItemDataRole.ForegroundRole:  # the delegate paints from the tokens; this serves other readers
+            if column in (ATTEMPT, DEFINITIVE):
+                row = self._row(record_index)
+                key = row.attempt_key if column == ATTEMPT else row.definitive_key
+                style = theme.tokens().status.get(key)
+                return _brush(style.fg if style else theme.tokens().text_muted)
+            return None
         if role == Qt.ItemDataRole.TextAlignmentRole and column == SIZE:
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return None
@@ -485,22 +484,22 @@ class RegisteredFileTable(QTableView):
         self.setModel(self._model)
         self.verticalHeader().setVisible(False)
         self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)  # no per-row measuring
-        self.verticalHeader().setDefaultSectionSize(max(self.fontMetrics().height() + 8, 22))
+        self.verticalHeader().setDefaultSectionSize(tk.ROW_HEIGHT)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.setAlternatingRowColors(True)
+        install_table_style(self, {PATH: MUTED, SIZE: MONO_RIGHT, REGISTERED: MUTED, ATTEMPT: STATUS, DEFINITIVE: STATUS})
         self.setWordWrap(False)
         self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         header = self.horizontalHeader()
         header.setSectionsClickable(True)
-        header.setMinimumSectionSize(self.fontMetrics().averageCharWidth() * 6)
+        header.setMinimumSectionSize(self.fontMetrics().averageCharWidth() * 14)  # the stretching path never shrinks to an unreadable sliver
         # Column widths are set once, from the font, and then belong to the user: nothing here ever sizes a
         # column from its contents (that cost grows with the square of the row count when rows are reloaded).
         # The path takes whatever space is left.
         char = self.fontMetrics().averageCharWidth()
-        for column, chars in ((NAME, 24), (SIZE, 9), (REGISTERED, 20), (ATTEMPT, 26), (DEFINITIVE, 28)):
+        for column, chars in ((NAME, 24), (SIZE, 10), (REGISTERED, 25), (ATTEMPT, 31), (DEFINITIVE, 33)):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             header.resizeSection(column, chars * char)
         header.setSectionResizeMode(PATH, QHeaderView.ResizeMode.Stretch)
@@ -513,11 +512,15 @@ class RegisteredFileTable(QTableView):
         # own that is always empty and answers at once.
         header.setSelectionModel(QItemSelectionModel(self._model, header))
         self._remembered: list[int] = []
+        theme.notifier.changed.connect(self._on_theme_changed)  # a bound method: Qt disconnects it with the widget
         self._model.modelAboutToBeReset.connect(self._remember_selection)
         self._model.modelReset.connect(self._restore_selection)
         self.selectionModel().selectionChanged.connect(lambda *_: self.itemSelectionChanged.emit())
 
     # -- data ----------------------------------------------------------------
+
+    def _on_theme_changed(self, *_args) -> None:
+        self.viewport().update()
 
     def load(self, records: list[RegisteredFile], history=_NO_ATTEMPTS) -> None:
         """Replace the rows, keeping the selection.
@@ -662,9 +665,11 @@ class RegisteredFileTable(QTableView):
         brush = self._data(row, column, Qt.ItemDataRole.ForegroundRole)
         return brush.color().name() if brush is not None else ""
 
-    def cell_is_bold(self, row: int, column: int) -> bool:
-        font = self._data(row, column, Qt.ItemDataRole.FontRole)
-        return bool(font and font.bold())
+    def cell_status_key(self, row: int, column: int) -> str | None:
+        return self._data(row, column, STATUS_KEY_ROLE)
+
+    def row_problem(self, row: int) -> str | None:
+        return self._data(row, NAME, ROW_PROBLEM_ROLE)
 
     def header_text(self, column: int) -> str:
         return self._model.headerData(column, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)

@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QGroupBox,
@@ -30,6 +29,10 @@ from PySide6.QtWidgets import (
 )
 
 from .file_list import HISTORICAL_TOOLTIP, format_utc
+from .ui import status as ui_status
+from .ui import tokens as tk
+from .ui.delegates import MONO, MUTED, ROW_PROBLEM_ROLE, STATUS, STATUS_KEY_ROLE, install_table_style
+from .ui.widgets import Card, EmptyState, InfoBar
 from .storage import (
     ATTEMPT_ABORTED,
     ATTEMPT_CANCELLED,
@@ -81,15 +84,13 @@ DETAIL_HEADERS = (
     "Detail",
 )
 
-_NEUTRAL = "#5d6d7e"
-_AMBER = "#b9770e"
-_RED = "#c0392b"
-_OUTCOME_COLORS = {
-    OUTCOME_MATCH: _NEUTRAL,  # history is never drawn in a reassuring colour
-    OUTCOME_CHANGED: _RED,
-    OUTCOME_MISSING: _AMBER,
-    OUTCOME_INACCESSIBLE: _AMBER,
-    OUTCOME_INCOMPLETE: _AMBER,
+# How a run's state is drawn. Completed is the neutral outlined dot: a completed run is a record, not a clean bill of health.
+_STATE_STATUS = {
+    "Completed": tk.MATCHED,
+    "Cancelled": tk.UNFINISHED,
+    "Aborted": tk.WARNING,
+    STATE_NO_COMPLETION: tk.NEVER,
+    STATE_IN_PROGRESS: tk.UNFINISHED,
 }
 _BREAKDOWN_ORDER = (
     (OUTCOME_MATCH, "MATCH"),
@@ -213,30 +214,29 @@ def short_hash(digest: str | None) -> str:
 # -- tables ------------------------------------------------------------------------------------------------------------------
 
 
-def _read_only_table(headers: tuple[str, ...]) -> QTableWidget:
+def _read_only_table(headers: tuple[str, ...], columns: dict[int, str] | None = None) -> QTableWidget:
     table = QTableWidget(0, len(headers))
     table.setHorizontalHeaderLabels(headers)
     table.verticalHeader().setVisible(False)
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)  # nothing here can be edited
     table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-    table.setAlternatingRowColors(True)
+    install_table_style(table, columns or {})
     table.setWordWrap(False)
     table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
     table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
     return table
 
 
-def _item(text: str, color: str | None = None, tip: str | None = None, bold: bool = False) -> QTableWidgetItem:
+def _item(text: str, key: str | None = None, tip: str | None = None, problem: str | None = None) -> QTableWidgetItem:
+    """A cell. ``key`` is the status dot drawn in front of the text; ``problem`` marks the row with an edge bar."""
     item = QTableWidgetItem(text)
-    if color:
-        item.setForeground(QBrush(QColor(color)))
+    if key:
+        item.setData(STATUS_KEY_ROLE, key)
+    if problem:
+        item.setData(ROW_PROBLEM_ROLE, problem)
     if tip:
         item.setToolTip(tip)
-    if bold:
-        font = item.font()
-        font.setBold(True)
-        item.setFont(font)
     return item
 
 
@@ -252,17 +252,21 @@ class VerificationHistoryView(QGroupBox):
         self._active_run_id: int | None = None
         self._more_available = False
 
-        self._banner = QLabel(BANNER)
-        self._banner.setWordWrap(True)
-        self._banner.setStyleSheet("color: gray;")
-        self._placeholder = QLabel()
-        self._placeholder.setWordWrap(True)
-        self._runs_table = _read_only_table(RUN_HEADERS)
+        self._banner = InfoBar(BANNER, "neutral")  # what this view is: history, not a current status
+        self._placeholder = EmptyState(icon="rotate-ccw-clock")
+        self._runs_table = _read_only_table(RUN_HEADERS, {2: STATUS, 6: STATUS})
         self._runs_table.setMinimumHeight(110)
         self._runs_table.itemSelectionChanged.connect(self._on_run_selected)
         self._summary = QLabel()
         self._summary.setWordWrap(True)
-        self._detail_table = _read_only_table(DETAIL_HEADERS)
+        self._detail_table = _read_only_table(DETAIL_HEADERS, {1: MUTED, 2: STATUS, 4: MONO, 5: MONO, 6: MUTED, 7: MUTED})
+        # A long path must not push the recorded outcome off screen: it keeps a bounded width (elided in the middle,
+        # the full path is in the tooltip/selection) that the user can change; the other columns fit their contents.
+        path_header = self._detail_table.horizontalHeader()
+        char = self._detail_table.fontMetrics().averageCharWidth()
+        for column, chars in ((0, 30), (1, 34)):
+            path_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+            path_header.resizeSection(column, char * chars)
         self._detail_table.setMinimumHeight(110)
         self._refresh_button = QPushButton("Refresh History")
         self._refresh_button.setToolTip("Reads the history again. It never changes anything.")
@@ -274,18 +278,24 @@ class VerificationHistoryView(QGroupBox):
         buttons.addWidget(self._older_button)
         buttons.addStretch(1)
 
-        lower = QWidget()
-        lower_layout = QVBoxLayout(lower)
-        lower_layout.setContentsMargins(0, 0, 0, 0)
-        lower_layout.addWidget(self._summary)
-        lower_layout.addWidget(self._detail_table, 1)
+        runs_card = Card(padding=(0, 0, 0, 6))
+        runs_card.body.setSpacing(0)
+        runs_card.body.addWidget(self._runs_table)
+        lower = Card(padding=(0, 0, 0, 6))
+        lower.body.setSpacing(0)
+        self._summary.setContentsMargins(16, 10, 16, 8)
+        lower.body.addWidget(self._summary)
+        lower.body.addWidget(self._detail_table, 1)
         self._splitter = QSplitter(Qt.Orientation.Vertical)
-        self._splitter.addWidget(self._runs_table)
+        self._splitter.setChildrenCollapsible(False)
+        self._splitter.addWidget(runs_card)
         self._splitter.addWidget(lower)
         self._splitter.setStretchFactor(0, 1)
         self._splitter.setStretchFactor(1, 2)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
         layout.addWidget(self._banner)
         layout.addWidget(self._placeholder)
         layout.addWidget(self._splitter, 1)
@@ -379,19 +389,19 @@ class VerificationHistoryView(QGroupBox):
             tip = NO_COMPLETION_TIP if state == STATE_NO_COMPLETION else None
             if run.state == END_ABORTED and reason_text(run.end_reason):
                 tip = f"Aborted because {reason_text(run.end_reason)}."
-            color = _AMBER if state in (STATE_NO_COMPLETION, "Aborted") else _NEUTRAL
+            key = _STATE_STATUS.get(state)
             values = (
                 (format_utc(run.started_at), None, None),
                 (scope_text(run.scope), None, None),
-                (state, color, tip),
+                (state, key, tip),
                 (str(run.targets), None, None),
                 (str(run.saved), None, None),
                 (breakdown_text(run.counts), None, None),
-                (str(run.without_result), _AMBER if run.without_result else None, None),
+                (str(run.without_result), tk.WARNING if run.without_result else None, None),
                 (format_utc(run.ended_at) if run.ended_at else "—", None, None),
             )
             for column, (text, col, tooltip) in enumerate(values):
-                table.setItem(row, column, _item(text, col, tooltip, bold=column == 2))
+                table.setItem(row, column, _item(text, col, tooltip))
         table.blockSignals(False)
         if select is not None:
             for row, run in enumerate(self._runs):
@@ -427,7 +437,8 @@ class VerificationHistoryView(QGroupBox):
         table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             result = row.result
-            outcome_color = _OUTCOME_COLORS.get(result.outcome, _NEUTRAL) if result else _AMBER
+            outcome_key = ui_status.key_for_outcome(result.outcome) if result else tk.UNFINISHED  # no result: not finished
+            problem = ui_status.problem_key(result.outcome) if result else None
             detail = (result.detail or "") if result else ""
             if result and result.reason:
                 detail = f"{detail} (reason: {result.reason})".strip()
@@ -437,9 +448,9 @@ class VerificationHistoryView(QGroupBox):
                 f"{format_utc(row.baseline_created_at)} UTC)"
             )
             cells = (
-                _item(row.file_name),
+                _item(row.file_name, problem=problem),
                 _item(row.path, tip=f"{row.path}\nThe file's current registered path; the history stores only which file it was."),
-                _item(outcome_text(row, run, self._active_run_id), outcome_color, HISTORICAL_TOOLTIP if result else None, bold=True),
+                _item(outcome_text(row, run, self._active_run_id), outcome_key, HISTORICAL_TOOLTIP if result else None),
                 _item(format_utc(result.checked_at) if result else "—"),
                 _item(baseline, tip=f"Baseline recorded for this run: {row.baseline_sha256} ({row.baseline_size:,} bytes)"),
                 _item(short_hash(result.current_sha256) if result else "—",

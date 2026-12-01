@@ -46,6 +46,10 @@ Early development. A UI redesign phase has begun (its first step, a fast and sor
   - **Search and status filter** (above the table). Type words in the search box (Ctrl+F jumps to it, Esc clears it): a file is shown when its name or path contains every word, ignoring case. The status choice filters by what is **stored** about each file (its last definitive result, or its latest attempt), for example *Last result: Changed*, *Never verified (has a baseline)*, *No baseline*, or *Latest attempt not finished*; it never claims anything about a file's current state. The count above the table says how many of the registered files are shown.
   - **Searching and filtering never change what is verified.** They only change which rows are shown: **Verify All Registered Files** still covers every registered file (it reads them from the database when you click, and stays available even when no row matches), while **Verify This File** and **Verify Selected** act only on the selected rows that are shown (a selected row that a search hides is no longer selected).
   - **Built for large libraries.** The table is a Qt model/view: it holds the records once and builds the text of a row only when it is drawn, columns keep the widths you give them instead of being re-measured, and sorting and filtering happen in memory (no database or file access). `scripts/benchmark_registered_files.py` measures it with a synthetic library (see below). One consequence of keeping rows in place: while a verification run is saving results, a row updates where it stands, and the list is sorted and filtered again when the run ends.
+- **Appearance (Indigo Studio).** The application's visual identity: a left navigation rail (*Registered files*, *Folder discovery*, *Verification history*; icons only in a narrow window), a page header (breadcrumb, large title, one-line description, the **Select File…** and **Discover Folder…** actions), and content in bordered, softly shadowed cards on an indigo-tinted page. A light and a dark theme are designed separately and defined in one place (`src/hash_helper/ui/tokens.py`; nothing else in the code names a colour). **View → Theme** switches between *System* (follows Windows, live), *Light* and *Dark* for the current session only; it is not saved. With Windows high-contrast themes on, the application's own styling steps aside and Windows' colours are used. The full specification is in [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md). Text and status colours reach 4.5:1 contrast and input borders and focus rings 3:1, checked by tests.
+  - **Status is a labelled chip, never colour alone.** Each state has its own icon and word (Changed, Missing, Inaccessible, Matched, Never verified, No baseline, Attempt not finished). There is deliberately no green: a stored *MATCH* is history, so it is drawn neutral, never as reassurance.
+  - **The single-file card** (calculate a SHA-256, verify one file, register it) appears on the Registered files page once a file is selected or an operation is running; its details can be folded away. The status line and progress bar sit under the page header on every page.
+  - Icons are bundled [Lucide](https://lucide.dev) 1.73.0 SVG files (credited in `THIRD_PARTY_NOTICES.md`), recoloured from the theme and drawn sharply at 100–200 % display scaling.
 - **Verification history tab** (third tab, beside *Registered files* and *Folder discovery*): a strictly **read-only** view of the stored runs. It only reads the database: it never writes, repairs, deletes, hashes, or looks at a file, and it offers no way to change anything (only **Refresh History** and **Load Older Runs**).
   - **Runs** are listed newest first (by run id), 200 at a time: started time (UTC), scope (*Single file* or *Multiple files*), state, number of files, saved results, a breakdown such as "2 MATCH, 1 CHANGED", files without a result, and the end time.
   - **States.** *Completed*, *Cancelled* and *Aborted* come from the recorded end of the run (an aborted run also shows why, in words). A run that was started and has no end record shows **No completion recorded**: the application cannot tell whether it stopped unexpectedly or is still being worked on (for example by another instance), so it never says "crashed" or "interrupted". The one exception is a run this window is running right now, shown as *In progress (this window)*.
@@ -101,12 +105,21 @@ To measure the Registered files list with a large library (100,000 synthetic reg
 
 It reports database retrieval, model population, the first render, an in-place reload, sorting, searching and filtering, selection, and memory, together with the machine it ran on. It reports numbers rather than asserting them, because timings depend on the machine. Seeding 100,000 files takes several minutes; `--keep` keeps the database and `--use-db` reuses it.
 
+To review how the application looks, `scripts/capture_screenshots.py` builds a synthetic library and a disposable database, then saves PNGs of the application's own window (never the desktop) in both themes at several window sizes and simulated display scales:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\capture_screenshots.py --out shots --themes light,dark --sizes 1440x900,1040x820,820x600 --scale 1.25 --states all
+```
+
+Display scaling is simulated with `QT_SCALE_FACTOR`; the Windows setting itself is not changed. The native title bar is not part of a widget capture.
+
 ## Project Documents
 
 Read these documents before beginning development:
 
 - [`docs/PROJECT_FOUNDATION.md`](docs/PROJECT_FOUNDATION.md) — authoritative product scope, behavior, safety requirements, and initial technical direction.
 - [`docs/DEVELOPMENT_WORKFLOW.md`](docs/DEVELOPMENT_WORKFLOW.md) — authoritative development approval, implementation, testing, Git, and documentation procedures.
+- [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) — the Indigo Studio design specification (palettes, structure, controls, tables, states).
 - [`CLAUDE.md`](CLAUDE.md) — instructions for Claude Code.
 
 `docs/PROJECT_FOUNDATION.md` and `docs/DEVELOPMENT_WORKFLOW.md` are the authoritative project guidance.

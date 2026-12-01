@@ -496,12 +496,12 @@ def test_column_widths_can_be_read_and_set_and_the_path_column_is_left_to_stretc
 def test_the_default_widths_leave_the_path_room_and_need_no_horizontal_scrollbar_at_the_default_window_width(app):  # noqa: E501
     t = RegisteredFileTable()
     char = t.fontMetrics().averageCharWidth()
-    t.resize(135 * char, 400)  # the default window is about this many characters wide, whatever the font
+    t.resize(150 * char, 400)  # the table of the default window (1280 px less the navigation rail) is about this wide
     t.show()
     t.load([rec(i) for i in range(1, 40)])
     app.processEvents()
     assert not t.horizontalScrollBar().isVisible()
-    assert t.horizontalHeader().sectionSize(PATH) > 20 * char
+    assert t.horizontalHeader().sectionSize(PATH) > 20 * char  # the status columns are wide; the path still gets room
     t.deleteLater()
 
 
@@ -789,11 +789,14 @@ def test_ctrl_f_goes_to_the_search_box_and_escape_clears_it_and_returns_to_the_l
 
 def test_the_tab_order_runs_search_then_status_then_list(window):
     chain, widget = [], window._list_search
-    for _ in range(8):  # the search box has an internal clear button between it and the next field
+    for _ in range(24):  # the chain also holds widgets that never take focus (labels, cards)
         chain.append(widget)
         widget = widget.nextInFocusChain()
     positions = [chain.index(w) for w in (window._list_search, window._list_status_filter, window._list)]
     assert positions == sorted(positions) and len(set(positions)) == 3
+    # nothing that can take keyboard focus sits between the status filter and the list
+    between = chain[positions[1] + 1 : positions[2]]
+    assert not [w for w in between if w.focusPolicy() != Qt.FocusPolicy.NoFocus and w.isVisibleTo(window)], between
     assert window._list_search.accessibleName() and window._list_status_filter.accessibleName()
 
 

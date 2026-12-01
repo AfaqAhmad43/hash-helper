@@ -44,14 +44,13 @@ import stat
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
     QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -59,7 +58,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QTabWidget,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -72,6 +71,21 @@ from .file_list import STATUS_FILTERS, RegisteredFileTable, format_utc
 from .history_view import VerificationHistoryView
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
 from .multi_verify import RunSummary, VerificationRunner
+from .ui.icons import bind_icon
+from .ui.icons import pixmap as icon_pixmap
+from .ui.theme import ThemeManager, ThemeMode
+from .ui import tokens as ui_tokens
+from .ui.widgets import (
+    Card,
+    CardHeading,
+    EmptyState,
+    FlowLayout,
+    InfoBar,
+    NavRail,
+    PageHeader,
+    SelectionBar,
+    repolish,
+)
 from .storage import (
     END_ABORTED,
     END_CANCELLED,
@@ -157,6 +171,32 @@ def format_size(size: int) -> str:
     raise AssertionError("unreachable")
 
 
+class PageStack(QStackedWidget):
+    """The page area. It keeps the small part of the QTabWidget interface the window and the tests use."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._titles: list[str] = []
+
+    def addTab(self, page: QWidget, title: str) -> int:  # noqa: N802 (Qt naming)
+        self._titles.append(title)
+        return self.addWidget(page)
+
+    def tabText(self, index: int) -> str:  # noqa: N802 (Qt naming)
+        return self._titles[index]
+
+
+# What each page says about itself in the page header (the breadcrumb is always "Library").
+_PAGES = (
+    ("Registered files", "files",
+     "Every file Hash-Helper has registered, with what was last recorded about it."),
+    ("Folder discovery", "folder-plus",
+     "List the files in a folder, then choose which to register. Nothing is read or stored until you authorize it."),
+    ("Verification history", "rotate-ccw-clock",
+     "A read-only record of every verification run, as it was recorded at the time."),
+)
+
+
 class HashWorker(QObject):
     """Hashes one file on a background thread so the window stays responsive."""
 
@@ -197,11 +237,14 @@ class HashWorker(QObject):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, store: Store | None = None, storage_problem: str | None = None) -> None:
+    def __init__(
+        self, store: Store | None = None, storage_problem: str | None = None, theme: ThemeManager | None = None
+    ) -> None:
         super().__init__()
+        self._theme = theme
         self.setWindowTitle(f"Hash-Helper {__version__}")
         self.setMinimumWidth(820)
-        self.resize(1040, 820)
+        self.resize(1280, 820)  # the navigation rail takes 224 px of it
 
         self._store = store
         self._storage_problem = storage_problem
@@ -232,43 +275,45 @@ class MainWindow(QMainWindow):
         self._cancel_button = QPushButton("Cancel")
         self._cancel_button.clicked.connect(self._cancel_hashing)
 
-        buttons = QHBoxLayout()
-        for button in (
-            self._select_button,
-            self._discover_button,
-            self._hash_button,
-            self._verify_button,
-            self._cancel_button,
-        ):
+        buttons = FlowLayout()
+        for button in (self._hash_button, self._verify_button, self._cancel_button, self._register_button,
+                       self._register_nobaseline_button):
             buttons.addWidget(button)
-        buttons.addStretch(1)
-        register_buttons = QHBoxLayout()
-        register_buttons.addWidget(self._register_button)
-        register_buttons.addWidget(self._register_nobaseline_button)
-        register_buttons.addStretch(1)
 
         self._values: dict[str, QLabel] = {}
         info = QGridLayout()
-        for row, name in enumerate(_INFO_ROWS):
+        info.setHorizontalSpacing(12)
+        info.setVerticalSpacing(5)
+        half = (len(_INFO_ROWS) + 1) // 2
+        for position, name in enumerate(_INFO_ROWS):
+            column, row = divmod(position, half)
+            caption = QLabel(f"{name}:")
+            caption.setProperty("role", "hint")
             value = QLabel("—")
             value.setWordWrap(True)
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            info.addWidget(QLabel(f"{name}:"), row, 0)
-            info.addWidget(value, row, 1)
+            info.addWidget(caption, row, column * 3, Qt.AlignmentFlag.AlignTop)
+            info.addWidget(value, row, column * 3 + 1)
             self._values[name] = value
         info.setColumnStretch(1, 1)
+        info.setColumnStretch(4, 1)
+        info.setColumnMinimumWidth(2, 16)
 
         self._progress = QProgressBar()
         self._progress.setRange(0, 100)
+        self._progress.setTextVisible(False)  # the status line says which file; the bar shows how far
         self._progress.setVisible(False)
 
         self._status = QLabel(self._startup_message())
         self._status.setWordWrap(True)
+        self._status.setProperty("role", "secondary")
 
         self._digest = QLineEdit()
         self._digest.setReadOnly(True)
         self._digest.setPlaceholderText("SHA-256 digest will appear here")
-        self._digest.setStyleSheet("font-family: Consolas, monospace;")
+        self._digest.setAccessibleName("SHA-256 digest")
+        self._digest.setProperty("mono", True)  # hashes are monospaced
+        repolish(self._digest)
         self._copy_button = QPushButton("Copy Hash")
         self._copy_button.clicked.connect(self.copy_hash)
 
@@ -282,17 +327,20 @@ class MainWindow(QMainWindow):
             "you explicitly authorize it."
         )
         note.setWordWrap(True)
-        note.setStyleSheet("color: gray;")
+        note.setProperty("role", "hint")
+        repolish(note)
 
         self._list = RegisteredFileTable()
         self._list.setMinimumHeight(150)
         self._list.itemSelectionChanged.connect(self._update_buttons)
-        self._list_note = QLabel()
-        self._list_note.setWordWrap(True)
+        self._list_note = EmptyState(compact=True, icon="folder-plus")  # empty library, no match, history problem
         self._list_history_problem = False
         self._list_search = QLineEdit()
         self._list_search.setPlaceholderText("Search file name or path…")
         self._list_search.setClearButtonEnabled(True)
+        self._search_action = QAction(self)
+        bind_icon(self._search_action, "search", "text_muted", 16)
+        self._list_search.addAction(self._search_action, QLineEdit.ActionPosition.LeadingPosition)
         self._list_search.setAccessibleName("Search registered files")
         self._list_search.setToolTip(
             "Shows only files whose name or path contains every word you type (Ctrl+F to jump here, "
@@ -347,24 +395,49 @@ class MainWindow(QMainWindow):
         self._list_baseline_button.clicked.connect(self.create_baseline_selected)
         self._list_refresh_button = QPushButton("Refresh List")
         self._list_refresh_button.clicked.connect(self.refresh_list)
-        list_buttons = QHBoxLayout()
+        list_buttons = FlowLayout()
         list_buttons.addWidget(self._list_verify_button)
         list_buttons.addWidget(self._list_verify_selected_button)
         list_buttons.addWidget(self._list_verify_all_button)
         list_buttons.addWidget(self._list_baseline_button)
         list_buttons.addWidget(self._list_refresh_button)
-        list_buttons.addStretch(1)
         list_hint = QLabel(
             "Every verification attempt is saved to the history. A stored result is a historical record of "
             "that moment, not proof of the file's current state: verify again to check it now."
         )
         list_hint.setWordWrap(True)
-        list_hint.setStyleSheet("color: gray;")
-        list_box = QGroupBox("Registered files")
+        list_hint.setProperty("role", "hint")
+        repolish(list_hint)
+        # The single-file card: its details fold away, its progress and status line stay (they also report multi-file runs).
+        self._single_card = Card()
+        heading = CardHeading("Single file", "Calculate a SHA-256, verify one file, or register it.")
+        self._single_toggle = QPushButton("Hide details")
+        self._single_toggle.setProperty("role", "ghost")
+        self._single_toggle.setCheckable(True)
+        self._single_toggle.setToolTip("Fold the file details and the digest away to give the list more room.")
+        self._single_toggle.toggled.connect(self._fold_single_file)
+        heading.add_action(self._single_toggle)
+        self._single_body = QWidget()
+        single_body = QVBoxLayout(self._single_body)
+        single_body.setContentsMargins(0, 0, 0, 0)
+        single_body.setSpacing(8)
+        single_body.addLayout(info)
+        single_body.addLayout(digest_row)
+        self._single_card.body.addWidget(heading)
+        self._single_card.body.addLayout(buttons)
+        self._single_card.body.addWidget(self._single_body)
+
+        list_card = Card(padding=(0, 0, 0, 6))
+        list_card.body.setSpacing(0)
+        list_card.body.addWidget(self._list_note)
+        list_card.body.addWidget(self._list, 1)
+        list_box = QWidget()
         list_layout = QVBoxLayout(list_box)
-        list_layout.addWidget(self._list_note)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        list_layout.setSpacing(10)
+        list_layout.addWidget(self._single_card)
         list_layout.addWidget(self._list_filter_bar)
-        list_layout.addWidget(self._list, 1)
+        list_layout.addWidget(list_card, 1)
         list_layout.addLayout(list_buttons)
         list_layout.addWidget(list_hint)
 
@@ -384,10 +457,6 @@ class MainWindow(QMainWindow):
         self._clear_selection_button = QPushButton("Clear Selection")
         self._clear_selection_button.clicked.connect(self.clear_discovery_selection)
         self._selection_label = QLabel()
-        selection_row = QHBoxLayout()
-        selection_row.addWidget(self._select_all_button)
-        selection_row.addWidget(self._clear_selection_button)
-        selection_row.addWidget(self._selection_label, 1)
         self._disc_register_button = QPushButton("Register This File with Baseline…")
         self._disc_register_button.clicked.connect(lambda: self.register_discovered(True))
         self._disc_register_nobaseline_button = QPushButton("Register This File Without Baseline…")
@@ -396,62 +465,130 @@ class MainWindow(QMainWindow):
         self._batch_baseline_button.clicked.connect(lambda: self.register_batch(True))
         self._batch_nobaseline_button = QPushButton("Register Selected Without Baselines…")
         self._batch_nobaseline_button.clicked.connect(lambda: self.register_batch(False))
-        one_file_row = QHBoxLayout()
-        one_file_row.addWidget(QLabel("One file (select a single row):"))
+        one_file_row = FlowLayout()
+        one_file_label = QLabel("One file (select a single row):")
+        one_file_label.setProperty("role", "secondary")
+        one_file_row.addWidget(one_file_label)
         one_file_row.addWidget(self._disc_register_button)
         one_file_row.addWidget(self._disc_register_nobaseline_button)
-        one_file_row.addStretch(1)
-        batch_row = QHBoxLayout()
-        batch_row.addWidget(QLabel("All selected files:"))
+        batch_row = FlowLayout()
+        batch_label = QLabel("All selected files:")
+        batch_label.setProperty("role", "secondary")
+        batch_row.addWidget(batch_label)
         batch_row.addWidget(self._batch_baseline_button)
         batch_row.addWidget(self._batch_nobaseline_button)
-        batch_row.addStretch(1)
         discovery_hint = QLabel(
             "Review the files, select one or more, and register them. Registration always needs "
             "your explicit authorization, and nothing is registered automatically. Accessibility "
             "shows file attributes only: whether a file can really be read is checked when it is opened."
         )
         discovery_hint.setWordWrap(True)
-        discovery_hint.setStyleSheet("color: gray;")
-        discovery_box = QGroupBox("Folder discovery")
+        discovery_hint.setProperty("role", "hint")
+        repolish(discovery_hint)
+        discovery_box = QWidget()
         discovery_layout = QVBoxLayout(discovery_box)
+        discovery_layout.setContentsMargins(0, 0, 0, 0)
+        discovery_layout.setSpacing(10)
+        selection_bar = SelectionBar()
+        selection_bar.row.addWidget(self._select_all_button)
+        selection_bar.row.addWidget(self._clear_selection_button)
+        selection_bar.row.addWidget(self._selection_label, 1)
+        discovery_card = Card(padding=(0, 0, 0, 6))
+        discovery_card.body.setSpacing(0)
+        discovery_card.body.addWidget(self._discovery_table, 1)
         discovery_layout.addWidget(self._discovery_summary)
         discovery_layout.addWidget(self._hidden_checkbox)
-        discovery_layout.addLayout(selection_row)
-        discovery_layout.addWidget(self._discovery_table, 1)
+        discovery_layout.addWidget(selection_bar)
+        discovery_layout.addWidget(discovery_card, 1)
         discovery_layout.addLayout(one_file_row)
         discovery_layout.addLayout(batch_row)
         discovery_layout.addWidget(discovery_hint)
         self._discovery_box = discovery_box
 
         self._history_view = VerificationHistoryView(self._store)  # read-only: it never writes to the database
-        self._tabs = QTabWidget()
-        self._tabs.addTab(list_box, "Registered files")
-        self._tabs.addTab(discovery_box, "Folder discovery")
-        self._tabs.addTab(self._history_view, "Verification history")
+        self._tabs = PageStack()
+        self._tabs.addTab(list_box, _PAGES[0][0])
+        self._tabs.addTab(discovery_box, _PAGES[1][0])
+        self._tabs.addTab(self._history_view, _PAGES[2][0])
         self._tabs.currentChanged.connect(self._on_tab_changed)
 
-        layout = QVBoxLayout()
-        layout.addLayout(buttons)
-        layout.addLayout(register_buttons)
-        layout.addLayout(info)
-        layout.addWidget(QLabel("SHA-256:"))
-        layout.addLayout(digest_row)
+        self._rail = NavRail()
+        for title, icon, _subtitle in _PAGES:
+            self._rail.add_page(title, icon)
+        self._rail.pageSelected.connect(self._tabs.setCurrentIndex)
+        self._header = PageHeader()
+        self._header.add_action(self._select_button)
+        self._header.add_action(self._discover_button)
+
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(24, 16, 19, 12)
+        layout.setSpacing(10)
+        layout.addWidget(self._header)
         layout.addWidget(self._progress)
         layout.addWidget(self._status)
         if storage_problem:
-            problem = QLabel(f"Registration is unavailable: {storage_problem}")
-            problem.setWordWrap(True)
-            problem.setStyleSheet("color: #b00020;")
-            layout.addWidget(problem)
+            layout.addWidget(InfoBar(f"Registration is unavailable: {storage_problem}", "error"))
         layout.addWidget(self._tabs, 1)
         layout.addWidget(note)
 
         central = QWidget()
-        central.setLayout(layout)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(self._rail)
+        root.addWidget(content, 1)
         self.setCentralWidget(central)
+        # Re-state the list's keyboard order now that every widget has its final parent (re-parenting rewrites the chain).
+        self.setTabOrder(self._list_search, self._list_status_filter)
+        self.setTabOrder(self._list_status_filter, self._list)
+        self._decorate()
+        self._on_tab_changed(0)
         self._update_buttons()
         self.refresh_list()
+
+    def _decorate(self) -> None:
+        """Button roles and icons, the tab icons, and (when a theme engine is present) the View > Theme menu."""
+        primary = (self._list_verify_all_button, self._batch_baseline_button)
+        for button in primary:
+            button.setProperty("role", "primary")  # at most one primary action per tab
+            repolish(button)
+        icons = (
+            (self._select_button, "files"),
+            (self._discover_button, "folder-plus"),
+            (self._verify_button, "play"),
+            (self._register_button, "shield-check"),
+            (self._cancel_button, "x"),
+            (self._copy_button, "copy"),
+            (self._list_verify_button, "play"),
+            (self._list_verify_selected_button, "play"),
+            (self._list_verify_all_button, "play"),
+            (self._list_baseline_button, "shield-check"),
+            (self._list_refresh_button, "refresh-cw"),
+            (self._disc_register_button, "shield-check"),
+            (self._batch_baseline_button, "shield-check"),
+        )
+        for button, name in icons:
+            bind_icon(button, name, "accent_text" if button in primary else "text", 16)
+            button.setIconSize(QSize(16, 16))
+        bind_icon(self._single_toggle, "chevron-down", "text_secondary", 14)
+        if self._theme is not None:
+            self._build_menus()
+
+    def _build_menus(self) -> None:
+        view = self.menuBar().addMenu("&View")
+        theme_menu = view.addMenu("&Theme")
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        for label, mode in (("&System", ThemeMode.SYSTEM), ("&Light", ThemeMode.LIGHT), ("&Dark", ThemeMode.DARK)):
+            action = theme_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self._theme.mode is mode)
+            action.setData(mode.value)
+            action.triggered.connect(lambda _checked=False, m=mode: self._theme.set_mode(m))
+            group.addAction(action)
+        theme_menu.setToolTipsVisible(True)
+        self._theme_actions = group
 
     @Slot(int, int, str)
     def _on_scan_progress(self, files: int, folders: int, current: str) -> None:
@@ -513,6 +650,7 @@ class MainWindow(QMainWindow):
         """Show the native file dialog and select (review) the chosen file."""
         path, _ = QFileDialog.getOpenFileName(self, "Select a file")
         if path:  # empty string means the user cancelled
+            self._tabs.setCurrentIndex(0)  # the single-file card lives on the Registered files page
             self.select_path(path)
 
     def choose_folder(self) -> None:
@@ -923,8 +1061,12 @@ class MainWindow(QMainWindow):
     def refresh_list(self) -> None:
         """Reload the registered files from the database (read-only)."""
         if self._store is None:
+            self._rail.set_footer("Storage unavailable", "Registration is turned off.", ok=False)
             self._list.setVisible(False)
             self._list_filter_bar.setVisible(False)
+            self._list_note.set_compact(False)
+            self._list_note.set_title("Local storage is unavailable")
+            self._list_note.set_icon("triangle-exclamation-point")
             self._list_note.setText(
                 "The registered-file list is unavailable because local storage could not be opened."
             )
@@ -933,6 +1075,10 @@ class MainWindow(QMainWindow):
         try:
             records = self._store.list_registered()
         except StorageError as exc:
+            self._rail.set_footer("Database problem", "The list could not be loaded.", ok=False)
+            self._list_note.set_compact(False)
+            self._list_note.set_title("The list could not be loaded")
+            self._list_note.set_icon("triangle-exclamation-point")
             self._list_note.setText(f"The registered-file list could not be loaded: {exc}")
             self._list_note.setVisible(True)
             return
@@ -942,16 +1088,23 @@ class MainWindow(QMainWindow):
         except StorageError as exc:
             history, history_problem = None, str(exc)
         self._list.load(records, history)
+        self._rail.set_footer("Database ready", f"{len(records):,} registered file{'s' if len(records) != 1 else ''}")
         self._list.setVisible(bool(records))
         self._list_filter_bar.setVisible(bool(records))
         self._list_history_problem = history_problem is not None and bool(records)
         if history_problem is not None and records:
+            self._list_note.set_compact(True)
+            self._list_note.set_title("")
+            self._list_note.set_icon("triangle-exclamation-point")
             self._list_note.setText(f"The stored verification history could not be loaded: {history_problem}")
             self._list_note.setVisible(True)
         else:
+            self._list_note.set_compact(False)  # an empty library fills the space with a centred message
+            self._list_note.set_title("No files registered yet")
+            self._list_note.set_icon("folder-plus")
             self._list_note.setText(
-                "No files are registered yet. Select a file above and choose "
-                "“Register and Create Baseline…” or “Register Without Baseline…” to add one."
+                "No files are registered yet. Choose “Select File…” (or “Discover Folder…”), then “Register and "
+                "Create Baseline…” or “Register Without Baseline…” to add one."
             )
             self._list_note.setVisible(not records)
         self._update_list_feedback()
@@ -975,6 +1128,9 @@ class MainWindow(QMainWindow):
             f"Showing {shown:,} of {total:,} registered files" if filtered else f"{total:,} registered files"
         )
         if shown == 0 and not self._list_history_problem:
+            self._list_note.set_compact(True)
+            self._list_note.set_title("")
+            self._list_note.set_icon("search")
             self._list_note.setText(
                 "No registered files match the current search and status filter. "
                 "The files are still registered, and Verify All still covers all of them."
@@ -994,8 +1150,19 @@ class MainWindow(QMainWindow):
         self._apply_list_filter()
         self._list.setFocus()
 
-    def _on_tab_changed(self, _index: int) -> None:
+    def _on_tab_changed(self, index: int) -> None:
+        self._rail.set_current(index)
+        title, _icon, subtitle = _PAGES[index]
+        self._header.set_page("Library", title, subtitle)
         self._refresh_history_if_visible()
+
+    def _fold_single_file(self, folded: bool) -> None:
+        self._single_body.setVisible(not folded)
+        self._single_toggle.setText("Show details" if folded else "Hide details")
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().resizeEvent(event)
+        self._rail.set_compact(self.width() < ui_tokens.RAIL_COLLAPSE_BELOW)
 
     def _refresh_history_if_visible(self) -> None:
         """The history tab reads the database when it is shown and when a run or registration changed it."""
@@ -1122,11 +1289,13 @@ class MainWindow(QMainWindow):
     def _ask_authorization(self, title: str, text: str, informative: str, accept_label: str) -> bool:
         """A modal question whose default (and Escape) answer is Cancel."""
         box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Question)
+        box.setIconPixmap(icon_pixmap("shield-check", "accent", 32))
         box.setWindowTitle(title)
         box.setText(text)
         box.setInformativeText(informative)
         accept = box.addButton(accept_label, QMessageBox.ButtonRole.AcceptRole)
+        accept.setProperty("role", "primary")  # emphasised, but Cancel stays the default button
+        repolish(accept)
         cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(cancel)
         box.setEscapeButton(cancel)
@@ -1484,6 +1653,8 @@ class MainWindow(QMainWindow):
             view.set_active_run(self._active_run_id())
         busy = self._busy()
         has_file = self._selected_path is not None
+        # Nothing to show (and nothing enabled) until a file is selected or an operation can be cancelled.
+        self._single_card.setVisible(has_file or busy)
         self._select_button.setEnabled(not busy)
         self._discover_button.setEnabled(not busy)
         self._hidden_checkbox.setEnabled(not busy)
