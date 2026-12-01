@@ -13,13 +13,33 @@ from hash_helper.ui.tokens import DARK, LIGHT, THEMES, contrast_ratio
 HEX = re.compile(r"^#[0-9A-Fa-f]{6}$")
 BOTH = pytest.mark.parametrize("t", [LIGHT, DARK], ids=["light", "dark"])
 COLOUR_FIELDS = (
-    "window surface surface_subtle hover selected hairline border_control text text_secondary text_muted disabled_text "
+    "window surface surface_subtle rail hover selected hairline border_strong border_control text text_secondary text_muted disabled_text "
     "accent accent_hover accent_pressed accent_text accent_tint scroll_handle scroll_handle_hover"
 ).split()
 
 
-def test_the_approved_brand_accent_is_exact():
-    assert LIGHT.accent == "#1B5FD6" and DARK.accent == "#5EA3FF"
+def test_the_indigo_studio_accent_is_exact_and_really_indigo():
+    assert LIGHT.accent == "#4F46E3" and DARK.accent == "#928FFF"
+    for colour in (LIGHT.accent, DARK.accent):
+        r, g, b = (int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5))
+        hue = colorsys.rgb_to_hls(r, g, b)[0] * 360
+        assert 235 <= hue <= 255, (colour, hue)  # indigo, not azure and not violet
+
+
+def test_the_page_is_tinted_toward_indigo_and_the_rail_is_its_own_surface():
+    assert LIGHT.window == "#F3F4FA" and LIGHT.rail == "#FFFFFF" and DARK.window == "#0F1018" and DARK.rail == "#13141E"
+    for t in (LIGHT, DARK):
+        r, g, b = (int(t.window[i : i + 2], 16) for i in (1, 3, 5))
+        assert b > r  # every neutral leans blue-violet, not neutral grey
+
+
+def test_inaccessible_is_not_a_violet_that_would_blend_with_the_indigo_accent():
+    for t in (LIGHT, DARK):
+        def hue(colour):
+            r, g, b = (int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5))
+            return colorsys.rgb_to_hls(r, g, b)[0] * 360
+
+        assert abs(hue(t.status[tk.INACCESSIBLE].fg) - hue(t.accent)) > 40
 
 
 def test_both_themes_define_the_same_tokens_and_statuses():
@@ -110,7 +130,9 @@ def test_contrast_ratio_matches_known_values():
 
 
 def test_geometry_tokens_are_compact_but_comfortable():
-    assert tk.ROW_HEIGHT == 28 and tk.CONTROL_HEIGHT == 32 and tk.ROW_HEIGHT >= 24 and tk.CONTROL_HEIGHT >= 24
+    assert tk.ROW_HEIGHT == 38 and tk.CONTROL_HEIGHT == 34 and tk.HEADER_HEIGHT == 30
+    assert (tk.RADIUS_SM, tk.RADIUS_MD, tk.RADIUS_LG) == (8, 10, 14)
+    assert tk.RAIL_WIDTH == 224 and tk.RAIL_COMPACT_WIDTH == 56 and tk.RAIL_COLLAPSE_BELOW > 820
 
 
 def test_no_colour_literal_exists_outside_the_token_module():
@@ -128,3 +150,14 @@ def test_no_colour_literal_exists_outside_the_token_module():
         if "setStyleSheet(" in text and path.name != "theme.py":
             offenders.append(f"{path.name}: inline style sheet")
     assert not offenders, offenders
+
+
+@BOTH
+def test_the_card_shadow_is_a_translucent_argb_colour(t):
+    assert re.match(r"^#[0-9A-Fa-f]{8}$", t.shadow) and 0 < int(t.shadow[1:3], 16) < 0xA0  # present, but faint
+
+
+@BOTH
+def test_the_soft_button_border_is_decorative_the_input_border_is_not(t):
+    assert contrast_ratio(t.border_strong, t.surface) < 3.0 <= contrast_ratio(t.border_control, t.surface)
+    assert contrast_ratio(t.border_strong, t.surface) > contrast_ratio(t.hairline, t.surface)  # still a step stronger than a line

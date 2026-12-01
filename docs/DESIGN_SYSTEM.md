@@ -1,0 +1,104 @@
+# Hash-Helper — Design System (Indigo Studio)
+
+Indigo Studio is the application's visual identity. It supersedes the earlier combined direction (Fluent Mist foundation, Graphite
+Console table, Indigo accents). Reference: the *Indigo Studio* concept (concept C) of the Hash-Helper design concepts page. This
+document describes what is implemented; `src/hash_helper/ui/tokens.py` is the single source of every colour and size.
+
+## 1. Gap assessment (what U2 was, what Indigo Studio needs)
+
+| Area | U2 (Fluent Mist + Graphite Console) | Indigo Studio | Verdict |
+|---|---|---|---|
+| Accent | Azure `#1B5FD6` / `#5EA3FF` | Indigo `#4F46E3` / `#928FFF` | replace |
+| Neutrals | Cool blue-grey | Indigo-tinted: `#F3F4FA` page, `#FFFFFF` rail and cards; dark `#0F1018` page, `#13141E` rail, `#1A1C29` cards | replace |
+| Navigation | A tab bar over a heavy single-file panel | Left sidebar (224 px, collapses to 56 px icon rail), grouped, brand at the top, status card at the foot | replace |
+| Page structure | Flat panels on the window | Breadcrumb + 25 px title + subtitle, content as bordered cards on the page colour | replace |
+| Depth | None (flat, 1 px lines) | Cards: 14 px radius, hairline border, a faint two-layer shadow | replace |
+| Tables | 28 px rows, status dots, coloured edge bars on problem rows | 38 px rows inside a card, tinted rounded status chips with icons, accent bar on the selected row only | replace |
+| Status colours | Inaccessible was violet (clashes with indigo) | Inaccessible is teal; changed red, missing amber, unfinished slate-blue, matched and never-verified neutral | replace |
+| Buttons and inputs | 6 px radius, 30 px | 8 px radius, 34 px, soft 1 px border, primary filled indigo | refine |
+| Typography | Segoe UI everywhere | Segoe UI Variable Text for the UI; Segoe UI Variable Display, semibold, for page titles and card headings | refine |
+| Icons | Lucide, recoloured from tokens | Lucide (the reference uses a line set of the same weight) | keep |
+| Token system, theme engine, live switching, high contrast, status semantics, icons, delegates, time formatting, capture script, tests | — | — | **keep** and re-skin |
+
+Deliberate departures from the reference, for accessibility and fidelity to the product:
+
+* **Muted text** is slightly darker (light) or lighter (dark) than the mockup's `#727690` / `#7F829B`, which measured 3.5–4.5:1 on some
+  surfaces. Every text colour reaches 4.5:1 on every surface it sits on.
+* **Input borders** use a stronger line than the mockup's `#CDD0E2` (about 1.5:1). A control that is not identified by a visible label
+  (a search box, a combo box) must have a 3:1 boundary. Buttons keep the soft border because their label identifies them.
+* **Active navigation item** has an indigo-tinted background as well as the accent bar: the mockup's light rail and its active item
+  are both white, which leaves only a 3 px bar and bold text to say where you are.
+* **No fabricated features.** The mockup's dashboard, backup status and "last backup" text are not shown: they describe functions
+  the application does not have. The sidebar foot reports only what is true (database ready, number of registered files).
+* **Page titles use Segoe UI Variable Display**, not Figtree (the mockup's web font). Figtree would have to be bundled as a font
+  file; that is a dependency decision for the project owner.
+
+## 2. Palettes
+
+Light — page `#F3F4FA`, rail/card `#FFFFFF`, card-subtle `#F7F8FC`, hover `#F1F2FA`, selected `#E8E6FD`, hairline `#E3E5F0`,
+soft border `#CDD0E2`, control border (3:1) `#8A8FA8`, text `#1A1B2E` / `#51546D` / muted `#5F6380`, accent `#4F46E3`
+(hover `#4038C9`, pressed `#322BA8`), accent tint `#ECEAFD`, on-accent `#FFFFFF`.
+
+Dark — page `#0F1018`, rail `#13141E`, card `#1A1C29`, card-subtle `#212434`, hover `#222537`, selected `#2A2B5C`, hairline
+`#2B2E42`, soft border `#3C4058`, control border `#6F7391`, text `#ECEDF6` / `#A9ACC3` / muted `#9296AF`, accent `#928FFF`
+(hover `#ABA9FF`, pressed `#7B77F0`), accent tint `#262657`, on-accent `#0E0D2A`. Dark is its own design (deeper page, lifted cards,
+lighter and less saturated accent and statuses), not an inversion.
+
+Status (text, tint on light → dark): Changed `#BE2530`/`#FCE8EA` → `#FF8C95`/`#3D1F27`; Missing `#8F5E0A`/`#FFF1D4` →
+`#F4C568`/`#392E16`; Inaccessible `#0B6B87`/`#DDF1F7` → `#70D0EA`/`#153440`; Matched `#51546D`/`#EDEFF6` → `#A9ACC3`/`#252839`;
+Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Attempt not finished `#4A5CA6`/`#E7EBFA` →
+`#9EB1F2`/`#232B4B`; Warning like Missing. **There is no green.** A stored MATCH is history, so it is neutral.
+
+## 3. Structure and navigation
+
+* Left rail: brand mark and name, a LIBRARY group (Registered files, Folder discovery, Verification history), and a foot card with
+  the database state. 224 px wide; below 980 px of window width it becomes a 56 px icon rail (labels move to tooltips).
+* The page area: breadcrumb (`Library`), the page title (25 px, semibold, Display face), a one-line subtitle, and the page's actions
+  at the right. Content sits in cards on the page colour; one card per job (single-file check, the list, the selection bar).
+* Operation feedback (status line and progress) is a card of its own below the content: title, bar, current item, Cancel.
+
+## 4. Controls
+
+| Element | Specification |
+|---|---|
+| Button | 34 px high, 8 px radius, 1 px soft border, surface fill; hover tint, pressed selected tint; disabled 45 % ink |
+| Primary button | Indigo fill, on-accent text, semibold; at most one or two per page |
+| Ghost button | Transparent, secondary text; hover tint |
+| Input / combo | 34 px, 8 px radius, 1 px control border, 2 px accent border on focus |
+| Tabs | Not used for page navigation; the sidebar is |
+| Selection bar | Accent-tint fill with a 1 px accent border, 10 px radius; holds the counts and bulk actions |
+| Info bar | Card surface with an indigo info icon (neutral/info); tinted for warning and error |
+| Empty state | A 44 px circular accent-tint badge with an icon, a title, one sentence |
+| Progress | 6 px bar, accent fill on a hairline track; text lives beside it, never inside |
+| Focus | Keyboard focus is always visible: 2 px accent border on controls, ring on the current cell |
+
+## 5. Tables
+
+38 px rows, a 30 px header (11.5 px semibold muted text, hairline underline), all inside a card. Hover tints the whole row;
+selection tints it with `selected` and puts a 3 px accent bar on its left edge. Status cells show a **chip**: a rounded
+rectangle (8 px) in the status tint, a Lucide icon and the status word in the status colour, followed by the rest of the sentence
+in muted text. The icon shape and the word are the cues besides colour: Changed (warning triangle), Missing (file with
+question mark), Inaccessible (lock), Matched (circle-check, neutral), Never verified (dashed circle), No baseline
+(slashed circle), Attempt not finished (clock), Warning (circle-x). Numbers and hashes are monospaced.
+
+## 6. Icons, radius, spacing, depth
+
+Lucide 1.73.0, 1.75 px stroke, 16 px in controls and chips, 18 px in navigation. Radii: 8 (controls, chips), 10 (bars, nav
+items), 14 (cards). Spacing on a 4 px grid; page margin 24 px, card padding 16–18 px, gap between cards 16 px. Depth is a
+hairline border plus a faint two-layer shadow painted by the card (it is not a graphics effect, so large tables stay fast).
+
+## 7. States
+
+Hover: row/nav/button tint. Pressed: selected tint (accent-pressed on primary). Disabled: muted ink, no hover. Selected: tint plus
+accent bar. Focus: always visible, never colour-only on its own surface. Busy: controls disabled, progress card shown.
+
+## 8. Compact windows
+
+Below 980 px the rail collapses to icons, the single-file card drops to a two-column grid that wraps, and tables scroll
+horizontally rather than squeezing columns below a readable width. Cards keep their 16 px gaps. Layout reorganisation of the
+single-file workbench into a details panel is a separate slice (U3).
+
+## 9. Themes
+
+System follows Windows live; Light and Dark are session choices (View → Theme). Windows high contrast bypasses all of this and
+uses the system's colours.

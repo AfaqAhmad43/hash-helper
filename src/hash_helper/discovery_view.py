@@ -93,6 +93,10 @@ class DiscoveredFileTable(QTableWidget):
         header = self.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(_PATH, QHeaderView.ResizeMode.Stretch)
+        # A very long file name must not push the other columns off screen: the name keeps a bounded, user-adjustable width.
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.resizeSection(0, self.fontMetrics().averageCharWidth() * 34)
+        header.setMinimumSectionSize(self.fontMetrics().averageCharWidth() * 12)
         # One entry per row: a DiscoveredFile for a found file, None for a skipped entry.
         self._rows: list[DiscoveredFile | None] = []
         self._path_keys: list[str] = []

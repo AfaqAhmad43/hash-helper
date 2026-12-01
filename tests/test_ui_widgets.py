@@ -19,6 +19,9 @@ from hash_helper.ui.theme import ThemeMode
 from hash_helper.ui.widgets import EmptyState, InfoBar, repolish
 from ui_support import app, manager, system  # noqa: F401
 
+RH = tk.ROW_HEIGHT
+MID = RH // 2
+
 
 # -- InfoBar / EmptyState ---------------------------------------------------------------------------------------------------------
 
@@ -75,7 +78,7 @@ def test_repolish_applies_a_property_set_after_the_widget_was_styled(app, manage
 
 
 def make_table(rows):
-    """A bare table: no header, no frame, 28 px rows, columns 120 / 150 / 100 px. ``rows``: (name, status key, problem key)."""
+    """A bare table: no header, no frame, ROW_HEIGHT rows, columns 120 / 150 / 100 px. ``rows``: (name, status key, problem key)."""
     table = QTableWidget(len(rows), 3)
     table.horizontalHeader().hide()
     table.verticalHeader().hide()
@@ -93,7 +96,7 @@ def make_table(rows):
         table.setItem(r, 2, QTableWidgetItem("12.0 MiB"))
     for c, w in enumerate((120, 150, 100)):
         table.setColumnWidth(c, w)
-    table.resize(370, 28 * len(rows))
+    table.resize(370, RH * len(rows))
     table.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
     table.show()
     QApplication.processEvents()
@@ -109,14 +112,13 @@ ROWS = [("changed.flac", tk.CHANGED, tk.CHANGED), ("matched.flac", tk.MATCHED, N
 
 
 @pytest.mark.parametrize("mode", [ThemeMode.LIGHT, ThemeMode.DARK], ids=["light", "dark"])
-def test_a_row_that_needs_attention_has_an_edge_bar_in_its_status_colour(app, manager, mode):
+def test_a_row_that_needs_attention_is_marked_by_its_chip_not_by_an_edge_bar(app, manager, mode):
     manager.set_mode(mode)
     t = manager.tokens
     table = make_table(ROWS)
-    assert pixel(table, 1, 14) == t.status[tk.CHANGED].fg.lower()  # row 0
-    assert pixel(table, 1, 28 * 2 + 14) == t.status[tk.MISSING].fg.lower()  # row 2
-    assert pixel(table, 1, 28 + 14) == t.surface.lower()  # a matched row has no bar
-    assert pixel(table, 1, 28 * 3 + 14) == t.surface.lower()
+    for row in range(len(ROWS)):
+        assert pixel(table, 1, RH * row + MID) == t.surface.lower(), row  # no coloured bar at the left edge of any row
+    assert table.model().index(0, 0).data(ROW_PROBLEM_ROLE) == tk.CHANGED  # the models still say which rows need attention
 
 
 @pytest.mark.parametrize("mode", [ThemeMode.LIGHT, ThemeMode.DARK], ids=["light", "dark"])
@@ -126,35 +128,46 @@ def test_a_selected_row_has_the_selection_tint_and_an_accent_bar(app, manager, m
     table = make_table(ROWS)
     table.selectRow(1)
     QApplication.processEvents()
-    assert pixel(table, 1, 28 + 14) == t.accent.lower()
-    assert pixel(table, 115, 28 + 14) == t.selected.lower()
-    assert pixel(table, 115, 14) == t.surface.lower()  # the other rows are untouched
+    assert pixel(table, 1, RH + MID) == t.accent.lower()
+    assert pixel(table, 115, RH + MID) == t.selected.lower()
+    assert pixel(table, 115, MID) == t.surface.lower()  # the other rows are untouched
 
 
 def test_the_whole_row_is_tinted_on_hover_not_only_one_cell(app, manager):
     t = manager.tokens
     table = make_table(ROWS)
     viewport = table.viewport()
-    pos = QPointF(60, 28 * 3 + 14)
+    pos = QPointF(60, RH * 3 + MID)
     QApplication.sendEvent(viewport, QHoverEvent(QEvent.Type.HoverMove, pos, viewport.mapToGlobal(pos), QPointF(0, 0)))
     QApplication.processEvents()
     assert table.property("hoverRow") == 3
-    assert pixel(table, 110, 28 * 3 + 14) == t.hover.lower() and pixel(table, 360, 28 * 3 + 14) == t.hover.lower()  # first and last column
+    assert pixel(table, 110, RH * 3 + MID) == t.hover.lower() and pixel(table, 360, RH * 3 + MID) == t.hover.lower()  # first and last column
     QApplication.sendEvent(viewport, QEvent(QEvent.Type.HoverLeave))
     QApplication.processEvents()
-    assert table.property("hoverRow") == -1 and pixel(table, 110, 28 * 3 + 14) == t.surface.lower()
+    assert table.property("hoverRow") == -1 and pixel(table, 110, RH * 3 + MID) == t.surface.lower()
 
 
-def test_the_dot_of_a_status_cell_is_solid_outlined_or_dashed_by_status(app, manager):
+@pytest.mark.parametrize("mode", [ThemeMode.LIGHT, ThemeMode.DARK], ids=["light", "dark"])
+def test_a_status_cell_is_a_chip_in_the_status_tint_with_its_icon(app, manager, mode):
+    manager.set_mode(mode)
     t = manager.tokens
     table = make_table(ROWS)
-    cx, cy = 120 + 10 + 4, 14  # the centre of the dot, in the status column
-    assert pixel(table, cx, cy) == t.status[tk.CHANGED].fg.lower()  # solid
-    assert pixel(table, cx, 28 + cy) == t.surface.lower()  # an outlined (matched) dot is hollow
-    assert pixel(table, cx, 28 * 3 + cy) == t.surface.lower()  # so is the dashed never-verified dot
-    ring = [pixel(table, cx + dx, 28 + cy + dy) for dx in range(-4, 5) for dy in range(-4, 5)]
-    assert any(c != t.surface.lower() for c in ring)  # but the outline is there
-    assert pixel(table, 120 + 4, 28 * 4 + cy) == t.surface.lower()  # a cell without a status key has no dot
+    for row, key in enumerate((tk.CHANGED, tk.MATCHED, tk.MISSING, tk.NEVER)):
+        chip_left = 120 + 12  # the column's left edge plus the cell padding
+        assert pixel(table, chip_left + 2, RH * row + MID) == t.status[key].tint.lower(), key  # the chip's own fill
+        icon_box = {pixel(table, chip_left + 7 + dx, RH * row + MID + dy) for dx in range(14) for dy in range(-5, 6)}
+        assert len(icon_box) > 1 and t.status[key].tint.lower() in icon_box, key  # an icon is drawn on it
+    assert pixel(table, 120 + 4, RH * 4 + MID) == t.surface.lower()  # a cell without a status key has no chip
+    assert pixel(table, 120 + 12 + 2, RH * 4 + MID) == t.surface.lower()
+
+
+def test_a_status_sentence_splits_into_the_chip_word_and_the_rest():
+    from hash_helper.ui.delegates import split_status_text
+
+    assert split_status_text("MATCH, recorded 2026-12-01 08:51:13 UTC") == ("MATCH", "recorded 2026-12-01 08:51:13 UTC")
+    assert split_status_text("No completion recorded (started 2026-12-01)") == ("No completion recorded", "(started 2026-12-01)")
+    assert split_status_text("No baseline") == ("No baseline", "")
+    assert split_status_text("Cancelled, no result (started 2026-12-01)") == ("Cancelled", "no result (started 2026-12-01)")
 
 
 def test_the_delegate_keeps_a_status_cell_wide_enough_for_its_dot_and_text(app, manager):
@@ -186,7 +199,7 @@ def test_a_disabled_table_draws_in_the_disabled_colour_and_no_hover(app, manager
     table.setProperty("hoverRow", 1)
     table.viewport().update()
     QApplication.processEvents()
-    assert pixel(table, 110, 28 + 14) == t.surface.lower()  # a disabled table does not react to the pointer
+    assert pixel(table, 110, RH + MID) == t.surface.lower()  # a disabled table does not react to the pointer
 
 
 def test_the_delegate_is_a_plain_styled_delegate_so_tooltips_still_work(app):

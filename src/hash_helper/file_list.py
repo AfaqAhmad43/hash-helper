@@ -248,6 +248,9 @@ class RegisteredFilesModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802 (Qt naming)
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
             return HEADERS[section]
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.TextAlignmentRole:
+            right = section == SIZE  # sizes are right-aligned, so their header is too
+            return int((Qt.AlignmentFlag.AlignRight if right else Qt.AlignmentFlag.AlignLeft) | Qt.AlignmentFlag.AlignVCenter)
         return None
 
     def flags(self, index):
@@ -496,7 +499,7 @@ class RegisteredFileTable(QTableView):
         # column from its contents (that cost grows with the square of the row count when rows are reloaded).
         # The path takes whatever space is left.
         char = self.fontMetrics().averageCharWidth()
-        for column, chars in ((NAME, 24), (SIZE, 12), (REGISTERED, 24), (ATTEMPT, 32), (DEFINITIVE, 36)):
+        for column, chars in ((NAME, 24), (SIZE, 10), (REGISTERED, 25), (ATTEMPT, 31), (DEFINITIVE, 33)):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             header.resizeSection(column, chars * char)
         header.setSectionResizeMode(PATH, QHeaderView.ResizeMode.Stretch)
@@ -509,12 +512,15 @@ class RegisteredFileTable(QTableView):
         # own that is always empty and answers at once.
         header.setSelectionModel(QItemSelectionModel(self._model, header))
         self._remembered: list[int] = []
-        theme.notifier.changed.connect(lambda *_: self.viewport().update())
+        theme.notifier.changed.connect(self._on_theme_changed)  # a bound method: Qt disconnects it with the widget
         self._model.modelAboutToBeReset.connect(self._remember_selection)
         self._model.modelReset.connect(self._restore_selection)
         self.selectionModel().selectionChanged.connect(lambda *_: self.itemSelectionChanged.emit())
 
     # -- data ----------------------------------------------------------------
+
+    def _on_theme_changed(self, *_args) -> None:
+        self.viewport().update()
 
     def load(self, records: list[RegisteredFile], history=_NO_ATTEMPTS) -> None:
         """Replace the rows, keeping the selection.

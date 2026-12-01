@@ -89,7 +89,7 @@ def test_the_style_sheet_has_no_unresolved_placeholders_and_no_green():
         sheet = build_qss(t)
         assert "@" not in sheet
         assert t.accent in sheet and t.border_control in sheet and t.hairline in sheet
-        assert 'QPushButton[role="primary"]' in sheet and "QTabBar::tab:selected" in sheet
+        assert 'QPushButton[role="primary"]' in sheet and 'QPushButton[nav="true"]:checked' in sheet and "#Rail" in sheet
 
 
 def test_disabled_text_is_dimmer_than_normal_text(app):

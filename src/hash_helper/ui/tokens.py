@@ -6,7 +6,7 @@ separately: the dark one is not an inversion of the light one.
 
 Semantic status colours mean the same thing on every screen and in both themes, and they are
 independent of the brand accent. There is deliberately no green: a stored MATCH is history, so it is
-drawn neutral and outlined, never as reassurance.
+drawn neutral, never as reassurance.
 
 Contrast (checked by tests): text and status text reach 4.5:1 on the surface they sit on; the accent,
 the focus ring and control borders reach 3:1. ``border_control`` is separate from the decorative
@@ -19,11 +19,16 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 # -- geometry (logical pixels; Qt scales them with the display) ---------------------------------------------------------------
-ROW_HEIGHT = 28
-CONTROL_HEIGHT = 32
-RADIUS_SM = 6
-RADIUS_MD = 8
+ROW_HEIGHT = 38
+HEADER_HEIGHT = 30
+CONTROL_HEIGHT = 34
+RADIUS_SM = 8  # controls and chips
+RADIUS_MD = 10  # bars and navigation items
+RADIUS_LG = 14  # cards
 SPACE = 4
+RAIL_WIDTH = 224
+RAIL_COMPACT_WIDTH = 56
+RAIL_COLLAPSE_BELOW = 980  # window width under which the navigation shows icons only
 
 # Status keys, shared by the table delegates, the icons and the tests.
 CHANGED, MISSING, INACCESSIBLE, MATCHED = "changed", "missing", "inaccessible", "matched"
@@ -47,10 +52,12 @@ class Tokens:
     window: str
     surface: str
     surface_subtle: str
+    rail: str
     hover: str
     selected: str
     hairline: str
-    border_control: str
+    border_strong: str  # a button's soft edge (its label identifies it)
+    border_control: str  # an input's edge: 3:1
     text: str
     text_secondary: str
     text_muted: str
@@ -62,6 +69,7 @@ class Tokens:
     accent_tint: str
     scroll_handle: str
     scroll_handle_hover: str
+    shadow: str  # the card shadow, #AARRGGBB
     status: "MappingProxyType[str, StatusStyle]" = field(default_factory=dict)
 
     @property
@@ -75,69 +83,75 @@ def _status(rows: dict[str, tuple[str, str, str, str, str]]) -> "MappingProxyTyp
 
 LIGHT = Tokens(
     name="light",
-    window="#ECEFF4",
+    window="#F3F4FA",
     surface="#FFFFFF",
-    surface_subtle="#F5F7FA",
-    hover="#EEF2F8",
-    selected="#DDE9FB",
-    hairline="#E0E5EC",
-    border_control="#8892A1",
-    text="#17202B",
-    text_secondary="#4A5767",
-    text_muted="#5F6B7B",
-    disabled_text="#9AA4B2",
-    accent="#1B5FD6",
-    accent_hover="#1550B8",
-    accent_pressed="#0F3F96",
+    surface_subtle="#F7F8FC",
+    rail="#FFFFFF",
+    hover="#F1F2FA",
+    selected="#E8E6FD",
+    hairline="#E3E5F0",
+    border_strong="#CDD0E2",
+    border_control="#8A8FA8",
+    text="#1A1B2E",
+    text_secondary="#51546D",
+    text_muted="#5F6380",
+    disabled_text="#A0A3B8",
+    accent="#4F46E3",
+    accent_hover="#4038C9",
+    accent_pressed="#322BA8",
     accent_text="#FFFFFF",
-    accent_tint="#E2ECFC",
-    scroll_handle="#C3CBD6",
-    scroll_handle_hover="#A4AEBB",
+    accent_tint="#ECEAFD",
+    scroll_handle="#CBCEE0",
+    scroll_handle_hover="#A9ADC6",
+    shadow="#121A1B2E",
     status=_status(
         {
             #            label,                  fg,        tint,      icon,                          shape
-            CHANGED: ("Changed", "#B42318", "#FCE8E6", "triangle-exclamation-point", "solid"),
-            MISSING: ("Missing", "#87570A", "#FFF0CC", "file-question-mark", "solid"),
-            INACCESSIBLE: ("Inaccessible", "#6A3BA3", "#EEE6FA", "lock", "solid"),
-            MATCHED: ("Matched", "#4A5767", "#EDF0F5", "circle-check", "outline"),
-            NEVER: ("Never verified", "#5E6A79", "#EDF0F4", "circle-dashed", "dashed"),
-            NO_BASELINE: ("No baseline", "#5E6A79", "#EDF0F4", "circle-slash", "dashed"),
-            UNFINISHED: ("Attempt not finished", "#2D5A94", "#E3EDFA", "clock", "solid"),
-            WARNING: ("Warning", "#87570A", "#FFF4D6", "circle-x", "solid"),
+            CHANGED: ("Changed", "#BE2530", "#FCE8EA", "triangle-exclamation-point", "solid"),
+            MISSING: ("Missing", "#8F5E0A", "#FFF1D4", "file-question-mark", "solid"),
+            INACCESSIBLE: ("Inaccessible", "#0B6B87", "#DDF1F7", "lock", "solid"),
+            MATCHED: ("Matched", "#51546D", "#EDEFF6", "circle-check", "outline"),
+            NEVER: ("Never verified", "#5C6079", "#EDEFF6", "circle-dashed", "dashed"),
+            NO_BASELINE: ("No baseline", "#5C6079", "#EDEFF6", "circle-slash", "dashed"),
+            UNFINISHED: ("Attempt not finished", "#4A5CA6", "#E7EBFA", "clock", "solid"),
+            WARNING: ("Warning", "#8F5E0A", "#FFF1D4", "circle-x", "solid"),
         }
     ),
 )
 
 DARK = Tokens(
     name="dark",
-    window="#12161C",
-    surface="#1B2028",
-    surface_subtle="#212731",
-    hover="#232A34",
-    selected="#203A60",
-    hairline="#2A323D",
-    border_control="#6B7889",
-    text="#E8EDF3",
-    text_secondary="#AAB5C3",
-    text_muted="#8794A4",
-    disabled_text="#5B6677",
-    accent="#5EA3FF",
-    accent_hover="#7DB5FF",
-    accent_pressed="#4A8DE8",
-    accent_text="#071426",
-    accent_tint="#1B3355",
-    scroll_handle="#3A4452",
-    scroll_handle_hover="#505C6D",
+    window="#0F1018",
+    surface="#1A1C29",
+    surface_subtle="#212434",
+    rail="#13141E",
+    hover="#222537",
+    selected="#2A2B5C",
+    hairline="#2B2E42",
+    border_strong="#3C4058",
+    border_control="#6F7391",
+    text="#ECEDF6",
+    text_secondary="#A9ACC3",
+    text_muted="#9296AF",
+    disabled_text="#5D6078",
+    accent="#928FFF",
+    accent_hover="#ABA9FF",
+    accent_pressed="#7B77F0",
+    accent_text="#0E0D2A",
+    accent_tint="#262657",
+    scroll_handle="#3A3E56",
+    scroll_handle_hover="#51567A",
+    shadow="#59000000",
     status=_status(
         {
-            CHANGED: ("Changed", "#FF8F86", "#3C1F22", "triangle-exclamation-point", "solid"),
-            MISSING: ("Missing", "#F2C34F", "#3A3015", "file-question-mark", "solid"),
-            INACCESSIBLE: ("Inaccessible", "#C6A9F6", "#2D2444", "lock", "solid"),
-            MATCHED: ("Matched", "#AAB5C3", "#242B36", "circle-check", "outline"),
-            NEVER: ("Never verified", "#98A4B4", "#242B36", "circle-dashed", "dashed"),
-            NO_BASELINE: ("No baseline", "#98A4B4", "#242B36", "circle-slash", "dashed"),
-            UNFINISHED: ("Attempt not finished", "#8FBBF2", "#1F3149", "clock", "solid"),
-            WARNING: ("Warning", "#F2C34F", "#3A3015", "circle-x", "solid"),
+            CHANGED: ("Changed", "#FF8C95", "#3D1F27", "triangle-exclamation-point", "solid"),
+            MISSING: ("Missing", "#F4C568", "#392E16", "file-question-mark", "solid"),
+            INACCESSIBLE: ("Inaccessible", "#70D0EA", "#153440", "lock", "solid"),
+            MATCHED: ("Matched", "#A9ACC3", "#252839", "circle-check", "outline"),
+            NEVER: ("Never verified", "#9A9DB5", "#252839", "circle-dashed", "dashed"),
+            NO_BASELINE: ("No baseline", "#9A9DB5", "#252839", "circle-slash", "dashed"),
+            UNFINISHED: ("Attempt not finished", "#9EB1F2", "#232B4B", "clock", "solid"),
+            WARNING: ("Warning", "#F4C568", "#392E16", "circle-x", "solid"),
         }
     ),
 )

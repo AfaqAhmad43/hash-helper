@@ -198,7 +198,7 @@ def test_at_most_one_button_per_tab_is_primary(window):
 def test_the_action_buttons_have_icons_that_are_muted_when_disabled(window):
     for button in (window._select_button, window._discover_button, window._list_verify_all_button, window._list_refresh_button):
         assert not button.icon().isNull(), button.text()
-    assert not window._tabs.tabIcon(0).isNull() and not window._tabs.tabIcon(1).isNull() and not window._tabs.tabIcon(2).isNull()
+    assert all(not window._rail.button(i).icon().isNull() for i in range(window._rail.count()))
 
 
 def _ink(button):

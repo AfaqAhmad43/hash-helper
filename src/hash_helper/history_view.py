@@ -32,7 +32,7 @@ from .file_list import HISTORICAL_TOOLTIP, format_utc
 from .ui import status as ui_status
 from .ui import tokens as tk
 from .ui.delegates import MONO, MUTED, ROW_PROBLEM_ROLE, STATUS, STATUS_KEY_ROLE, install_table_style
-from .ui.widgets import EmptyState, InfoBar
+from .ui.widgets import Card, EmptyState, InfoBar
 from .storage import (
     ATTEMPT_ABORTED,
     ATTEMPT_CANCELLED,
@@ -263,8 +263,10 @@ class VerificationHistoryView(QGroupBox):
         # A long path must not push the recorded outcome off screen: it keeps a bounded width (elided in the middle,
         # the full path is in the tooltip/selection) that the user can change; the other columns fit their contents.
         path_header = self._detail_table.horizontalHeader()
-        path_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        path_header.resizeSection(1, self._detail_table.fontMetrics().averageCharWidth() * 40)
+        char = self._detail_table.fontMetrics().averageCharWidth()
+        for column, chars in ((0, 30), (1, 34)):
+            path_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+            path_header.resizeSection(column, char * chars)
         self._detail_table.setMinimumHeight(110)
         self._refresh_button = QPushButton("Refresh History")
         self._refresh_button.setToolTip("Reads the history again. It never changes anything.")
@@ -276,18 +278,24 @@ class VerificationHistoryView(QGroupBox):
         buttons.addWidget(self._older_button)
         buttons.addStretch(1)
 
-        lower = QWidget()
-        lower_layout = QVBoxLayout(lower)
-        lower_layout.setContentsMargins(0, 0, 0, 0)
-        lower_layout.addWidget(self._summary)
-        lower_layout.addWidget(self._detail_table, 1)
+        runs_card = Card(padding=(0, 0, 0, 6))
+        runs_card.body.setSpacing(0)
+        runs_card.body.addWidget(self._runs_table)
+        lower = Card(padding=(0, 0, 0, 6))
+        lower.body.setSpacing(0)
+        self._summary.setContentsMargins(16, 10, 16, 8)
+        lower.body.addWidget(self._summary)
+        lower.body.addWidget(self._detail_table, 1)
         self._splitter = QSplitter(Qt.Orientation.Vertical)
-        self._splitter.addWidget(self._runs_table)
+        self._splitter.setChildrenCollapsible(False)
+        self._splitter.addWidget(runs_card)
         self._splitter.addWidget(lower)
         self._splitter.setStretchFactor(0, 1)
         self._splitter.setStretchFactor(1, 2)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
         layout.addWidget(self._banner)
         layout.addWidget(self._placeholder)
         layout.addWidget(self._splitter, 1)

@@ -1,30 +1,36 @@
-"""The compact table treatment (Graphite Console): flat rows, a status dot, a thin edge bar on rows that need attention.
+"""The Indigo Studio table treatment: airy rows, hairline separators, tinted status chips.
 
 One delegate paints every cell of the three tables, from the tokens (so it follows the theme):
 
-* a hover tint and a selection tint, with a 3 px bar at the left edge: the accent for a selected row, otherwise
-  the status colour of a Changed / Missing / Inaccessible row (never colour alone: the cell also has a labelled dot);
-* a status cell is a dot and its text; the dot's *shape* is a second cue (outlined for Matched, dashed for never-verified
-  and no-baseline files), and nothing is ever drawn green;
+* a hover tint and a selection tint over the whole row, with a 3 px accent bar at the left edge of a selected row;
+* a status cell is a **chip**: a rounded rectangle in the status tint holding the status icon and its word, then the rest
+  of the sentence in muted text. The icon's shape and the word are the cues besides colour, and nothing is ever green;
 * sizes, counts and hashes are monospaced and right-aligned where the column asks for it;
 * a 2 px accent ring marks the keyboard-focused cell.
+
+A row's ``ROW_PROBLEM_ROLE`` (Changed / Missing / Inaccessible) is still reported by the models, but this style does not draw
+an edge bar for it: the chip already says so, in words and an icon.
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
-from . import theme
+from . import icons, theme
 from . import tokens as tk
 
 STATUS_KEY_ROLE = Qt.ItemDataRole.UserRole + 1  # the status key drawn as a dot in front of a cell's text
 ROW_PROBLEM_ROLE = Qt.ItemDataRole.UserRole + 2  # the status key of a row that needs attention (edge bar), on column 0
 
 TEXT, MUTED, MONO, MONO_RIGHT, STATUS = "text", "muted", "mono", "mono_right", "status"
-_PAD = 10
-_DOT = 8
+_PAD = 12
+_CHIP_H = 24
+_CHIP_ICON = 14
+_CHIP_PAD_L = 7
+_CHIP_PAD_R = 9
+_CHIP_GAP = 5
 
 
 class _HoverTracker(QObject):
@@ -59,6 +65,14 @@ def install_table_style(view, columns: dict[int, str]) -> "TableDelegate":
     view.setProperty("hoverRow", -1)
     view.viewport().installEventFilter(_HoverTracker(view))
     view.verticalHeader().setDefaultSectionSize(tk.ROW_HEIGHT)
+    # Headers sit over the text below them: left for text, right for the right-aligned numeric columns.
+    header = view.horizontalHeader()
+    header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    model = view.model()
+    for column, kind in columns.items():
+        if kind == MONO_RIGHT and model is not None:
+            model.setHeaderData(column, Qt.Orientation.Horizontal,
+                                int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), Qt.ItemDataRole.TextAlignmentRole)
     return delegate
 
 
@@ -81,9 +95,17 @@ class TableDelegate(QStyledItemDelegate):
         font = QFont(font) if isinstance(font, QFont) else QFont(option.font)
         if kind in (MONO, MONO_RIGHT):
             font = self._mono_font(font)
-        width = QFontMetrics(font).horizontalAdvance("" if text is None else str(text)) + 2 * _PAD + 2
+        text = "" if text is None else str(text)
         if kind == STATUS and index.data(STATUS_KEY_ROLE):
-            width += _DOT + 8
+            label, detail = split_status_text(text)
+            bold = QFont(font)
+            bold.setWeight(QFont.Weight.DemiBold)
+            width = QFontMetrics(bold).horizontalAdvance(label) + _CHIP_PAD_L + _CHIP_ICON + _CHIP_GAP + _CHIP_PAD_R
+            if detail:
+                width += 8 + QFontMetrics(font).horizontalAdvance(detail)
+            width += 2 * _PAD + 2
+        else:
+            width = QFontMetrics(font).horizontalAdvance(text) + 2 * _PAD + 2
         if index.column() == 0:
             width += 3
         return QSize(width, tk.ROW_HEIGHT)
@@ -111,8 +133,8 @@ class TableDelegate(QStyledItemDelegate):
             painter.fillRect(rect, QColor(t.hover))
         painter.setPen(QPen(QColor(t.hairline), 1))
         painter.drawLine(rect.bottomLeft(), rect.bottomRight())
-        if index.column() == 0:
-            self._edge_bar(painter, rect, t, selected, index.data(ROW_PROBLEM_ROLE))
+        if selected and index.column() == 0:
+            painter.fillRect(QRect(rect.left(), rect.top(), 3, rect.height()), QColor(t.accent))
 
         text = index.data(Qt.ItemDataRole.DisplayRole)
         text = "" if text is None else str(text)
@@ -121,11 +143,16 @@ class TableDelegate(QStyledItemDelegate):
         colour = QColor(t.text if kind not in (MUTED,) else t.text_secondary) if enabled else QColor(t.disabled_text)
         left = rect.left() + _PAD + (3 if index.column() == 0 else 0)
         right = rect.right() - _PAD
-        if kind == STATUS:
-            key = index.data(STATUS_KEY_ROLE)
-            if key in t.status:
-                self._dot(painter, QRectF(left, rect.center().y() - _DOT / 2 + 0.5, _DOT, _DOT), t.status[key], enabled, t)
-                left += _DOT + 8
+        align = Qt.AlignmentFlag.AlignVCenter | (
+            Qt.AlignmentFlag.AlignRight if kind == MONO_RIGHT else Qt.AlignmentFlag.AlignLeft
+        )
+        key = index.data(STATUS_KEY_ROLE) if kind == STATUS else None
+        if key in t.status:
+            label, detail = split_status_text(text)
+            left = self._chip(painter, QRect(left, rect.top(), max(0, right - left), rect.height()), label, key, enabled, font, t)
+            text = detail
+            colour = QColor(t.text_muted if enabled else t.disabled_text)
+            left += 8
         if kind in (MONO, MONO_RIGHT):
             font = self._mono_font(font)
         painter.setFont(font)
@@ -134,9 +161,6 @@ class TableDelegate(QStyledItemDelegate):
         # A status cell keeps the start of its sentence (the outcome) and gives up the end; other text is cut in the middle.
         mode = Qt.TextElideMode.ElideRight if kind == STATUS else option.textElideMode
         elided = painter.fontMetrics().elidedText(text, mode, text_rect.width())
-        align = Qt.AlignmentFlag.AlignVCenter | (
-            Qt.AlignmentFlag.AlignRight if kind == MONO_RIGHT else Qt.AlignmentFlag.AlignLeft
-        )
         painter.drawText(text_rect, int(align), elided)
         if option.state & QStyle.StateFlag.State_HasFocus and enabled:
             painter.setPen(QPen(QColor(t.accent), 2))
@@ -145,23 +169,41 @@ class TableDelegate(QStyledItemDelegate):
         painter.restore()
 
     @staticmethod
-    def _edge_bar(painter: QPainter, rect: QRect, t: tk.Tokens, selected: bool, problem) -> None:
-        colour = t.accent if selected else (t.status[problem].fg if problem in t.status else None)
-        if colour:
-            painter.fillRect(QRect(rect.left(), rect.top(), 3, rect.height()), QColor(colour))
+    def _chip(painter: QPainter, area: QRect, label: str, key: str, enabled: bool, font: QFont, t: tk.Tokens) -> int:
+        """Draw the status chip at the left of ``area``; returns the x just after it."""
+        style = t.status[key]
+        chip_font = QFont(font)
+        chip_font.setWeight(QFont.Weight.DemiBold)
+        metrics = QFontMetrics(chip_font)
+        inner = _CHIP_PAD_L + _CHIP_ICON + _CHIP_GAP + _CHIP_PAD_R
+        label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, max(0, area.width() - inner))
+        width = min(area.width(), inner + metrics.horizontalAdvance(label))
+        box = QRectF(area.left(), area.center().y() - _CHIP_H / 2 + 0.5, width, _CHIP_H)
+        fg = QColor(style.fg if enabled else t.disabled_text)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(style.tint if enabled else t.surface_subtle))
+        painter.drawRoundedRect(box, tk.RADIUS_SM, tk.RADIUS_SM)
+        role = f"status:{key}" if enabled else "disabled_text"
+        pixmap = icons.pixmap(style.icon, role, _CHIP_ICON)
+        painter.drawPixmap(QPointF(box.left() + _CHIP_PAD_L, box.center().y() - _CHIP_ICON / 2), pixmap)
+        painter.setFont(chip_font)
+        painter.setPen(fg)
+        text_box = QRectF(box.left() + _CHIP_PAD_L + _CHIP_ICON + _CHIP_GAP, box.top(), width - inner + _CHIP_PAD_R, box.height())
+        painter.drawText(text_box, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), label)
+        return int(box.right())
 
-    @staticmethod
-    def _dot(painter: QPainter, box: QRectF, style: tk.StatusStyle, enabled: bool, t: tk.Tokens) -> None:
-        colour = QColor(style.fg if enabled else t.disabled_text)
-        if style.shape == "solid":
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(colour)
-            painter.drawEllipse(box)
-            return
-        pen = QPen(colour, 1.5)
-        if style.shape == "dashed":
-            pen.setStyle(Qt.PenStyle.CustomDashLine)
-            pen.setDashPattern([1.4, 1.4])
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawEllipse(box.adjusted(0.75, 0.75, -0.75, -0.75))
+
+def split_status_text(text: str) -> tuple[str, str]:
+    """Split a status sentence into the word the chip shows and the rest, which follows it in muted text.
+
+    ``"MATCH, recorded 2026-12-01 08:51:13 UTC"`` -> (``MATCH``, ``recorded 2026-12-01 08:51:13 UTC``);
+    ``"No completion recorded (started …)"`` -> (``No completion recorded``, ``(started …)``); a short status such as
+    ``"No baseline"`` has no rest.
+    """
+    head, comma, rest = text.partition(", ")
+    if comma:
+        return head, rest
+    head, paren, rest = text.partition(" (")
+    if paren:
+        return head, "(" + rest
+    return text, ""

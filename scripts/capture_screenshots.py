@@ -176,7 +176,7 @@ def main() -> None:
     def want(name: str) -> bool:
         return wanted is None or name in wanted
 
-    probe = make_window(store, (1040, 820))
+    probe = make_window(store, (1280, 820))
     probe._list_verify_all_button.click()  # a real Verify All: the history gets a completed run (and INACCESSIBLE, MISSING, CHANGED)
     wait_idle(probe)
     gate.block_on = "03 - Harbor Lights.flac"  # a second run that is cancelled midway
@@ -285,29 +285,29 @@ def main() -> None:
     if want("storage_problem"):
         for mode in modes:
             theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
-            w = make_window(None, (1040, 820), storage_problem="The database is locked by another program.")
-            save(w, "storage_problem", mode, (1040, 820))
+            w = make_window(None, (1280, 820), storage_problem="The database is locked by another program.")
+            save(w, "storage_problem", mode, (1280, 820))
             w.close()
     if want("empty"):
         for mode in modes:
             theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
             empty = Store.open(os.path.join(WORK, "empty.db"))
-            w = make_window(empty, (1040, 820))
+            w = make_window(empty, (1280, 820))
             for index, label in ((0, "registered_empty"), (1, "discovery_empty"), (2, "history_empty")):
                 w._tabs.setCurrentIndex(index)
-                save(w, label, mode, (1040, 820))
+                save(w, label, mode, (1280, 820))
             w.close()
             empty.close()
     if want("theme_switch"):
         theme.set_mode(ThemeMode.LIGHT)
-        w = make_window(store, (1040, 820))
+        w = make_window(store, (1280, 820))
         w._tabs.setCurrentIndex(0)
         w._list.select_ids([store.get_by_path(files["03 - Harbor Lights.flac"]).id])
-        save(w, "theme_switch_1_light", "live", (1040, 820))
+        save(w, "theme_switch_1_light", "live", (1280, 820))
         theme.set_mode(ThemeMode.DARK)  # the same open window, switched while it is showing
-        save(w, "theme_switch_2_dark", "live", (1040, 820))
+        save(w, "theme_switch_2_dark", "live", (1280, 820))
         theme.set_mode(ThemeMode.LIGHT)
-        save(w, "theme_switch_3_back_to_light", "live", (1040, 820))
+        save(w, "theme_switch_3_back_to_light", "live", (1280, 820))
         w.close()
     store.close()
     theme.uninstall()
