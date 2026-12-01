@@ -10,15 +10,30 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import QItemSelection, QItemSelectionModel, QObject, Signal, Slot
-from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem
 
+from . import batch
 from .discovery import FOUND, DiscoveredFile, DiscoveryResult, discover
 from .storage import RegisteredFile, path_key
+from .ui import tokens as tk
+from .ui.delegates import MONO_RIGHT, MUTED, STATUS, STATUS_KEY_ROLE, install_table_style
 
 HEADERS = ("File name", "Full path", "Size", "Outcome", "Accessibility / details", "Registration", "Batch result")
 _NAME, _PATH, _SIZE, _OUTCOME, _DETAILS, _REGISTRATION, _BATCH = range(7)
 NOT_REGISTERED = "Not registered"
+
+# How a batch result is drawn (a dot); a successful registration has no dot, because nothing about it needs attention.
+_BATCH_STATUS = {
+    batch.MISSING: tk.MISSING,
+    batch.INACCESSIBLE: tk.INACCESSIBLE,
+    batch.CHANGED_DURING_HASHING: tk.WARNING,
+    batch.HASHING_FAILED: tk.WARNING,
+    batch.STORAGE_FAILED: tk.WARNING,
+    batch.NOT_ELIGIBLE: tk.WARNING,
+    batch.CANCELLED: tk.UNFINISHED,
+    batch.NOT_PROCESSED: tk.UNFINISHED,
+}
 
 
 def format_bytes(size: int) -> str:
@@ -73,7 +88,7 @@ class DiscoveredFileTable(QTableWidget):
         # not eligible (skipped entries, already-registered files) can be looked at, but
         # are never part of what a registration acts on.
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.setAlternatingRowColors(True)
+        install_table_style(self, {_PATH: MUTED, _SIZE: MONO_RIGHT, _OUTCOME: STATUS, _DETAILS: MUTED, _BATCH: STATUS})
         self.setWordWrap(False)
         header = self.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -121,8 +136,10 @@ class DiscoveredFileTable(QTableWidget):
             if existing and existing == key:
                 self._set_cell(row, _BATCH, outcome)
                 item = self.item(row, _BATCH)
-                if item and detail:
-                    item.setToolTip(detail)
+                if item is not None:
+                    item.setData(STATUS_KEY_ROLE, _BATCH_STATUS.get(outcome))
+                    if detail:
+                        item.setToolTip(detail)
 
     # -- selection ----------------------------------------------------------------
 
@@ -192,7 +209,8 @@ class DiscoveredFileTable(QTableWidget):
         if column == _PATH:
             item.setToolTip(text)
         if skipped:
-            item.setForeground(QBrush(QColor("#b9770e")))
+            if column == _OUTCOME:
+                item.setData(STATUS_KEY_ROLE, tk.WARNING)  # a skipped entry is marked with the warning dot
             font = QFont(item.font())
             font.setItalic(True)
             item.setFont(font)

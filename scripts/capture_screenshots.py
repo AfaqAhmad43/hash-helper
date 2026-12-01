@@ -1,0 +1,317 @@
+"""Capture screenshots of the running Hash-Helper window for visual review (light and dark, several sizes and scales).
+
+SAFETY: everything shown is synthetic. A throw-away library of tiny generated files and a disposable database are
+created in a temporary folder (the real application database is never opened), and only the application's own widgets
+are rendered to images with ``QWidget.grab()``: no screen capture, no other window, no desktop is ever captured. The
+windows are created with ``WA_DontShowOnScreen`` so they can be laid out at any size without appearing on screen. The
+native Windows title bar is not part of a widget grab and is therefore not in the images.
+
+    python scripts/capture_screenshots.py --out <folder outside the repository>
+    python scripts/capture_screenshots.py --out shots --scale 1.5 --sizes 1040x820 --themes dark
+
+Display scaling is simulated for the whole process with Qt's own scale factor (Windows' Settings scaling cannot be changed
+from a script).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+
+def parse() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--out", required=True, help="folder for the PNG files (created if needed)")
+    p.add_argument("--themes", default="light,dark")
+    p.add_argument("--sizes", default="1440x900,1040x820,820x600")
+    p.add_argument("--scale", type=float, default=1.0, help="simulated display scaling, e.g. 1, 1.25, 1.5, 2")
+    p.add_argument("--states", default="all", help="comma list, or 'all'")
+    return p.parse_args()
+
+
+ARGS = parse()
+os.environ["QT_SCALE_FACTOR_ROUNDING_POLICY"] = "PassThrough"
+if ARGS.scale != 1.0:
+    os.environ["QT_SCALE_FACTOR"] = str(ARGS.scale)
+os.environ.pop("QT_QPA_PLATFORM", None)
+WORK = tempfile.mkdtemp(prefix="hh_shots_")
+os.environ["HASH_HELPER_DATA_DIR"] = os.path.join(WORK, "data")
+
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer  # noqa: E402
+from PySide6.QtGui import QHoverEvent  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from hash_helper import main_window  # noqa: E402
+from hash_helper.hashing import HashingCancelled, HashingError, hash_file  # noqa: E402
+from hash_helper.main_window import MainWindow  # noqa: E402
+from hash_helper.storage import END_CANCELLED, Store  # noqa: E402
+from hash_helper.ui.theme import ThemeManager, ThemeMode  # noqa: E402
+
+app = QApplication([])
+theme = ThemeManager(app)
+theme.install()
+OUT = Path(ARGS.out)
+OUT.mkdir(parents=True, exist_ok=True)
+SCALE = ("%g" % ARGS.scale)
+
+
+def pump(ms: int = 0) -> None:
+    end = time.monotonic() + ms / 1000
+    while True:
+        app.processEvents()
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.003)
+
+
+def library() -> tuple[Store, dict[str, Path]]:
+    """A synthetic library: several albums of tiny files, a few without baselines, some that will verify as changed/missing."""
+    store = Store.open(os.path.join(WORK, "data", "hash_helper.db"))
+    root = Path(WORK) / "Music"
+    spec = {
+        "Aurora Lane - Night Signals (2019)": [
+            "01 - Intro.flac", "02 - A Considerably Longer Track Title That Keeps Going And Going.flac", "03 - Harbor Lights.flac",
+            "04 - Kitchen Radio.flac", "05 - Skylight (live).flac", "06 - Outro.flac", "cover.jpg", "album.cue", "notes.txt",
+        ],
+        "Marlowe Quartet - Four Seasons": ["01 - Opening.flac", "02 - Allegro.flac", "03 - Adagio.flac", "booklet.pdf", "folder.jpg"],
+        "Various - Compilation Vol. 2": ["Ünïcödé — 日本語のタイトル.flac", "07 - Interlude.flac", "08 - Reprise.flac"],
+    }
+    files: dict[str, Path] = {}
+    n = 0
+    for folder, names in spec.items():
+        (root / folder).mkdir(parents=True, exist_ok=True)
+        for name in names:
+            n += 1
+            path = root / folder / name
+            path.write_bytes(bytes([n % 251]) * (400 + n * 37))
+            files[name] = path
+            if name in ("notes.txt", "06 - Outro.flac"):
+                store.add_registration_without_baseline(path, path.stat().st_size)
+            else:
+                store.add_registration(hash_file(path))
+    (root / "Marlowe Quartet - Four Seasons" / "folder.jpg").write_bytes(b"changed after registration")  # -> CHANGED
+    files["02 - A Considerably Longer Track Title That Keeps Going And Going.flac"].write_bytes(b"edited")  # -> CHANGED
+    os.remove(files["cover.jpg"])  # -> MISSING
+    os.remove(files["booklet.pdf"])  # -> MISSING
+    return store, files
+
+
+class Gate:
+    """Makes hashing of chosen files fail or wait, so that INACCESSIBLE and a running operation can be shown."""
+
+    def __init__(self) -> None:
+        self.block_on = None
+        self.reached = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, path, progress_callback=None, cancel_check=None, **kw):
+        name = os.path.basename(str(path))
+        if name == "05 - Skylight (live).flac":
+            raise HashingError("Access is denied", "inaccessible")
+        if self.block_on and name == self.block_on:
+            self.reached.set()
+            while not self.release.is_set():
+                if cancel_check and cancel_check():
+                    raise HashingCancelled()
+                time.sleep(0.003)
+        return hash_file(path, progress_callback=progress_callback, cancel_check=cancel_check, **kw)
+
+
+def wait_idle(window: MainWindow, limit: float = 30.0) -> None:
+    end = time.monotonic() + limit
+    while window._verifier is not None or window._thread is not None:
+        app.processEvents()
+        if time.monotonic() > end:
+            raise SystemExit("a run did not finish")
+        time.sleep(0.003)
+    pump(150)
+
+
+def make_window(store, size: tuple[int, int], **kw) -> MainWindow:
+    window = MainWindow(store=store, theme=theme, **kw)
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    window.resize(*size)
+    window.show()
+    pump(150)
+    return window
+
+
+def save(window, name: str, mode: str, size: tuple[int, int]) -> None:
+    pump(120)
+    path = OUT / f"{mode}_{size[0]}x{size[1]}_{SCALE}x_{name}.png"
+    window.grab().save(str(path))
+    print("saved", path.name, flush=True)
+
+
+def row_for(window, file_name: str) -> int:
+    t = window._list
+    return next(r for r in range(t.rowCount()) if t.cell_text(r, 0) == file_name)
+
+
+def hover_row(window, row: int) -> None:
+    t = window._list
+    index = t.model().index(row, 0)
+    pos = QPointF(t.visualRect(index).center())
+    viewport = t.viewport()
+    QApplication.sendEvent(viewport, QHoverEvent(QEvent.Type.HoverMove, pos, viewport.mapToGlobal(pos), QPointF(0, 0)))
+    pump(80)
+
+
+def main() -> None:
+    store, files = library()
+    gate = Gate()
+    main_window.hash_file = gate
+    modes = [m for m in ARGS.themes.split(",") if m]
+    sizes = [tuple(int(v) for v in s.split("x")) for s in ARGS.sizes.split(",")]
+    wanted = None if ARGS.states == "all" else set(ARGS.states.split(","))
+
+    def want(name: str) -> bool:
+        return wanted is None or name in wanted
+
+    probe = make_window(store, (1040, 820))
+    probe._list_verify_all_button.click()  # a real Verify All: the history gets a completed run (and INACCESSIBLE, MISSING, CHANGED)
+    wait_idle(probe)
+    gate.block_on = "03 - Harbor Lights.flac"  # a second run that is cancelled midway
+    gate.reached.clear()
+    probe._list.select_ids([r.id for r in store.list_registered()[:6]])
+    probe._list_verify_selected_button.click()
+    end = time.monotonic() + 20
+    while not gate.reached.is_set() and time.monotonic() < end:
+        app.processEvents()
+    probe._cancel_hashing()
+    wait_idle(probe)
+    gate.block_on = None
+    first = store.list_registered()[0]
+    run = store.begin_verification(first.id, first.baseline_sha256)  # a run that has no end record
+    probe.close()
+
+    for mode in modes:
+        theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+        for size in sizes:
+            w = make_window(store, size)
+            w._tabs.setCurrentIndex(0)
+            w.refresh_list()
+            names = ["01 - Intro.flac", "03 - Harbor Lights.flac", "04 - Kitchen Radio.flac"]
+            w._list.select_ids([store.get_by_path(files[n]).id for n in names])
+            hover_row(w, row_for(w, "06 - Outro.flac"))
+            if want("registered"):
+                save(w, "registered", mode, size)
+            w._list.clearSelection()
+            if want("registered_search"):
+                w._list_search.setText("aurora")
+                w._apply_list_filter()
+                save(w, "registered_search", mode, size)
+            if want("registered_filter"):
+                w._list_search.setText("")
+                w._list_status_filter.setCurrentIndex(1)  # Last result: Changed
+                save(w, "registered_filter_changed", mode, size)
+            if want("registered_nomatch"):
+                w._list_status_filter.setCurrentIndex(0)
+                w._list_search.setText("no such file anywhere")
+                w._apply_list_filter()
+                save(w, "registered_nomatch", mode, size)
+            w._list_search.setText("")
+            w._list_status_filter.setCurrentIndex(0)
+            w._apply_list_filter()
+            w._list.clearSelection()
+            if want("discovery"):
+                w._tabs.setCurrentIndex(1)
+                save(w, "discovery_initial", mode, size)
+                w.discover_folder(str(Path(WORK) / "Music"))
+                end = time.monotonic() + 20
+                while w._worker is not None and time.monotonic() < end:
+                    app.processEvents()
+                pump(200)
+                (Path(WORK) / "Music" / "new.txt").write_bytes(b"new")
+                w.select_all_discovered()
+                save(w, "discovery_scanned", mode, size)
+                t = w._discovery_table
+                for path, outcome in ((files["01 - Intro.flac"], "Registered with baseline"), (files["cover.jpg"], "Missing"),
+                                      (files["07 - Interlude.flac"], "Changed during hashing"), (files["08 - Reprise.flac"], "Cancelled")):
+                    t.set_batch_outcome(str(path), outcome)
+                save(w, "discovery_batch_result", mode, size)
+            if want("history"):
+                w._tabs.setCurrentIndex(2)
+                w._history_view.refresh()
+                w._history_view._runs_table.selectRow(1)
+                pump(150)
+                save(w, "history", mode, size)
+            if want("dialog") and size == sizes[0]:
+                w._tabs.setCurrentIndex(0)
+                shot = {}
+
+                def grab_modal():
+                    dialog = app.activeModalWidget()
+                    if dialog is not None:
+                        shot["pixmap"] = dialog.grab()
+                        dialog.reject()
+
+                QTimer.singleShot(700, grab_modal)
+                w._ask_authorization(
+                    "Register 3 files and create baselines",
+                    "Register 3 files, each with an initial SHA-256 baseline?",
+                    "Each file will be read in full to calculate its SHA-256. Files are only read, never changed. A baseline is "
+                    "never replaced or updated later. If a file cannot be read completely, nothing is recorded for it.",
+                    "Register and Create Baselines",
+                )
+                if "pixmap" in shot:
+                    shot["pixmap"].save(str(OUT / f"{mode}_dialog_authorization_{SCALE}x.png"))
+                    print("saved dialog", mode, flush=True)
+            if want("busy") and size == sizes[1 if len(sizes) > 1 else 0]:
+                w._tabs.setCurrentIndex(0)
+                gate.block_on = "02 - Allegro.flac"
+                gate.reached.clear()
+                gate.release.clear()
+                w._list_verify_all_button.click()
+                end = time.monotonic() + 20
+                while not gate.reached.is_set() and time.monotonic() < end:
+                    app.processEvents()
+                pump(200)
+                w._progress.setValue(42)
+                save(w, "busy_disabled_controls", mode, size)
+                w._cancel_hashing()
+                wait_idle(w)
+                gate.block_on = None
+            w.close()
+
+    if want("storage_problem"):
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            w = make_window(None, (1040, 820), storage_problem="The database is locked by another program.")
+            save(w, "storage_problem", mode, (1040, 820))
+            w.close()
+    if want("empty"):
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            empty = Store.open(os.path.join(WORK, "empty.db"))
+            w = make_window(empty, (1040, 820))
+            for index, label in ((0, "registered_empty"), (1, "discovery_empty"), (2, "history_empty")):
+                w._tabs.setCurrentIndex(index)
+                save(w, label, mode, (1040, 820))
+            w.close()
+            empty.close()
+    if want("theme_switch"):
+        theme.set_mode(ThemeMode.LIGHT)
+        w = make_window(store, (1040, 820))
+        w._tabs.setCurrentIndex(0)
+        w._list.select_ids([store.get_by_path(files["03 - Harbor Lights.flac"]).id])
+        save(w, "theme_switch_1_light", "live", (1040, 820))
+        theme.set_mode(ThemeMode.DARK)  # the same open window, switched while it is showing
+        save(w, "theme_switch_2_dark", "live", (1040, 820))
+        theme.set_mode(ThemeMode.LIGHT)
+        save(w, "theme_switch_3_back_to_light", "live", (1040, 820))
+        w.close()
+    store.close()
+    theme.uninstall()
+    print("done:", OUT)
+
+
+main()

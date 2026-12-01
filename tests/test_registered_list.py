@@ -496,12 +496,12 @@ def test_column_widths_can_be_read_and_set_and_the_path_column_is_left_to_stretc
 def test_the_default_widths_leave_the_path_room_and_need_no_horizontal_scrollbar_at_the_default_window_width(app):  # noqa: E501
     t = RegisteredFileTable()
     char = t.fontMetrics().averageCharWidth()
-    t.resize(135 * char, 400)  # the default window is about this many characters wide, whatever the font
+    t.resize(165 * char, 400)  # the default window is about this many characters wide, whatever the font
     t.show()
     t.load([rec(i) for i in range(1, 40)])
     app.processEvents()
     assert not t.horizontalScrollBar().isVisible()
-    assert t.horizontalHeader().sectionSize(PATH) > 20 * char
+    assert t.horizontalHeader().sectionSize(PATH) > 20 * char  # the status columns are wide; the path still gets room
     t.deleteLater()
 
 

@@ -44,8 +44,8 @@ import stat
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -72,6 +72,10 @@ from .file_list import STATUS_FILTERS, RegisteredFileTable, format_utc
 from .history_view import VerificationHistoryView
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
 from .multi_verify import RunSummary, VerificationRunner
+from .ui.icons import bind_icon
+from .ui.icons import pixmap as icon_pixmap
+from .ui.theme import ThemeManager, ThemeMode
+from .ui.widgets import EmptyState, InfoBar, repolish
 from .storage import (
     END_ABORTED,
     END_CANCELLED,
@@ -157,6 +161,16 @@ def format_size(size: int) -> str:
     raise AssertionError("unreachable")
 
 
+class _TabIcon:
+    """Lets ``bind_icon`` keep a tab's icon in step with the theme."""
+
+    def __init__(self, tabs: QTabWidget, index: int) -> None:
+        self._tabs, self._index = tabs, index
+
+    def setIcon(self, icon) -> None:  # noqa: N802 (Qt naming)
+        self._tabs.setTabIcon(self._index, icon)
+
+
 class HashWorker(QObject):
     """Hashes one file on a background thread so the window stays responsive."""
 
@@ -197,8 +211,11 @@ class HashWorker(QObject):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, store: Store | None = None, storage_problem: str | None = None) -> None:
+    def __init__(
+        self, store: Store | None = None, storage_problem: str | None = None, theme: ThemeManager | None = None
+    ) -> None:
         super().__init__()
+        self._theme = theme
         self.setWindowTitle(f"Hash-Helper {__version__}")
         self.setMinimumWidth(820)
         self.resize(1040, 820)
@@ -260,6 +277,7 @@ class MainWindow(QMainWindow):
 
         self._progress = QProgressBar()
         self._progress.setRange(0, 100)
+        self._progress.setTextVisible(False)  # the status line says which file; the bar shows how far
         self._progress.setVisible(False)
 
         self._status = QLabel(self._startup_message())
@@ -268,7 +286,8 @@ class MainWindow(QMainWindow):
         self._digest = QLineEdit()
         self._digest.setReadOnly(True)
         self._digest.setPlaceholderText("SHA-256 digest will appear here")
-        self._digest.setStyleSheet("font-family: Consolas, monospace;")
+        self._digest.setProperty("mono", True)  # hashes are monospaced
+        repolish(self._digest)
         self._copy_button = QPushButton("Copy Hash")
         self._copy_button.clicked.connect(self.copy_hash)
 
@@ -282,17 +301,20 @@ class MainWindow(QMainWindow):
             "you explicitly authorize it."
         )
         note.setWordWrap(True)
-        note.setStyleSheet("color: gray;")
+        note.setProperty("role", "hint")
+        repolish(note)
 
         self._list = RegisteredFileTable()
         self._list.setMinimumHeight(150)
         self._list.itemSelectionChanged.connect(self._update_buttons)
-        self._list_note = QLabel()
-        self._list_note.setWordWrap(True)
+        self._list_note = EmptyState(compact=True, icon="folder-plus")  # empty library, no match, history problem
         self._list_history_problem = False
         self._list_search = QLineEdit()
         self._list_search.setPlaceholderText("Search file name or path…")
         self._list_search.setClearButtonEnabled(True)
+        self._search_action = QAction(self)
+        bind_icon(self._search_action, "search", "text_muted", 16)
+        self._list_search.addAction(self._search_action, QLineEdit.ActionPosition.LeadingPosition)
         self._list_search.setAccessibleName("Search registered files")
         self._list_search.setToolTip(
             "Shows only files whose name or path contains every word you type (Ctrl+F to jump here, "
@@ -359,7 +381,8 @@ class MainWindow(QMainWindow):
             "that moment, not proof of the file's current state: verify again to check it now."
         )
         list_hint.setWordWrap(True)
-        list_hint.setStyleSheet("color: gray;")
+        list_hint.setProperty("role", "hint")
+        repolish(list_hint)
         list_box = QGroupBox("Registered files")
         list_layout = QVBoxLayout(list_box)
         list_layout.addWidget(self._list_note)
@@ -412,7 +435,8 @@ class MainWindow(QMainWindow):
             "shows file attributes only: whether a file can really be read is checked when it is opened."
         )
         discovery_hint.setWordWrap(True)
-        discovery_hint.setStyleSheet("color: gray;")
+        discovery_hint.setProperty("role", "hint")
+        repolish(discovery_hint)
         discovery_box = QGroupBox("Folder discovery")
         discovery_layout = QVBoxLayout(discovery_box)
         discovery_layout.addWidget(self._discovery_summary)
@@ -440,18 +464,61 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._progress)
         layout.addWidget(self._status)
         if storage_problem:
-            problem = QLabel(f"Registration is unavailable: {storage_problem}")
-            problem.setWordWrap(True)
-            problem.setStyleSheet("color: #b00020;")
-            layout.addWidget(problem)
+            layout.addWidget(InfoBar(f"Registration is unavailable: {storage_problem}", "error"))
         layout.addWidget(self._tabs, 1)
         layout.addWidget(note)
 
         central = QWidget()
         central.setLayout(layout)
         self.setCentralWidget(central)
+        self._decorate()
         self._update_buttons()
         self.refresh_list()
+
+    def _decorate(self) -> None:
+        """Button roles and icons, the tab icons, and (when a theme engine is present) the View > Theme menu."""
+        primary = (self._list_verify_all_button, self._batch_baseline_button)
+        for button in primary:
+            button.setProperty("role", "primary")  # at most one primary action per tab
+            repolish(button)
+        icons = (
+            (self._select_button, "files"),
+            (self._discover_button, "folder-plus"),
+            (self._verify_button, "play"),
+            (self._register_button, "shield-check"),
+            (self._cancel_button, "x"),
+            (self._copy_button, "copy"),
+            (self._list_verify_button, "play"),
+            (self._list_verify_selected_button, "play"),
+            (self._list_verify_all_button, "play"),
+            (self._list_baseline_button, "shield-check"),
+            (self._list_refresh_button, "refresh-cw"),
+            (self._disc_register_button, "shield-check"),
+            (self._batch_baseline_button, "shield-check"),
+        )
+        for button, name in icons:
+            bind_icon(button, name, "accent_text" if button in primary else "text", 16)
+            button.setIconSize(QSize(16, 16))
+        self._tab_icons = [_TabIcon(self._tabs, index) for index in range(3)]
+        for target, name in zip(self._tab_icons, ("files", "folder-plus", "rotate-ccw-clock")):
+            bind_icon(target, name, "text_secondary", 16)
+        if self._theme is not None:
+            self._build_menus()
+
+    def _build_menus(self) -> None:
+        view = self.menuBar().addMenu("&View")
+        theme_menu = view.addMenu("&Theme")
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        for label, mode in (("&System", ThemeMode.SYSTEM), ("&Light", ThemeMode.LIGHT), ("&Dark", ThemeMode.DARK)):
+            action = theme_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self._theme.mode is mode)
+            action.setData(mode.value)
+            action.triggered.connect(lambda _checked=False, m=mode: self._theme.set_mode(m))
+            group.addAction(action)
+        theme_menu.setToolTipsVisible(True)
+        self._theme_actions = group
 
     @Slot(int, int, str)
     def _on_scan_progress(self, files: int, folders: int, current: str) -> None:
@@ -925,6 +992,9 @@ class MainWindow(QMainWindow):
         if self._store is None:
             self._list.setVisible(False)
             self._list_filter_bar.setVisible(False)
+            self._list_note.set_compact(False)
+            self._list_note.set_title("Local storage is unavailable")
+            self._list_note.set_icon("triangle-exclamation-point")
             self._list_note.setText(
                 "The registered-file list is unavailable because local storage could not be opened."
             )
@@ -933,6 +1003,9 @@ class MainWindow(QMainWindow):
         try:
             records = self._store.list_registered()
         except StorageError as exc:
+            self._list_note.set_compact(False)
+            self._list_note.set_title("The list could not be loaded")
+            self._list_note.set_icon("triangle-exclamation-point")
             self._list_note.setText(f"The registered-file list could not be loaded: {exc}")
             self._list_note.setVisible(True)
             return
@@ -946,9 +1019,15 @@ class MainWindow(QMainWindow):
         self._list_filter_bar.setVisible(bool(records))
         self._list_history_problem = history_problem is not None and bool(records)
         if history_problem is not None and records:
+            self._list_note.set_compact(True)
+            self._list_note.set_title("")
+            self._list_note.set_icon("triangle-exclamation-point")
             self._list_note.setText(f"The stored verification history could not be loaded: {history_problem}")
             self._list_note.setVisible(True)
         else:
+            self._list_note.set_compact(False)  # an empty library fills the space with a centred message
+            self._list_note.set_title("No files registered yet")
+            self._list_note.set_icon("folder-plus")
             self._list_note.setText(
                 "No files are registered yet. Select a file above and choose "
                 "“Register and Create Baseline…” or “Register Without Baseline…” to add one."
@@ -975,6 +1054,9 @@ class MainWindow(QMainWindow):
             f"Showing {shown:,} of {total:,} registered files" if filtered else f"{total:,} registered files"
         )
         if shown == 0 and not self._list_history_problem:
+            self._list_note.set_compact(True)
+            self._list_note.set_title("")
+            self._list_note.set_icon("search")
             self._list_note.setText(
                 "No registered files match the current search and status filter. "
                 "The files are still registered, and Verify All still covers all of them."
@@ -1122,11 +1204,13 @@ class MainWindow(QMainWindow):
     def _ask_authorization(self, title: str, text: str, informative: str, accept_label: str) -> bool:
         """A modal question whose default (and Escape) answer is Cancel."""
         box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Question)
+        box.setIconPixmap(icon_pixmap("shield-check", "accent", 32))
         box.setWindowTitle(title)
         box.setText(text)
         box.setInformativeText(informative)
         accept = box.addButton(accept_label, QMessageBox.ButtonRole.AcceptRole)
+        accept.setProperty("role", "primary")  # emphasised, but Cancel stays the default button
+        repolish(accept)
         cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(cancel)
         box.setEscapeButton(cancel)

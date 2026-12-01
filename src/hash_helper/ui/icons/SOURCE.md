@@ -1,0 +1,10 @@
+# Bundled icons
+
+The SVG files in this folder are copied unmodified from **Lucide** (https://lucide.dev), release **1.73.0**
+(2026-11-14), https://github.com/lucide-icons/lucide/tree/1.73.0/icons , and are used under the licence in
+`LICENSE.txt` (ISC, with the MIT notice for the icons derived from Feather).
+
+They are recoloured at run time from the design tokens (the `currentColor` of each file is replaced), so no
+colour is stored in the files. Add an icon by copying its file from the same release and recording it in
+`../icons.py` (`INVENTORY`). The licence file must stay with the icons, and `THIRD_PARTY_NOTICES.md` at the
+repository root names this dependency.
