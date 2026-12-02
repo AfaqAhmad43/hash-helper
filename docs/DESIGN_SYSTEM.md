@@ -58,6 +58,12 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
   cards on the page colour; one card per job.
 * **Operation bar** under the header on every page: the status line and, while something runs, a card with the progress bar and
   Cancel. It is global, so an operation can always be cancelled.
+* **Dashboard (the landing page):** the always-visible historical notice, then eight tiles (a status chip, the count at the right,
+  one line of definition; four to a row when wide, down to two) and a lower row of a compact **Needs attention** card (at most six
+  rows of chip, file and age, with a button that opens the files in Registered files) beside the **latest run** card (stacked below
+  1000 px). Recorded results use the neutral and muted chips only: *Matched (recorded)* is the outlined neutral chip, nothing is green,
+  and a figure that could not be read shows "—", never 0. The page scrolls when the window is short. The header's actions are the
+  existing three.
 * **Verification history page:** a one-line info banner, a toolbar (the exact "Showing N runs" count, **Refresh History**, **Load
   Older Runs**), then a master/detail row: a compact runs list (Started, State chip, Files, Saved) at 500 px on the left and the
   selected run on the right, stacked (list above, a third of the height) below 1000 px of page width. The run is a card: title, state

@@ -35,7 +35,7 @@ from hash_helper.file_list import (
     RegisteredFileTable,
     format_size_compact,
 )
-from hash_helper.main_window import MainWindow
+from hash_helper.main_window import PAGE_FILES, PAGE_HISTORY, MainWindow
 from hash_helper.storage import FileHistory, RegisteredFile, StoredResult, Store
 
 ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -646,6 +646,7 @@ def store(db_path):
 @pytest.fixture
 def window(app, store):
     w = MainWindow(store=store)
+    w._tabs.setCurrentIndex(PAGE_FILES)  # these tests are about the Registered files page; the app opens on the Dashboard
     w.show()
     yield w
     w.close()
@@ -776,10 +777,10 @@ def test_ctrl_f_goes_to_the_search_box_and_escape_clears_it_and_returns_to_the_l
     window.refresh_list()
     window.activateWindow()
     QTest.qWaitForWindowActive(window)
-    window._tabs.setCurrentIndex(2)
+    window._tabs.setCurrentIndex(PAGE_HISTORY)
     QTest.keySequence(window, QKeySequence(QKeySequence.StandardKey.Find))
     app.processEvents()
-    assert window._tabs.currentIndex() == 0 and window._list_search.hasFocus()
+    assert window._tabs.currentIndex() == PAGE_FILES and window._list_search.hasFocus()
     QTest.keyClicks(window._list_search, "alpha")
     pump_until(app, lambda: window._list.rowCount() == 1)
     QTest.keyClick(window._list_search, Qt.Key.Key_Escape)

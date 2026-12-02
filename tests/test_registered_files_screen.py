@@ -20,7 +20,7 @@ from hash_helper.details_panel import (
     SelectedFileView,
 )
 from hash_helper.file_list import NAME, PATH, REGISTERED, RegisteredFileTable
-from hash_helper.main_window import MainWindow
+from hash_helper.main_window import PAGE_DASHBOARD, PAGE_DISCOVERY, PAGE_FILES, PAGE_HISTORY, MainWindow
 from hash_helper.storage import RegisteredFile, Store
 from hash_helper.ui import tokens as tk
 from hash_helper.ui.widgets import AdaptiveRow, DigestBox, OperationBar, StatusChip, WrapText
@@ -269,6 +269,7 @@ def store(tmp_path):
 @pytest.fixture
 def window(app, manager, store):
     w = MainWindow(store=store, theme=manager)
+    w._tabs.setCurrentIndex(PAGE_FILES)
     w.resize(1280, 820)
     w.show()
     settle()
@@ -349,11 +350,11 @@ def test_switching_pages_does_not_discard_a_review_in_progress_or_finished(app, 
     pump_until(app, lambda: hasher.started["alpha.bin"].is_set())
     assert window._busy() and window._opbar.property("busy") is True
     window._panel._tab_selected.click()  # looking at the other mode must not stop the operation
-    window._tabs.setCurrentIndex(2)
+    window._tabs.setCurrentIndex(PAGE_HISTORY)
     assert window._busy() and window._cancel_button.isEnabled()
     hasher.release("alpha.bin")
     wait_idle(app, window)
-    window._tabs.setCurrentIndex(0)
+    window._tabs.setCurrentIndex(PAGE_FILES)
     window._panel._tab_review.click()
     assert window._values["Integrity status"].text().startswith("MATCH")  # the finished result is still there
 
@@ -386,7 +387,7 @@ def test_cancel_lives_in_the_operation_bar_and_works_from_every_page(app, window
     window._list.selectAll()
     window.verify_selected_files()
     pump_until(app, lambda: hasher.started["alpha.bin"].is_set())
-    for page in (0, 1, 2):
+    for page in (PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY):
         window._tabs.setCurrentIndex(page)
         assert window._cancel_button.isVisible() and window._cancel_button.isEnabled(), page
         assert window._opbar.isAncestorOf(window._cancel_button) and window._progress.isVisible()
@@ -395,14 +396,15 @@ def test_cancel_lives_in_the_operation_bar_and_works_from_every_page(app, window
     assert not window._busy() and not window._cancel_button.isVisible() and not window._progress.isVisible()
 
 
-def test_verify_all_is_the_pages_primary_action_in_the_header_and_only_on_that_page(window):
+def test_verify_all_is_the_primary_action_in_the_header_on_the_dashboard_and_the_files_page_only(window):
     assert window._header.actions.indexOf(window._list_verify_all_button) >= 0
     assert window._list_verify_all_button.property("role") == "primary"
-    assert window._list_verify_all_button.isVisibleTo(window)
-    window._tabs.setCurrentIndex(1)
-    assert not window._list_verify_all_button.isVisibleTo(window)
-    window._tabs.setCurrentIndex(0)
-    assert window._list_verify_all_button.isVisibleTo(window)
+    for page in (PAGE_DASHBOARD, PAGE_FILES):
+        window._tabs.setCurrentIndex(page)
+        assert window._list_verify_all_button.isVisibleTo(window), page
+    for page in (PAGE_DISCOVERY, PAGE_HISTORY):
+        window._tabs.setCurrentIndex(page)
+        assert not window._list_verify_all_button.isVisibleTo(window), page
 
 
 def test_verify_all_still_covers_every_file_whatever_is_selected_or_filtered(app, window, store, tmp_path, hasher):

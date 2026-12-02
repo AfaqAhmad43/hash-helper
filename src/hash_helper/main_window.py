@@ -74,12 +74,14 @@ from .dbcommands import (
     ErrorKind,
     GetByPath,
     ListRegistered,
+    ListRuns,
     LoadList,
     RecordResult,
     Reply,
     Settle,
     without_nothing_recorded,
 )
+from .dashboard import DashboardView
 from .dbthread import DbState, as_database
 from .discovery import DiscoveryResult
 from .discovery_view import NOT_REGISTERED, DiscoveredFileTable, DiscoveryWorker
@@ -209,7 +211,10 @@ class PageStack(QStackedWidget):
 
 
 # What each page says about itself in the page header (the breadcrumb is always "Library").
+PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY = range(4)  # the position of each page, in the rail and the stack
 _PAGES = (
+    ("Dashboard", "layout-dashboard",
+     "What is recorded about your registered files. A summary of the past, not a check made now."),
     ("Registered files", "files",
      "Every file Hash-Helper has registered, with what was last recorded about it."),
     ("Folder discovery", "folder-plus",
@@ -574,10 +579,18 @@ class MainWindow(QMainWindow):
         self._show_discovery_state("initial")
 
         self._history_view = VerificationHistoryView(self._db)  # read-only: it never writes to the database
+        self._dashboard = DashboardView()  # read-only: it shows what is recorded and starts nothing
+        self._dashboard.showFiles.connect(self._show_files_page)
+        self._dashboard.showHistory.connect(lambda: self._tabs.setCurrentIndex(PAGE_HISTORY))
+        self._dashboard.discoverRequested.connect(self.choose_folder)
+        self._latest_run_generation = 0
+        if self._db is None:
+            self._dashboard.set_unavailable()
         self._tabs = PageStack()
-        self._tabs.addTab(list_box, _PAGES[0][0])
-        self._tabs.addTab(discovery_box, _PAGES[1][0])
-        self._tabs.addTab(self._history_view, _PAGES[2][0])
+        self._tabs.addTab(self._dashboard, _PAGES[PAGE_DASHBOARD][0])
+        self._tabs.addTab(list_box, _PAGES[PAGE_FILES][0])
+        self._tabs.addTab(discovery_box, _PAGES[PAGE_DISCOVERY][0])
+        self._tabs.addTab(self._history_view, _PAGES[PAGE_HISTORY][0])
         self._tabs.currentChanged.connect(self._on_tab_changed)
 
         self._rail = NavRail()
@@ -797,7 +810,7 @@ class MainWindow(QMainWindow):
         """Show the native file dialog and select (review) the chosen file."""
         path, _ = QFileDialog.getOpenFileName(self, "Select a file")
         if path:  # empty string means the user cancelled
-            self._tabs.setCurrentIndex(0)  # the single-file card lives on the Registered files page
+            self._tabs.setCurrentIndex(PAGE_FILES)  # the single-file card lives on the Registered files page
             self.select_path(path)
 
     def choose_folder(self) -> None:
@@ -1285,6 +1298,7 @@ class MainWindow(QMainWindow):
         if not reply.ok:
             if reply.error.kind in (ErrorKind.SHUTDOWN,):
                 return
+            self._dashboard.set_failed(reply.error.message)
             self._rail.set_footer("Database problem", "The list could not be loaded.", ok=False)
             self._list_note.set_compact(False)
             self._list_note.set_title("The list could not be loaded")
@@ -1295,6 +1309,8 @@ class MainWindow(QMainWindow):
         self._list_loaded = True
         records, history, history_problem = reply.value.records, reply.value.history, reply.value.history_problem
         self._list.load(records, history)
+        self._dashboard.set_library(records, history, history_problem)
+        self._refresh_latest_run()
         self._rail.set_footer("Database ready", f"{len(records):,} registered file{'s' if len(records) != 1 else ''}")
         self._list.setVisible(bool(records))
         self._list_filter_bar.setVisible(bool(records))
@@ -1347,7 +1363,7 @@ class MainWindow(QMainWindow):
             self._list_note.setVisible(False)
 
     def _focus_list_search(self) -> None:
-        self._tabs.setCurrentIndex(0)
+        self._tabs.setCurrentIndex(PAGE_FILES)
         if self._list_filter_bar.isVisibleTo(self):
             self._list_search.setFocus()
             self._list_search.selectAll()
@@ -1361,8 +1377,37 @@ class MainWindow(QMainWindow):
         self._rail.set_current(index)
         title, _icon, subtitle = _PAGES[index]
         self._header.set_page("Library", title, subtitle)
-        self._list_verify_all_button.setVisible(index == 0)
+        self._list_verify_all_button.setVisible(index in (PAGE_DASHBOARD, PAGE_FILES))  # the existing primary action
         self._refresh_history_if_visible()
+        if index == PAGE_DASHBOARD:
+            self._refresh_latest_run()  # a read of the newest run; opening the page starts nothing else
+
+    def _show_files_page(self, ids) -> None:
+        """Look at these files in the Registered files page: clear its filters and select them. Nothing else happens."""
+        self._list_search.clear()
+        self._list_status_filter.setCurrentIndex(0)
+        self._apply_list_filter()
+        self._tabs.setCurrentIndex(PAGE_FILES)
+        self._list.select_ids(list(ids))
+        self._list.setFocus()
+
+    def _refresh_latest_run(self) -> None:
+        """The Dashboard's one extra read: the newest run (the existing ``ListRuns`` command)."""
+        if self._db is None or self._closing:
+            return
+        self._latest_run_generation += 1
+        generation = self._latest_run_generation
+
+        def done(reply: Reply) -> None:
+            if generation != self._latest_run_generation or self._closing:
+                return
+            if not reply.ok:
+                if reply.error.kind is not ErrorKind.SHUTDOWN:
+                    self._dashboard.set_latest_run(None, reply.error.message)
+                return
+            self._dashboard.set_latest_run(reply.value[0] if reply.value else None)
+
+        self._db.submit(ListRuns(1), done)
 
     def refresh_ages(self) -> None:
         """Let the relative ages move on with the clock. Only what is on screen is updated: the list re-reads the rows it
@@ -1974,6 +2019,9 @@ class MainWindow(QMainWindow):
         view = getattr(self, "_history_view", None)
         if view is not None:
             view.set_active_run(self._active_run_id())
+        dashboard = getattr(self, "_dashboard", None)
+        if dashboard is not None:
+            dashboard.set_active_run(self._active_run_id())
         busy = self._busy()
         has_file = self._selected_path is not None
         self._select_button.setEnabled(not busy)

@@ -13,7 +13,7 @@ from hash_helper import main_window
 from time_support import AGE, is_age
 from hash_helper.hashing import HashingCancelled, HashingError
 from hash_helper.file_list import ATTEMPT, DEFINITIVE, REGISTERED
-from hash_helper.main_window import MainWindow, format_size
+from hash_helper.main_window import PAGE_FILES, MainWindow, format_size
 from hash_helper.storage import StorageError, Store
 
 ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -39,6 +39,7 @@ def store(db_path):
 @pytest.fixture
 def window(app, store):
     w = MainWindow(store=store)
+    w._tabs.setCurrentIndex(PAGE_FILES)  # these tests are about the Registered files page; the app opens on the Dashboard
     w.show()
     yield w
     w.close()
@@ -48,6 +49,7 @@ def window(app, store):
 def plain_window(app):
     """A window with no storage (registration unavailable)."""
     w = MainWindow()
+    w._tabs.setCurrentIndex(PAGE_FILES)
     w.show()
     yield w
     w.close()
@@ -821,6 +823,7 @@ def test_list_is_loaded_with_every_registered_file_as_unverified(app, store, tmp
     add_to_library(store, tmp_path / "two.bin", b"hello")
     w = MainWindow(store=store)
     try:
+        w._tabs.setCurrentIndex(PAGE_FILES)
         w.show()
         rows = table_rows(w)
         assert [r[0] for r in rows] == ["one.bin", "two.bin"]
@@ -2616,7 +2619,7 @@ def test_single_file_workflows_still_work_after_a_batch(app, window, store, tmp_
     assert row_counts(db_path) == (3, 3)
     list_verify(app, window, "a.txt")  # and verification from the list
     assert state(table_rows(window)[row_for(window, "a.txt")][ATTEMPT]) == "MATCH"
-    window._tabs.setCurrentIndex(0)
+    window._tabs.setCurrentIndex(PAGE_FILES)
     abc = tmp_path / "top_level.txt"
     abc.write_bytes(b"abc")
     register(app, window, abc, monkeypatch)  # and the top-level single-file registration

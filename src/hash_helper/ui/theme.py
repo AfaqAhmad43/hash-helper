@@ -140,6 +140,7 @@ QLabel[role="secondary"] { color: @text_secondary; }
 QLabel[role="caption"] { color: @text_muted; font-size: 8pt; }
 QLabel[role="error"] { color: @changed_fg; }
 QLabel[role="h2"] { font-family: @font_display; font-weight: 600; font-size: 11pt; }
+QLabel[role="stat"] { font-family: @font_display; font-weight: 600; font-size: 20pt; color: @text; }
 QLabel[role="crumb"] { color: @text_muted; font-size: 8.5pt; }
 QLabel[role="page-title"] { font-family: @font_display; font-weight: 600; font-size: 19pt; color: @text; }
 QLabel[role="card-title"] { font-family: @font_display; font-weight: 600; font-size: 11pt; color: @text; }

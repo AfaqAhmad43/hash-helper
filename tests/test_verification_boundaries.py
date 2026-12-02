@@ -17,7 +17,7 @@ from history_support import ABC, full_dump, history_counts, open_runs, rows
 from hash_helper import main_window
 from hash_helper.file_list import ATTEMPT, DEFINITIVE
 from hash_helper.hashing import HashingCancelled, HashingError, hash_file
-from hash_helper.main_window import MainWindow
+from hash_helper.main_window import PAGE_FILES, MainWindow
 from hash_helper.storage import END_ABORTED, END_CANCELLED, StorageError, Store
 
 UNIQUE_OTHER = "0" * 64
@@ -43,6 +43,7 @@ def store(db_path):
 @pytest.fixture
 def window(app, store):
     w = MainWindow(store=store)
+    w._tabs.setCurrentIndex(PAGE_FILES)  # these tests are about the Registered files page; the app opens on the Dashboard
     w.show()
     yield w
     w.close()

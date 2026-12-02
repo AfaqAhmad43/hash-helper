@@ -24,7 +24,7 @@ from hash_helper.history_view import (
     standing_text,
     state_text,
 )
-from hash_helper.main_window import MainWindow
+from hash_helper.main_window import PAGE_FILES, MainWindow
 from hash_helper.storage import (
     END_ABORTED,
     END_CANCELLED,
@@ -260,7 +260,7 @@ def test_viewing_does_not_touch_registrations_baselines_or_the_registered_files_
         tables = full_dump(db_path, ["registered_files", "baselines"])
         w._tabs.setCurrentWidget(w._history_view)
         w._history_view._runs_table.selectRow(0)
-        w._tabs.setCurrentIndex(0)
+        w._tabs.setCurrentIndex(PAGE_FILES)
         assert [[w._list.cell_text(r, c) for c in range(5)] for r in range(w._list.rowCount())] == before_rows
         assert full_dump(db_path, ["registered_files", "baselines"]) == tables
     finally:
@@ -528,7 +528,7 @@ def test_the_tab_is_the_third_one_and_refreshes_when_shown(app, store, tmp_path)
     w = MainWindow(store=store)
     w.show()
     try:
-        assert [w._tabs.tabText(i) for i in range(w._tabs.count())] == ["Registered files", "Folder discovery", "Verification history"]
+        assert [w._tabs.tabText(i) for i in range(w._tabs.count())] == ["Dashboard", "Registered files", "Folder discovery", "Verification history"]
         assert w._history_view._runs_table.rowCount() == 0  # not read until it is shown
         w._tabs.setCurrentWidget(w._history_view)
         assert w._history_view._runs_table.rowCount() == 5

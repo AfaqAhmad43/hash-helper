@@ -56,7 +56,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from hash_helper import main_window, storage, timefmt  # noqa: E402
 from hash_helper.hashing import HashingCancelled, HashingError, hash_file  # noqa: E402
-from hash_helper.main_window import MainWindow  # noqa: E402
+from hash_helper.main_window import PAGE_DASHBOARD, PAGE_DISCOVERY, PAGE_FILES, PAGE_HISTORY, MainWindow  # noqa: E402
 from hash_helper.storage import END_CANCELLED, Store  # noqa: E402
 from hash_helper.ui.theme import ThemeManager, ThemeMode  # noqa: E402
 
@@ -293,7 +293,12 @@ def main() -> None:
         theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
         for size in sizes:
             w = make_window(store, size)
-            w._tabs.setCurrentIndex(0)
+            if want("dashboard"):
+                w._tabs.setCurrentIndex(PAGE_DASHBOARD)  # where the application opens
+                w.refresh_list()
+                pump(250)
+                save(w, "dashboard_populated", mode, size)
+            w._tabs.setCurrentIndex(PAGE_FILES)
             w.refresh_list()
             names = ["01 - Intro.flac", "03 - Harbor Lights.flac", "04 - Kitchen Radio.flac"]
             w._list.select_ids([store.get_by_path(files[n]).id for n in names])
@@ -339,7 +344,7 @@ def main() -> None:
             w._apply_list_filter()
             w._list.clearSelection()
             if want("discovery"):
-                w._tabs.setCurrentIndex(1)
+                w._tabs.setCurrentIndex(PAGE_DISCOVERY)
                 save(w, "discovery_initial", mode, size)
                 (Path(WORK) / "Music" / "new.txt").write_bytes(b"new")  # one file that is not registered yet
                 w.discover_folder(str(Path(WORK) / "Music"))
@@ -358,13 +363,13 @@ def main() -> None:
                     capture_discovery_states(w, mode, size)  # (new.txt is still there: one file is not registered yet)
                 (Path(WORK) / "Music" / "new.txt").unlink(missing_ok=True)  # so the next theme or size scans the same files
             if want("history"):
-                w._tabs.setCurrentIndex(2)
+                w._tabs.setCurrentIndex(PAGE_HISTORY)
                 w._history_view.refresh()
                 w._history_view._runs_table.selectRow(1)
                 pump(150)
                 save(w, "history", mode, size)
             if want("dialog") and size == sizes[0]:
-                w._tabs.setCurrentIndex(0)
+                w._tabs.setCurrentIndex(PAGE_FILES)
                 shot = {}
 
                 def grab_modal():
@@ -393,7 +398,7 @@ def main() -> None:
         for mode in modes:
             theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
             w = make_window(store, size)
-            w._tabs.setCurrentIndex(0)
+            w._tabs.setCurrentIndex(PAGE_FILES)
             gate.block_on = "02 - Allegro.flac"
             gate.reached.clear()
             gate.release.clear()
@@ -420,7 +425,7 @@ def main() -> None:
             theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
             empty = Store.open(os.path.join(WORK, "empty.db"))
             w = make_window(empty, (1280, 820))
-            for index, label in ((0, "registered_empty"), (1, "discovery_empty"), (2, "history_empty")):
+            for index, label in ((PAGE_DASHBOARD, "dashboard_empty"), (PAGE_FILES, "registered_empty"), (PAGE_DISCOVERY, "discovery_empty"), (PAGE_HISTORY, "history_empty")):
                 w._tabs.setCurrentIndex(index)
                 save(w, label, mode, (1280, 820))
             w.close()
@@ -429,21 +434,49 @@ def main() -> None:
         for mode in modes:
             theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
             w = make_window(None, (1280, 820))
-            w._tabs.setCurrentIndex(2)
+            w._tabs.setCurrentIndex(PAGE_HISTORY)
             save(w, "history_unavailable", mode, (1280, 820))
             w.close()
             bad = Store.open(os.path.join(WORK, "bad.db"))
             bad.list_verification_runs = lambda *a, **k: (_ for _ in ()).throw(storage.StorageError("The database is locked."))
             w = make_window(bad, (1280, 820))
-            w._tabs.setCurrentIndex(2)
+            w._tabs.setCurrentIndex(PAGE_HISTORY)
             w._history_view.refresh()
             save(w, "history_failed", mode, (1280, 820))
             w.close()
             bad.close()
+    if want("dashboard_scenarios"):  # a library nobody has verified yet, and one whose history cannot be read
+        fresh_files = Path(WORK) / "Unverified"
+        fresh_files.mkdir(exist_ok=True)
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            fresh_store = Store.open(os.path.join(WORK, f"fresh_{mode}.db"))
+            for i, name in enumerate(("Notes.txt", "Photo 001.jpg", "Photo 002.jpg", "Draft.docx")):
+                path = fresh_files / f"{mode}_{name}"
+                path.write_bytes(bytes([i + 1]) * 300)
+                if i == 3:
+                    fresh_store.add_registration_without_baseline(path, path.stat().st_size)
+                else:
+                    fresh_store.add_registration(hash_file(path))
+            for size in sizes:
+                w = make_window(fresh_store, size)
+                w._tabs.setCurrentIndex(PAGE_DASHBOARD)
+                pump(250)
+                save(w, "dashboard_unverified", mode, size)
+                w.close()
+            fresh_store.close()
+            broken = Store.open(os.path.join(WORK, f"fresh_{mode}.db"))
+            broken.verification_overview = lambda *a, **k: (_ for _ in ()).throw(storage.StorageError("The database is locked."))
+            w = make_window(broken, (1280, 820))
+            w._tabs.setCurrentIndex(PAGE_DASHBOARD)
+            pump(250)
+            save(w, "dashboard_history_unreadable", mode, (1280, 820))
+            w.close()
+            broken.close()
     if want("theme_switch"):
         theme.set_mode(ThemeMode.LIGHT)
         w = make_window(store, (1280, 820))
-        w._tabs.setCurrentIndex(0)
+        w._tabs.setCurrentIndex(PAGE_FILES)
         w._list.select_ids([store.get_by_path(files["03 - Harbor Lights.flac"]).id])
         save(w, "theme_switch_1_light", "live", (1280, 820))
         theme.set_mode(ThemeMode.DARK)  # the same open window, switched while it is showing
