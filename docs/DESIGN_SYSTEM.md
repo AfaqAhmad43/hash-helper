@@ -58,6 +58,13 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
   cards on the page colour; one card per job.
 * **Operation bar** under the header on every page: the status line and, while something runs, a card with the progress bar and
   Cancel. It is global, so an operation can always be cancelled.
+* **Verification history page:** a one-line info banner, a toolbar (the exact "Showing N runs" count, **Refresh History**, **Load
+  Older Runs**), then a master/detail row: a compact runs list (Started, State chip, Files, Saved) at 500 px on the left and the
+  selected run on the right, stacked (list above, a third of the height) below 1000 px of page width. The run is a card: title, state
+  chip, relative Started / Ended / Files facts (exact times in tooltips), outcome chips, one sentence on how it ended, then the targets
+  table, which hides its recorded hash, baseline, path, detail and check time in that order when narrow (the file name's tooltip
+  carries them, labelled as recorded history). A short window scrolls the run instead of squeezing it. "Nothing recorded yet",
+  "History is unavailable" and "History could not be loaded" are three different empty states; a failure is never drawn as empty.
 * **Folder discovery page:** a scan card (folder path, one status line, *Include hidden files*), a one-line info note, then either a
   centred state card (before the first scan, scanning, nothing found, cancelled with nothing found, failed; one optional action) or
   the results: a **registration bar** (a selection bar: the selected count, *Select all eligible*, *Clear*, then the secondary

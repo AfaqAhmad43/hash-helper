@@ -323,13 +323,13 @@ def test_previous_run_details_are_never_shown_under_a_newly_selected_run(app, tm
         pump(app, lambda: gate.entered.is_set())
         app.processEvents()
         assert shown_files(view) == [] and view._detail_cache is None  # A's rows are gone at once, not kept until B arrives
-        assert f"#{run_b}" in view._summary.text() and "Loading" in view._summary.text()
+        assert f"#{run_b}" in view._summary_title.text() and "Loading" in view._note.text() and not view._note.isHidden()
 
         select_run(app, view, run_a)  # changes its mind while B is still loading: B's late answer is stale
         assert shown_files(view) == []
         gate.release.set()
         pump(app, lambda: shown_files(view) == ["a.bin"])
-        assert "Loading" not in view._summary.text()
+        assert view._note.isHidden() and f"#{run_a}" in view._summary_title.text()
         for _ in range(20):  # B's answer was dropped, never rendered
             app.processEvents()
         assert shown_files(view) == ["a.bin"] and seen == [run_b, run_a]

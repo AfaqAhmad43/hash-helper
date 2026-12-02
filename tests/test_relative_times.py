@@ -315,9 +315,9 @@ def test_the_history_detail_and_summary_give_exact_local_times_and_utc_in_the_to
     view.refresh()
     view._runs_table.selectRow(1)
     app.processEvents()
-    summary = view._summary.text()
-    assert re.search(r"started \d{4}-\d\d-\d\d \d\d:\d\d:\d\d \(UTC[+-]\d\d:\d\d\), (just now|\d+ \w+ ago)\.", summary)
-    assert view._summary.toolTip().splitlines()[1].endswith(" UTC")
+    assert is_age(view._started_value.text())  # the summary card says how long ago ...
+    tip = view._started_value.toolTip().splitlines()  # ... and the tooltip the exact local time, with its UTC offset, then UTC
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \(UTC[+-]\d\d:\d\d\)", tip[0]) and tip[1].endswith(" UTC")
     detail = view._detail_table
     checked = [detail.item(r, 3).text() for r in range(detail.rowCount())]
     assert any(is_age(t) for t in checked)

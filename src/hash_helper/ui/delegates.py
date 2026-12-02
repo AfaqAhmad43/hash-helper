@@ -24,7 +24,7 @@ from . import tokens as tk
 STATUS_KEY_ROLE = Qt.ItemDataRole.UserRole + 1  # the status key drawn as a dot in front of a cell's text
 ROW_PROBLEM_ROLE = Qt.ItemDataRole.UserRole + 2  # the status key of a row that needs attention (edge bar), on column 0
 
-TEXT, MUTED, MONO, MONO_RIGHT, STATUS = "text", "muted", "mono", "mono_right", "status"
+TEXT, MUTED, MONO, MONO_RIGHT, STATUS, PROSE = "text", "muted", "mono", "mono_right", "status", "prose"  # PROSE: muted, cut at the end
 _PAD = 12
 _CHIP_H = 24
 _CHIP_ICON = 14
@@ -77,7 +77,7 @@ def install_table_style(view, columns: dict[int, str]) -> "TableDelegate":
 
 
 class TableDelegate(QStyledItemDelegate):
-    """``columns`` maps a column number to one of TEXT, MUTED, MONO, MONO_RIGHT, STATUS (default TEXT)."""
+    """``columns`` maps a column number to one of TEXT, MUTED, MONO, MONO_RIGHT, STATUS, PROSE (default TEXT)."""
 
     def __init__(self, columns: dict[int, str] | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -140,7 +140,7 @@ class TableDelegate(QStyledItemDelegate):
         text = "" if text is None else str(text)
         font = index.data(Qt.ItemDataRole.FontRole)
         font = QFont(font) if isinstance(font, QFont) else QFont(option.font)
-        colour = QColor(t.text if kind not in (MUTED,) else t.text_secondary) if enabled else QColor(t.disabled_text)
+        colour = QColor(t.text if kind not in (MUTED, PROSE) else t.text_secondary) if enabled else QColor(t.disabled_text)
         left = rect.left() + _PAD + (3 if index.column() == 0 else 0)
         right = rect.right() - _PAD
         align = Qt.AlignmentFlag.AlignVCenter | (
@@ -159,7 +159,7 @@ class TableDelegate(QStyledItemDelegate):
         painter.setPen(colour)
         text_rect = QRect(left, rect.top(), max(0, right - left), rect.height())
         # A status cell keeps the start of its sentence (the outcome) and gives up the end; other text is cut in the middle.
-        mode = Qt.TextElideMode.ElideRight if kind == STATUS else option.textElideMode
+        mode = Qt.TextElideMode.ElideRight if kind in (STATUS, PROSE) else option.textElideMode
         elided = painter.fontMetrics().elidedText(text, mode, text_rect.width())
         painter.drawText(text_rect, int(align), elided)
         if option.state & QStyle.StateFlag.State_HasFocus and enabled:

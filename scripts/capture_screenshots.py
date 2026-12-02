@@ -425,6 +425,21 @@ def main() -> None:
                 save(w, label, mode, (1280, 820))
             w.close()
             empty.close()
+    if want("history_problems"):  # the two empty states that are not "nothing recorded yet"
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            w = make_window(None, (1280, 820))
+            w._tabs.setCurrentIndex(2)
+            save(w, "history_unavailable", mode, (1280, 820))
+            w.close()
+            bad = Store.open(os.path.join(WORK, "bad.db"))
+            bad.list_verification_runs = lambda *a, **k: (_ for _ in ()).throw(storage.StorageError("The database is locked."))
+            w = make_window(bad, (1280, 820))
+            w._tabs.setCurrentIndex(2)
+            w._history_view.refresh()
+            save(w, "history_failed", mode, (1280, 820))
+            w.close()
+            bad.close()
     if want("theme_switch"):
         theme.set_mode(ThemeMode.LIGHT)
         w = make_window(store, (1280, 820))

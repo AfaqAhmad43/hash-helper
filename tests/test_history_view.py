@@ -91,7 +91,8 @@ def build_every_kind(store, tmp_path):
 
 def all_text(view):
     """Every piece of text the view shows (cells, tooltips, summary, banner, placeholder)."""
-    out = [view._banner.text(), view._placeholder.text(), view._summary.text()]
+    out = [view._banner.text(), view._placeholder.text(), view._summary.text(), view._summary_title.text(),
+           view._counts_value.text(), view._started_value.text(), view._ended_value.text(), view._note.text()]
     for table in (view._runs_table, view._detail_table):
         for r in range(table.rowCount()):
             for c in range(table.columnCount()):
@@ -273,13 +274,13 @@ def test_empty_history_shows_a_clear_placeholder(app, store):
     view = VerificationHistoryView(store)
     view.refresh()
     assert view._placeholder.text() == NO_HISTORY == "No verification has been recorded yet."
-    assert not view._splitter.isVisibleTo(view) and view._runs_table.rowCount() == 0
+    assert not view._master_detail.isVisibleTo(view) and view._runs_table.rowCount() == 0
     assert VerificationHistoryView(None)._placeholder.text() == NO_STORAGE
 
 
 def test_the_banner_says_what_the_view_is(app, store):
     view = VerificationHistoryView(store)
-    assert "recorded at the time" in view._banner.text() and "not the status in the Registered files list" in view._banner.text()
+    assert "recorded at the time" in view._banner.text() and "not the Registered files status" in view._banner.text()
     assert "changes nothing" in view._banner.text()
 
 
@@ -343,7 +344,7 @@ def test_cancelled_and_aborted_runs_show_saved_results_and_explicit_no_result_ta
     assert [view.detail_text(r, 2) for r in range(3)] == [
         "MATCH", "No result: not processed (run cancelled)", "No result: not processed (run cancelled)"
     ]
-    assert "Cancelled:" in view._summary.text() and "2 without a result" in view._summary.text()
+    assert "Cancelled:" in view._summary.text() and "2 without a result" in view._counts_value.text()
     view._runs_table.selectRow(1)  # run 4: aborted
     assert [view.detail_text(r, 2) for r in range(3)] == [
         "MISSING", "No result: not processed (run aborted)", "No result: not processed (run aborted)"
