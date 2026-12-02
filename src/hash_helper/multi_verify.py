@@ -5,8 +5,9 @@ EVERY eligible target were recorded (and each registration and baseline re-read)
 file is read. This controller then works through the targets sequentially:
 
 * Hashing uses the existing hashing code on a background thread, one file at a time. All
-  database access happens on the thread that owns the controller (SQLite connections are
-  thread-bound); only hashing runs on worker threads.
+  database access goes through the database thread (``dbthread``): this controller submits one command at a time and
+  continues in its reply callback on the controller's own (UI) thread. Only hashing runs on worker threads. The
+  pipeline is strictly sequential: hash, save, report, then the next file.
 * Each file's result is committed on its OWN, as soon as it is known, so a result that was
   saved survives a later cancellation, window close, or failure. The last target's result is
   committed together with the run's ``completed`` end.
@@ -28,17 +29,16 @@ outcome; every target has a result, and INCOMPLETE is a valid result):
   that can be written, and the unsaved result is reported as calculated-but-NOT-saved, never as
   saved.
 
-Cancellation boundary (the same rule as batch registration): everything that follows a hash result
-(the cancel check, the transaction, and recording the outcome) runs inside ONE slot on the
-controller's thread, and a cancel request from the window arrives on that thread as a separate
-event, so it takes effect either before that slot starts or after it has finished. The decision
-point is the cancel check immediately before the transaction: if the flag is set there nothing is
-saved for that file; if it passes, the transaction runs to its end and the file is reported by what
-the database holds.
+Cancellation boundary (the same rule as batch registration): the decision point is the cancel check
+immediately before the save command is SUBMITTED: if the flag is set there nothing is saved for that
+file; if it passes, the command is queued and runs to its end on the database thread (a submitted save
+is never skipped or interrupted), and the file is reported by what the database holds. A cancel that
+arrives while the save is queued or running is held until its reply, and then ends the run as cancelled.
 
 Closing the window calls ``abort()``: the hashing thread is stopped and waited for (at most one
 read of 1 MiB), nothing further is saved or reported, and the run is ended as cancelled if that can
-be written. A run whose end cannot be written simply shows as "No completion recorded".
+be written (that end command is a ``must_run`` command, accepted even while the database shuts down).
+A run whose end cannot be written simply shows as "No completion recorded".
 """
 
 from __future__ import annotations
@@ -48,6 +48,8 @@ from typing import Callable
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
+from .dbcommands import EndVerification, ErrorKind, RecordResult, Recorded, Reply, Settle
+from .dbthread import as_database
 from .hashing import HashingError, HashResult
 from .storage import (
     END_ABORTED,
@@ -62,8 +64,7 @@ from .storage import (
     REASON_RESULT_UNCONFIRMED,
     MultiRunStart,
     RunTarget,
-    StorageError,
-    Store,
+    FileHistory,
     StoredResult,
 )
 from .verification import CHANGED, compare_with_baseline, failure_result
@@ -146,12 +147,13 @@ class RunSummary:
 
 class VerificationRunner(QObject):
     progress = Signal(int, int, str)  # processed so far, total, name of the file now being verified ("" between)
-    file_saved = Signal(int)  # file id: its result is now in the database (the window re-reads the row from it)
+    file_saved = Signal(int)  # file id: its result is now in the database
+    row_changed = Signal(int, object)  # file id, its FileHistory read right after the commit (None if it could not be)
     finished = Signal(object)  # RunSummary
 
     def __init__(
         self,
-        store: Store,
+        store,  # a Database (a Store is accepted for tests and embedding and runs inline)
         start: MultiRunStart,
         make_worker: Callable[[str], QObject],
         parent: QObject | None = None,
@@ -159,7 +161,7 @@ class VerificationRunner(QObject):
         super().__init__(parent)
         if start.run_id is None or not start.targets:
             raise ValueError("a verification run needs at least one recorded target")
-        self._store = store
+        self._db = as_database(store)
         self._targets = list(start.targets)
         self._queue = list(start.targets)
         self._make_worker = make_worker  # builds a hashing worker for one path (signals: succeeded, failed, cancelled)
@@ -169,8 +171,9 @@ class VerificationRunner(QObject):
         self._done = False
         self._current: RunTarget | None = None
         self._current_is_last = False
-        self._saving = False  # a result transaction is in progress right now
-        self._cancel_end_pending = False  # the window closed during that transaction: end the run once it is over
+        self._saving = False  # a result save is queued or running right now
+        self._ending = False  # the run's end has been submitted; nothing else may end it
+        self._cancel_end_pending = False  # the window closed during that save: end the run once it is over
         self._worker: QObject | None = None
         self._thread: QThread | None = None
 
@@ -193,12 +196,14 @@ class VerificationRunner(QObject):
         self.request_cancel()
         self._release_worker()
         if self._saving:
-            # Persistence has already begun: that transaction is allowed to finish (it cannot be interrupted
-            # safely), and _save ends the run as cancelled right after it. Nothing further is started.
+            # The save has already been submitted: it is allowed to finish (it cannot be interrupted safely),
+            # and its reply ends the run as cancelled. Nothing further is started.
             self._cancel_end_pending = True
             return
         self._done = True
-        self._end_run(END_CANCELLED)  # best effort; if it cannot be written the run shows "No completion recorded"
+        if not self._ending:
+            self._ending = True
+            self._end_run(END_CANCELLED)  # best effort; if it cannot be written the run shows "No completion recorded"
 
     @property
     def is_finished(self) -> bool:
@@ -215,7 +220,7 @@ class VerificationRunner(QObject):
 
     @Slot()
     def _next(self) -> None:
-        if self._aborted or self._done:
+        if self._aborted or self._done or self._ending:
             return
         if self._cancel_requested:
             self._finish_cancelled()
@@ -316,10 +321,9 @@ class VerificationRunner(QObject):
         current_size: int | None = None,
         reason: str | None = None,
     ) -> None:
-        problem = ""
         self._saving = True
-        try:
-            stored = self._store.record_verification_result(
+        self._db.submit(
+            RecordResult(
                 target.run,
                 outcome,
                 current_sha256=current_sha256,
@@ -327,35 +331,47 @@ class VerificationRunner(QObject):
                 reason=reason,
                 detail=detail,
                 complete_run=self._current_is_last,
-            )
-        except Exception as exc:  # noqa: BLE001 - what happened is decided by what the database holds
-            self._saving = False
-            problem = str(exc) if isinstance(exc, StorageError) else f"Unexpected error: {exc}"
-            stored, confirmed = self._settle_after_save_failure(target)
-            if stored is None:  # not saved (or unknown): stop here, honestly
-                self._cancel_end_pending = False  # the run is ended as aborted instead
-                self._abort_run(target, outcome, detail, problem, confirmed)
+            ),
+            lambda reply: self._on_save_reply(target, outcome, detail, reply),
+        )
+
+    def _on_save_reply(self, target: RunTarget, outcome: str, detail: str, reply: Reply) -> None:
+        """The save command is over. What happened is decided by what the database holds, never by the error path."""
+        self._saving = False
+        pending_end, self._cancel_end_pending = self._cancel_end_pending, False
+        history: FileHistory | None = None
+        if reply.ok:
+            recorded: Recorded = reply.value
+            stored, history = recorded.stored, recorded.history
+        else:
+            problem = reply.error.message
+            settled = reply.settled
+            if settled is None:  # the command never ran (closing, or the database thread has failed)
+                never_ran = reply.error.kind in (ErrorKind.SHUTDOWN, ErrorKind.UNAVAILABLE)
+                state = Settle.NOT_SAVED if never_ran else Settle.UNKNOWN
+                held = None
+            else:
+                state, held = settled.state, settled.value
+            if state is Settle.SAVED and held is not None:  # an error followed the commit: the result stands
+                stored = held
+            else:  # not saved (or unknown): stop here, honestly
+                self._abort_run(target, outcome, detail, problem, confirmed=state is Settle.NOT_SAVED)
                 return
-        finally:
-            self._saving = False
-        self._record_saved(target, outcome, detail, stored)
-        if self._cancel_end_pending:  # the window closed while this result was being saved: the result stands
-            self._cancel_end_pending = False
+        self._record_saved(target, outcome, detail, stored, history)
+        if pending_end:  # the window closed while this result was being saved: the result stands
             self._done = True
-            if not self._current_is_last:  # the last result was committed together with the run's `completed` end
+            if not self._current_is_last and not self._ending:  # the last result was committed with the run's end
+                self._ending = True
                 self._end_run(END_CANCELLED)
 
-    def _settle_after_save_failure(self, target: RunTarget) -> tuple[StoredResult | None, bool]:
-        """After a failed save ask the database what it holds: (stored result or None, was the answer known?)."""
-        try:
-            return self._store.find_result(target.run), True
-        except Exception:  # noqa: BLE001 - any failure to ask means we cannot confirm
-            return None, False
-
-    def _record_saved(self, target: RunTarget, outcome: str, detail: str, stored: StoredResult) -> None:
+    def _record_saved(
+        self, target: RunTarget, outcome: str, detail: str, stored: StoredResult, history: FileHistory | None = None
+    ) -> None:
         # The outcome is fixed BEFORE anything that could fail while reporting it.
         self._summary.results.append(FileVerification(target.record.id, target.record.path, outcome, True, detail, stored))
         try:
+            if history is not None:
+                self.row_changed.emit(target.record.id, history)
             self.file_saved.emit(target.record.id)
             self.progress.emit(self._processed(), self._summary.total, "")
         finally:
@@ -372,33 +388,37 @@ class VerificationRunner(QObject):
             self._summary.notes.append(
                 "The database could not be read to check whether that result was saved, so it is not known."
             )
-        self._end_run(END_ABORTED, reason)
-        self._finish("aborted")
+        self._ending = True
+        self._end_run(END_ABORTED, reason, then=lambda: self._finish("aborted"))
 
     # -- ending -----------------------------------------------------------------------------------------
 
-    def _end_run(self, state: str, reason: str | None = None) -> bool:
-        """Write the run's end without a result. Returns False (and notes it) when it could not be written."""
-        try:
-            self._store.end_verification(self._targets[0].run, state, reason)
-        except Exception as exc:  # noqa: BLE001
-            if not self._aborted:
+    def _end_run(self, state: str, reason: str | None = None, then: Callable[[], None] | None = None) -> None:
+        """Submit the run's end (without a result). A failure is noted in the summary; ``then`` runs after the reply.
+
+        The end is a must-run command: it is accepted even while the application is shutting down.
+        """
+
+        def done(reply: Reply) -> None:
+            if not reply.ok and not self._aborted:
                 self._summary.notes.append(
-                    f"The end of the run could not be recorded ({str(exc).rstrip('.')}); "
+                    f"The end of the run could not be recorded ({reply.error.message.rstrip('.')}); "
                     "it shows as “No completion recorded”."
                 )
-            return False
-        return True
+            if then is not None:
+                then()
+
+        self._db.submit(EndVerification(self._targets[0].run, state, reason), done, must_run=True)
 
     def _finish_cancelled(self) -> None:
-        if self._done or self._aborted:
+        if self._done or self._aborted or self._ending:
             return
-        self._end_run(END_CANCELLED)
-        self._finish("cancelled")
+        self._ending = True
+        self._end_run(END_CANCELLED, then=lambda: self._finish("cancelled"))
 
     def _finish_completed_fallback(self) -> None:
-        self._end_run(END_ABORTED, "no_remaining_targets")
-        self._finish("aborted")
+        self._ending = True
+        self._end_run(END_ABORTED, "no_remaining_targets", then=lambda: self._finish("aborted"))
 
     def _finish(self, state: str) -> None:
         if self._done or self._aborted:
