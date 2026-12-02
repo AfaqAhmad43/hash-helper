@@ -1,15 +1,13 @@
 """PERSISTENCE responsiveness: saving a result must not freeze the window.
 
-Hashing runs on a worker thread, but every result is saved (committed) by a synchronous store call on the UI thread
-(see the cancellation-boundary rules in batch.py and multi_verify.py). On a slow or busy disk each commit therefore
-freezes the window for as long as its disk syncs take: measured at a median of 334 ms (worst about 1 s) on a hard disk,
-and 270 ms median under disk contention on an SSD.
+Every database read and write runs on the database thread (``dbthread``); the UI thread only submits commands and
+renders replies. Before that, results were committed by synchronous store calls on the UI thread, so on a slow or busy
+disk each commit froze the window for as long as its disk sync took (measured at a median of 334 ms, worst about 1 s,
+on a hard disk, and 270 ms median under disk contention on an SSD).
 
 These tests state the requirement and make it deterministic and machine-independent: every commit is slowed by a fixed
-delay (the sync of a slow disk), and the largest gap between timer ticks must stay small. They FAIL today, so they are
-recorded as strict expected failures with the reason. When the writer-thread slice lands they will pass, the strict
-marker then turns that into a failure on purpose, and the marker must be removed. They are NOT weakened to hide the
-stall, and the hashing-only guarantee is tested separately (test_batch.py).
+delay (the sync of a slow disk, applied to whichever thread commits), and the largest gap between timer ticks must stay
+small. They run against a REAL database thread. The hashing-only guarantee is tested separately (test_batch.py).
 """
 
 import time
@@ -19,7 +17,7 @@ import pytest
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
-from hash_helper import main_window
+from db_support import close_window, start_database, stop_database
 from hash_helper.main_window import MainWindow
 from hash_helper.storage import Store
 from multi_support import make_library, pump_until, wait_run
@@ -27,10 +25,6 @@ from test_batch import make_files, run_batch
 
 COMMIT_DELAY = 0.3  # seconds a (simulated) slow disk takes to sync one commit
 LIMIT = 0.2  # the window may not stop answering for longer than this
-KNOWN_DEFECT = (
-    "known defect: database commits run on the UI thread, so a slow disk freezes the window per saved file. "
-    "Fixed by the writer-thread slice, after which this strict marker must be removed."
-)
 
 
 @pytest.fixture(scope="session")
@@ -40,9 +34,26 @@ def app():
 
 @pytest.fixture
 def store(tmp_path):
+    """A store for SEEDING a library before the database thread takes over the file (closed when it does)."""
     s = Store.open(tmp_path / "responsive.db")
     yield s
     s.close()
+
+
+@pytest.fixture
+def open_database(app, tmp_path, store):
+    """Hand the file over to a real database thread (the startup handover); stopped again after the test."""
+    started = []
+
+    def start():
+        store.close()
+        database = start_database(tmp_path / "responsive.db")
+        started.append(database)
+        return database
+
+    yield start
+    for database in started:
+        stop_database(app, database)
 
 
 @pytest.fixture
@@ -96,51 +107,34 @@ def test_an_ordinary_loop_with_no_blocking_work_shows_small_gaps(app):
     assert ticker.worst_gap < LIMIT
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=KNOWN_DEFECT)
-def test_saving_batch_registrations_on_a_slow_disk_does_not_freeze_the_window(app, store, tmp_path, slow_disk):
+def test_saving_batch_registrations_on_a_slow_disk_does_not_freeze_the_window(app, open_database, tmp_path, slow_disk):
+    database = open_database()
     paths = make_files(tmp_path, 3)
     with Ticker() as ticker:
-        run = run_batch(app, store, paths, with_baseline=True)
+        run = run_batch(app, database, paths, with_baseline=True)
     assert run.summary.registered == 3  # the work itself is right, whatever the responsiveness
     assert ticker.worst_gap < LIMIT, f"the window stopped answering for {ticker.worst_gap * 1000:.0f} ms"
 
 
 @pytest.fixture
-def window(app, store):
-    w = MainWindow(store=store)
-    w.show()
-    app.processEvents()
-    yield w
-    w.close()
+def window_for(app, open_database):
+    """Build a window over a real database thread; closing it waits for the thread to stop."""
+    windows = []
+
+    def build():
+        w = MainWindow(database=open_database())
+        w.show()
+        pump_until(app, lambda: w._list_loaded)
+        windows.append(w)
+        return w
+
+    yield build
+    for w in windows:
+        close_window(app, w)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=KNOWN_DEFECT)
-def test_saving_multi_file_verification_results_on_a_slow_disk_does_not_freeze_the_window(app, window, store, tmp_path, monkeypatch):
-    make_library(store, tmp_path, [("a.bin", b"abc", True), ("b.bin", b"hello", True), ("c.bin", b"abc", True)])
-    window.refresh_list()
-    with monkeypatch.context() as m:
-        original = Store._transaction
-
-        @contextmanager
-        def slow(self):
-            with original(self):
-                yield
-                time.sleep(COMMIT_DELAY)
-
-        window.verify_all_registered()  # the run's own start is recorded here, before the heartbeat is measured
-        m.setattr(Store, "_transaction", slow)
-        with Ticker() as ticker:
-            wait_run(app, window)
-    assert not window._busy()
-    assert ticker.worst_gap < LIMIT, f"the window stopped answering for {ticker.worst_gap * 1000:.0f} ms"
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=KNOWN_DEFECT)
-def test_saving_a_single_file_verification_on_a_slow_disk_does_not_freeze_the_window(app, window, store, tmp_path, monkeypatch):
-    lib = make_library(store, tmp_path, [("a.bin", b"abc", True)])
-    window.refresh_list()
-    window.select_path(str(lib["a.bin"][1]))
-    window.verify_selected()  # the run's own start is recorded here, before the heartbeat is measured
+def slow_commits(monkeypatch):
+    """Every transaction on any thread takes COMMIT_DELAY to commit (the sync of a slow disk)."""
     original = Store._transaction
 
     @contextmanager
@@ -150,6 +144,28 @@ def test_saving_a_single_file_verification_on_a_slow_disk_does_not_freeze_the_wi
             time.sleep(COMMIT_DELAY)
 
     monkeypatch.setattr(Store, "_transaction", slow)
+
+
+def test_saving_multi_file_verification_results_on_a_slow_disk_does_not_freeze_the_window(app, window_for, store, tmp_path, monkeypatch):
+    make_library(store, tmp_path, [("a.bin", b"abc", True), ("b.bin", b"hello", True), ("c.bin", b"abc", True)])
+    window = window_for()
+    slow_commits(monkeypatch)  # from here on every commit (the run's start and each result) is slow
+    window.verify_all_registered()
+    pump_until(app, lambda: window._verifier is not None)  # the run's own start has been recorded; results come next
     with Ticker() as ticker:
+        wait_run(app, window)
+    assert not window._busy()
+    assert ticker.worst_gap < LIMIT, f"the window stopped answering for {ticker.worst_gap * 1000:.0f} ms"
+
+
+def test_saving_a_single_file_verification_on_a_slow_disk_does_not_freeze_the_window(app, window_for, store, tmp_path, monkeypatch):
+    lib = make_library(store, tmp_path, [("a.bin", b"abc", True)])
+    window = window_for()
+    window.select_path(str(lib["a.bin"][1]))
+    slow_commits(monkeypatch)
+    window.verify_selected()
+    with Ticker() as ticker:
+        pump_until(app, lambda: window._verify_run is not None or window._thread is not None)
         pump_until(app, lambda: not window._busy())
     assert ticker.worst_gap < LIMIT, f"the window stopped answering for {ticker.worst_gap * 1000:.0f} ms"
+    assert "saved to history" in window._values["Integrity status"].text().lower()

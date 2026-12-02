@@ -65,6 +65,22 @@ from PySide6.QtWidgets import (
 
 from . import __version__
 from .batch import BatchRegistrar, BatchSummary, FileOutcome
+from .dbcommands import (
+    AddInitialBaseline,
+    AddRegistration,
+    AddRegistrationWithoutBaseline,
+    BeginMultiVerification,
+    BeginVerification,
+    EndVerification,
+    ErrorKind,
+    GetByPath,
+    ListRegistered,
+    LoadList,
+    RecordResult,
+    Reply,
+    Settle,
+)
+from .dbthread import DbState, as_database
 from .discovery import DiscoveryResult
 from .discovery_view import NOT_REGISTERED, DiscoveredFileTable, DiscoveryWorker
 from .file_list import STATUS_FILTERS, RegisteredFileTable, format_utc
@@ -95,15 +111,11 @@ from .storage import (
     END_CANCELLED,
     OUTCOME_INCOMPLETE,
     REASON_RESULT_NOT_SAVED,
-    AlreadyRegisteredError,
-    BaselineExistsError,
     RegisteredFile,
     SCHEMA_VERSION,
     SKIP_NO_BASELINE,
     SKIP_NOT_REGISTERED,
     SkippedTarget,
-    StorageError,
-    Store,
     StoredResult,
     VerificationRun,
     path_key,
@@ -246,15 +258,31 @@ class HashWorker(QObject):
 
 class MainWindow(QMainWindow):
     def __init__(
-        self, store: Store | None = None, storage_problem: str | None = None, theme: ThemeManager | None = None
+        self,
+        store=None,
+        storage_problem: str | None = None,
+        theme: ThemeManager | None = None,
+        *,
+        database=None,
     ) -> None:
+        """``database`` is the application's ``Database`` (the database thread). ``store`` is for tests and embedding:
+        a ``Store`` given here is served inline, with the same commands and the same replies."""
         super().__init__()
         self._theme = theme
         self.setWindowTitle(f"Hash-Helper {__version__}")
         self.setMinimumWidth(820)
         self.resize(1280, 820)  # the navigation rail takes 224 px of it
 
-        self._store = store
+        self._db = as_database(database if database is not None else store, parent=self)
+        self._db_ops = 0  # window-level database operations whose replies have not arrived: the window is busy
+        self._list_generation = 0  # the newest list refresh wins; an older reply is dropped
+        self._list_loaded = False
+        self._close_pending = False  # the window is waiting for the database thread before it closes
+        self._db_stopped = self._db is None or self._db.state is DbState.STOPPED
+        if self._db is not None:
+            self._db.stopped.connect(self._on_db_stopped)
+            self._db.shutdownWarning.connect(self._on_db_warning)
+            self._db.failed.connect(self._on_db_failed)
         self._storage_problem = storage_problem
         self._selected_path: str | None = None
         self._mode = _MODE_HASH
@@ -523,7 +551,7 @@ class MainWindow(QMainWindow):
         discovery_layout.addWidget(discovery_hint)
         self._discovery_box = discovery_box
 
-        self._history_view = VerificationHistoryView(self._store)  # read-only: it never writes to the database
+        self._history_view = VerificationHistoryView(self._db)  # read-only: it never writes to the database
         self._tabs = PageStack()
         self._tabs.addTab(list_box, _PAGES[0][0])
         self._tabs.addTab(discovery_box, _PAGES[1][0])
@@ -621,12 +649,15 @@ class MainWindow(QMainWindow):
         self._progress.setValue(0)
         if self._closing:
             return
+        if self._db is not None:
+            self._db_call(ListRegistered(), lambda reply: self._show_scan(result, reply))
+        else:
+            self._show_scan(result, None)
+
+    def _show_scan(self, result: DiscoveryResult, reply: Reply | None) -> None:
         registered = {}
-        if self._store is not None:
-            try:
-                registered = {path_key(r.path): r for r in self._store.list_registered()}
-            except StorageError:
-                pass  # the preview still works; registration state just shows as not registered
+        if reply is not None and reply.ok:  # if it could not be read the preview still works; files show as not registered
+            registered = {path_key(r.path): r for r in reply.value}
         self._discovery_table.show_result(result, registered)
         summary = _scan_summary(result)
         self._discovery_summary.setText(summary)
@@ -651,13 +682,41 @@ class MainWindow(QMainWindow):
 
     def _busy(self) -> bool:
         """True while any operation (hashing, a scan, or a batch) is running."""
-        return self._thread is not None or self._batch is not None or self._verifier is not None
+        return (
+            self._thread is not None or self._batch is not None or self._verifier is not None or self._db_ops > 0
+        )
+
+    @property
+    def _has_db(self) -> bool:
+        """Is there a usable database? (None when storage could not be opened; unusable once the thread has failed.)"""
+        return self._db is not None and self._db.state is not DbState.FAILED
+
+    def _db_call(self, command, handler, *, must_run: bool = False) -> None:
+        """Submit a command; ``handler(reply)`` runs on the UI thread. The window counts as busy until the reply.
+
+        The count drops BEFORE the handler runs, so a handler can start the next step (or the next command) at once;
+        replies that arrive after the window began closing are discarded, except for ``must_run`` ones.
+        """
+        self._db_ops += 1
+
+        def done(reply: Reply) -> None:
+            self._db_ops -= 1
+            try:
+                if not self._closing or must_run:
+                    handler(reply)
+            finally:
+                if not self._closing:
+                    self._update_buttons()
+
+        self._db.submit(command, done, must_run=must_run)
+        if self._db_ops:
+            self._update_buttons()  # disabled from the moment the command is queued, not when it is answered
 
     def _startup_message(self) -> str:
         message = "Select a file to review it."
-        if self._store is not None and self._store.migrated_from is not None:
+        if self._db is not None and self._db.migrated_from is not None:
             message = (
-                f"The local database was upgraded from schema version {self._store.migrated_from} "
+                f"The local database was upgraded from schema version {self._db.migrated_from} "
                 f"to {SCHEMA_VERSION}. No registrations or baselines were changed. " + message
             )
         return message
@@ -717,7 +776,7 @@ class MainWindow(QMainWindow):
         Every file is re-checked, hashed (if requested) and saved on its own, so a
         problem with one file never affects the others.
         """
-        if self._busy() or self._store is None:
+        if self._busy() or self._db is None:
             return
         files = self._discovery_table.selected_eligible_files()
         if not files:
@@ -764,7 +823,7 @@ class MainWindow(QMainWindow):
             self._discovery_table.set_batch_outcome(path, "Queued")
         self._mode = _MODE_BATCH
         self._batch = BatchRegistrar(
-            self._store, paths, with_baseline, make_worker=lambda path: HashWorker(path), parent=self
+            self._db, paths, with_baseline, make_worker=lambda path: HashWorker(path), parent=self
         )
         self._batch.progress.connect(self._on_batch_progress)
         self._batch.file_finished.connect(self._on_batch_file)
@@ -819,7 +878,7 @@ class MainWindow(QMainWindow):
 
     def register_discovered(self, with_baseline: bool) -> None:
         """Register the selected discovered file through the existing authorized workflows."""
-        if self._busy() or self._store is None:
+        if self._busy() or self._db is None:
             return
         entry = self._discovery_table.selected_file()
         if entry is None:
@@ -866,14 +925,16 @@ class MainWindow(QMainWindow):
         """Hash a registered file and compare it with its trusted baseline (read-only)."""
         if self._busy() or self._selected_path is None:
             return
-        if self._store is None:
+        if self._db is None:
             self._status.setText("Verification is unavailable: local storage could not be opened.")
             return
-        try:
-            record = self._store.get_by_path(self._selected_path)
-        except StorageError as exc:
-            self._status.setText(f"Verification failed: {exc}")
+        self._db_call(GetByPath(self._selected_path), self._verify_after_lookup)
+
+    def _verify_after_lookup(self, reply: Reply) -> None:
+        if not reply.ok:
+            self._status.setText(f"Verification failed: {reply.error.message}")
             return
+        record = reply.value
         if record is None:
             self._status.setText(
                 "This file is not registered, so it cannot be verified. Registering it, and "
@@ -890,21 +951,26 @@ class MainWindow(QMainWindow):
                 "and choose “Create Baseline…”."
             )
             return
-        try:
-            run = self._store.begin_verification(record.id, record.baseline_sha256 or "")
-        except StorageError as exc:
+        self._db_call(
+            BeginVerification(record.id, record.baseline_sha256 or ""),
+            lambda reply: self._verify_after_begin(record, reply),
+        )
+
+    def _verify_after_begin(self, record: RegisteredFile, reply: Reply) -> None:
+        if not reply.ok:
             self.refresh_list()
             self._status.setText(
-                f"Verification did not start: {_sentence(str(exc))} The file was not read, and no result was produced."
+                f"Verification did not start: {_sentence(reply.error.message)} "
+                "The file was not read, and no result was produced."
             )
             return
         self._verify_record = record
-        self._verify_run = run
+        self._verify_run = reply.value
         self._start(_MODE_VERIFY)
 
     def verify_list_selection(self) -> None:
         """Verify the file selected in the registered-file list (same path as the button above)."""
-        if self._busy() or self._store is None:
+        if self._busy() or self._db is None:
             return
         record = self._list.selected_record()
         if record is None:
@@ -917,7 +983,7 @@ class MainWindow(QMainWindow):
 
     def verify_selected_files(self) -> None:
         """Verify every selected registered file that has a trusted baseline, as one multi-file run."""
-        if self._busy() or self._store is None:
+        if self._busy() or self._db is None:
             return
         records = self._list.selected_records()
         if not records:
@@ -930,13 +996,15 @@ class MainWindow(QMainWindow):
 
         The files are read from the database NOW, not taken from what the list shows, which may be stale.
         """
-        if self._busy() or self._store is None:
+        if self._busy() or self._db is None:
             return
-        try:
-            ids = [r.id for r in self._store.list_registered()]
-        except StorageError as exc:
-            self._status.setText(f"Verification did not start: {_sentence(str(exc))} No file was read.")
+        self._db_call(ListRegistered(), self._verify_all_listed)
+
+    def _verify_all_listed(self, reply: Reply) -> None:
+        if not reply.ok:
+            self._status.setText(f"Verification did not start: {_sentence(reply.error.message)} No file was read.")
             return
+        ids = [r.id for r in reply.value]
         if not ids:
             self.refresh_list()
             self._status.setText("No files are registered, so there is nothing to verify.")
@@ -962,14 +1030,17 @@ class MainWindow(QMainWindow):
 
     def _start_multi_verification(self, ids: list[int]) -> None:
         """Preflight and start. Registrations and baselines are re-read inside the start transaction."""
-        try:
-            started = self._store.begin_multi_verification(ids)  # type: ignore[union-attr]
-        except StorageError as exc:
+        self._db_call(BeginMultiVerification(tuple(ids)), lambda reply: self._multi_started(ids, reply))
+
+    def _multi_started(self, ids: list[int], reply: Reply) -> None:
+        if not reply.ok:
             self.refresh_list()
             self._status.setText(
-                f"Verification did not start: {_sentence(str(exc))} No file was read, and no result was produced."
+                f"Verification did not start: {_sentence(reply.error.message)} "
+                "No file was read, and no result was produced."
             )
             return
+        started = reply.value
         skipped = self._skipped_text(started.skipped)
         if started.run_id is None:
             self.refresh_list()
@@ -983,9 +1054,9 @@ class MainWindow(QMainWindow):
         self._digest.clear()
         self._progress.setValue(0)
         self._values["Integrity status"].setText(f"Verifying {_plural(len(started.targets), 'file')}…")
-        self._verifier = VerificationRunner(self._store, started, lambda path: HashWorker(path), parent=self)
+        self._verifier = VerificationRunner(self._db, started, lambda path: HashWorker(path), parent=self)
         self._verifier.progress.connect(self._on_multi_progress)
-        self._verifier.file_saved.connect(self._on_multi_file_saved)
+        self._verifier.row_changed.connect(self._on_multi_row)
         self._verifier.finished.connect(self._on_multi_finished)
         self._status.setText(
             f"Verifying {_plural(len(started.targets), 'eligible file')} one after another"
@@ -1002,15 +1073,13 @@ class MainWindow(QMainWindow):
         if name:
             self._status.setText(f"Verifying file {done + 1} of {total}: {name} …")
 
-    @Slot(int)
-    def _on_multi_file_saved(self, file_id: int) -> None:
-        """A result was committed: show that file's row from the DATABASE (never from what was calculated)."""
-        if self._store is None or self._closing:
+    @Slot(int, object)
+    def _on_multi_row(self, file_id: int, history) -> None:
+        """A result was committed: show that file's row from the DATABASE (read right after the commit, never from
+        what was calculated). If the row could not be read the full refresh when the run finishes shows the stored state."""
+        if self._closing:
             return
-        try:
-            self._list.update_history(file_id, self._store.verification_overview([file_id]).get(file_id))
-        except StorageError:
-            pass  # the full refresh when the run finishes shows the stored state
+        self._list.update_history(file_id, history)
 
     @Slot(object)
     def _on_multi_finished(self, summary: RunSummary) -> None:
@@ -1039,17 +1108,19 @@ class MainWindow(QMainWindow):
         Needs explicit authorization first. The file is then hashed with the
         existing hashing code, and only a successful hash is recorded.
         """
-        if self._busy() or self._store is None:
+        if self._busy() or self._db is None:
             return
         listed = self._list.selected_record()
         if listed is None:
             self._status.setText("Select a registered file in the list first.")
             return
-        try:
-            record = self._store.get_by_path(listed.path)  # the list may be out of date
-        except StorageError as exc:
-            self._status.setText(f"Baseline creation failed: {exc}")
+        self._db_call(GetByPath(listed.path), self._baseline_after_lookup)  # the list may be out of date
+
+    def _baseline_after_lookup(self, reply: Reply) -> None:
+        if not reply.ok:
+            self._status.setText(f"Baseline creation failed: {reply.error.message}")
             return
+        record = reply.value
         if record is None:
             self.refresh_list()
             self._status.setText("This file is no longer registered. Nothing was recorded.")
@@ -1082,7 +1153,7 @@ class MainWindow(QMainWindow):
 
     def refresh_list(self) -> None:
         """Reload the registered files from the database (read-only)."""
-        if self._store is None:
+        if self._db is None:
             self._rail.set_footer("Storage unavailable", "Registration is turned off.", ok=False)
             self._list.setVisible(False)
             self._list_filter_bar.setVisible(False)
@@ -1094,21 +1165,33 @@ class MainWindow(QMainWindow):
             )
             self._list_note.setVisible(True)
             return
-        try:
-            records = self._store.list_registered()
-        except StorageError as exc:
+        if not self._list_loaded:  # until the first answer arrives, say so instead of "No files registered yet"
+            self._list.setVisible(False)
+            self._list_filter_bar.setVisible(False)
+            self._list_note.set_compact(False)
+            self._list_note.set_title("Loading registered files…")
+            self._list_note.set_icon("refresh-cw")
+            self._list_note.setText("Reading the local database.")
+            self._list_note.setVisible(True)
+        self._list_generation += 1
+        generation = self._list_generation
+        self._db.submit(LoadList(), lambda reply: self._on_list_loaded(generation, reply))
+
+    def _on_list_loaded(self, generation: int, reply: Reply) -> None:
+        if generation != self._list_generation or self._closing:
+            return  # a newer refresh is on its way, or the window is closing
+        if not reply.ok:
+            if reply.error.kind in (ErrorKind.SHUTDOWN,):
+                return
             self._rail.set_footer("Database problem", "The list could not be loaded.", ok=False)
             self._list_note.set_compact(False)
             self._list_note.set_title("The list could not be loaded")
             self._list_note.set_icon("triangle-exclamation-point")
-            self._list_note.setText(f"The registered-file list could not be loaded: {exc}")
+            self._list_note.setText(f"The registered-file list could not be loaded: {reply.error.message}")
             self._list_note.setVisible(True)
             return
-        history_problem = None
-        try:
-            history = self._store.verification_overview()
-        except StorageError as exc:
-            history, history_problem = None, str(exc)
+        self._list_loaded = True
+        records, history, history_problem = reply.value.records, reply.value.history, reply.value.history_problem
         self._list.load(records, history)
         self._rail.set_footer("Database ready", f"{len(records):,} registered file{'s' if len(records) != 1 else ''}")
         self._list.setVisible(bool(records))
@@ -1247,12 +1330,14 @@ class MainWindow(QMainWindow):
         """Ask for explicit authorization, then hash and register with a baseline."""
         if self._busy() or self._selected_path is None:
             return
-        if self._store is None:
+        if self._db is None:
             self._status.setText("Registration is unavailable: local storage could not be opened.")
             return
-        if self._already_registered():
-            return
-        if not self._confirm_registration(self._selected_path):
+        path = self._selected_path
+        self._check_unregistered(lambda: self._register_confirmed(path))
+
+    def _register_confirmed(self, path: str) -> None:
+        if not self._confirm_registration(path):
             self._status.setText("Registration cancelled. Nothing was recorded.")
             return
         self._start(_MODE_REGISTER)
@@ -1265,12 +1350,13 @@ class MainWindow(QMainWindow):
         """
         if self._busy() or self._selected_path is None:
             return
-        if self._store is None:
+        if self._db is None:
             self._status.setText("Registration is unavailable: local storage could not be opened.")
             return
-        if self._already_registered():
-            return
         path = self._selected_path
+        self._check_unregistered(lambda: self._register_without_baseline_confirmed(path))
+
+    def _register_without_baseline_confirmed(self, path: str) -> None:
         if not self._confirm_registration_without_baseline(path):
             self._status.setText("Registration cancelled. Nothing was recorded.")
             return
@@ -1285,14 +1371,16 @@ class MainWindow(QMainWindow):
         if not stat.S_ISREG(info.st_mode):
             self._status.setText("Registration failed: this is not a regular file. Nothing was recorded.")
             return
-        try:
-            record = self._store.add_registration_without_baseline(path, info.st_size)
-        except AlreadyRegisteredError as exc:
-            self._status.setText(str(exc))
+        self._db_call(AddRegistrationWithoutBaseline(path, info.st_size), self._without_baseline_saved)
+
+    def _without_baseline_saved(self, reply: Reply) -> None:
+        if not reply.ok:
+            if reply.error.kind is ErrorKind.ALREADY_REGISTERED:
+                self._status.setText(reply.error.message)
+            else:
+                self._status.setText(f"Registration failed: {reply.error.message}")
             return
-        except StorageError as exc:
-            self._status.setText(f"Registration failed: {exc}")
-            return
+        record = reply.value
         self._digest.clear()
         self.refresh_list()  # the new file appears in the list as UNVERIFIED
         self._list.select_id(record.id)
@@ -1307,16 +1395,18 @@ class MainWindow(QMainWindow):
         )
         self._update_buttons()
 
-    def _already_registered(self) -> bool:
-        """Explain and return True if the selected file is already registered (or the lookup failed)."""
-        assert self._store is not None and self._selected_path is not None
-        try:
-            existing = self._store.get_by_path(self._selected_path)
-        except StorageError as exc:
-            self._status.setText(f"Registration failed: {exc}")
-            return True
+    def _check_unregistered(self, proceed) -> None:
+        """Look the selected file up NOW; explain and stop if it is already registered (or the lookup failed), else ``proceed()``."""
+        self._db_call(GetByPath(self._selected_path), lambda reply: self._after_registration_check(reply, proceed))
+
+    def _after_registration_check(self, reply: Reply, proceed) -> None:
+        if not reply.ok:
+            self._status.setText(f"Registration failed: {reply.error.message}")
+            return
+        existing = reply.value
         if existing is None:
-            return False
+            proceed()
+            return
         self._values["Registration"].setText(f"Already registered on {existing.registered_at} (UTC)")
         self._discovery_table.mark_registered(existing.path, existing)  # keep the preview accurate
         if existing.baseline_sha256 is None:
@@ -1328,7 +1418,6 @@ class MainWindow(QMainWindow):
             self._status.setText(
                 "This file is already registered. Its record and baseline were not changed."
             )
-        return True
 
     def _confirm_registration(self, path: str) -> bool:
         """Explicit authorization for registration AND initial baseline creation."""
@@ -1502,17 +1591,33 @@ class MainWindow(QMainWindow):
         message says the outcome could not be confirmed. A result that is not in the
         database never appears in the list.
         """
+        self._db_call(
+            RecordResult(
+                run, outcome, current_sha256=current_sha256, current_size=current_size, reason=reason, detail=detail
+            ),
+            lambda reply: self._after_save(run, outcome, detail, reply),
+        )
+
+    def _after_save(self, run: VerificationRun, outcome: str, detail: str, reply: Reply) -> None:
         saved: StoredResult | None = None
         problem = ""
-        try:
-            saved = self._store.record_verification_result(  # type: ignore[union-attr]
-                run, outcome, current_sha256=current_sha256, current_size=current_size, reason=reason, detail=detail
-            )
-        except StorageError as exc:
-            problem = _sentence(str(exc))
-            saved, confirmed = self._settle_after_save_failure(run)
+        if reply.ok:
+            saved, confirmed = reply.value.stored, True
         else:
-            confirmed = True
+            problem = _sentence(reply.error.message)
+            settled = reply.settled
+            if settled is None:  # the command never ran (closing, or the database thread failed) or was not asked
+                never_ran = reply.error.kind in (ErrorKind.SHUTDOWN, ErrorKind.UNAVAILABLE)
+                state, held = (Settle.NOT_SAVED if never_ran else Settle.UNKNOWN), None
+            else:
+                state, held = settled.state, settled.value
+            if state is Settle.SAVED and held is not None:  # an error followed the commit: the result stands
+                saved, confirmed = held, True
+            elif state is Settle.NOT_SAVED:
+                confirmed = True
+                self._end_run(run, END_ABORTED, REASON_RESULT_NOT_SAVED)  # best effort; may show as "No completion recorded"
+            else:
+                confirmed = False
         self.refresh_list()
         label = "Could not be completed" if outcome == OUTCOME_INCOMPLETE else outcome
         if saved is not None:
@@ -1536,78 +1641,74 @@ class MainWindow(QMainWindow):
                 "this result is in the verification history."
             )
 
-    def _settle_after_save_failure(self, run: VerificationRun) -> tuple[StoredResult | None, bool]:
-        """After a failed save, ask the database what it holds: (the stored result or None, answer known?)."""
-        try:
-            held = self._store.find_result(run)  # type: ignore[union-attr]
-        except StorageError:
-            return None, False
-        if held is None:
-            self._end_run(run, END_ABORTED, REASON_RESULT_NOT_SAVED)  # best effort; may show as "no completion recorded"
-        return held, True
+    def _end_run(self, run: VerificationRun, state: str, reason: str | None = None, then=None) -> None:
+        """Record how a run ended without a result. ``then(problem)`` runs after the reply: a description of what went
+        wrong, or None on success. A must-run command: it is accepted even while the application shuts down."""
 
-    def _end_run(self, run: VerificationRun, state: str, reason: str | None = None) -> str | None:
-        """Record how a run ended without a result. Returns a problem description, or None on success."""
-        try:
-            self._store.end_verification(run, state, reason)  # type: ignore[union-attr]
-        except StorageError as exc:
-            return _sentence(str(exc))
-        return None
+        def done(reply: Reply) -> None:
+            if then is not None:
+                then(None if reply.ok else _sentence(reply.error.message))
+
+        self._db_call(EndVerification(run, state, reason), done, must_run=True)
 
     def _persist_baseline(self, result: HashResult) -> None:
         record, self._baseline_record = self._baseline_record, None
-        if self._store is None or record is None:  # cannot happen: the action requires both
+        if self._db is None or record is None:  # cannot happen: the action requires both
             self._digest.clear()
             self._status.setText("Baseline creation failed. Nothing was recorded.")
             return
-        try:
-            updated = self._store.add_initial_baseline(record.id, result)
-        except BaselineExistsError as exc:
+        self._db_call(AddInitialBaseline(record.id, result), self._baseline_saved)
+
+    def _baseline_saved(self, reply: Reply) -> None:
+        if not reply.ok:
             self._digest.clear()
-            self.refresh_list()
-            self._status.setText(str(exc))
-        except StorageError as exc:
-            self._digest.clear()
-            self._status.setText(f"Baseline creation failed: {_sentence(str(exc))} Nothing was recorded.")
-        else:
-            self.refresh_list()
-            self._list.select_id(updated.id)
-            self._note_registered(updated)
-            self._values["Registration"].setText(f"Registered on {updated.registered_at} (UTC)")
-            self._values["Baseline SHA-256"].setText(updated.baseline_sha256 or "—")
-            self._values["Integrity status"].setText(
-                f"{updated.status} — baseline created; not yet verified against it"
-            )
-            self._status.setText(
-                "Baseline created. The file's current SHA-256 is now its trusted baseline. "
-                "It has not been verified yet, so its status is UNVERIFIED; you can verify it now."
-            )
+            if reply.error.kind is ErrorKind.BASELINE_EXISTS:
+                self.refresh_list()
+                self._status.setText(reply.error.message)
+            else:
+                self._status.setText(f"Baseline creation failed: {_sentence(reply.error.message)} Nothing was recorded.")
+            return
+        updated = reply.value
+        self.refresh_list()
+        self._list.select_id(updated.id)
+        self._note_registered(updated)
+        self._values["Registration"].setText(f"Registered on {updated.registered_at} (UTC)")
+        self._values["Baseline SHA-256"].setText(updated.baseline_sha256 or "—")
+        self._values["Integrity status"].setText(
+            f"{updated.status} — baseline created; not yet verified against it"
+        )
+        self._status.setText(
+            "Baseline created. The file's current SHA-256 is now its trusted baseline. "
+            "It has not been verified yet, so its status is UNVERIFIED; you can verify it now."
+        )
 
     def _persist_registration(self, result: HashResult) -> None:
-        if self._store is None:  # cannot happen: registration requires storage
+        if self._db is None:  # cannot happen: registration requires storage
             self._status.setText("Registration failed: local storage is unavailable. Nothing was recorded.")
             return
-        try:
-            record = self._store.add_registration(result)
-        except AlreadyRegisteredError as exc:
+        self._db_call(AddRegistration(result), self._registration_saved)
+
+    def _registration_saved(self, reply: Reply) -> None:
+        if not reply.ok:
             self._digest.clear()
-            self._status.setText(str(exc))
-        except StorageError as exc:
-            self._digest.clear()
-            self._status.setText(f"Registration failed: {exc}")
-        else:
-            self.refresh_list()  # show the new registration in the list
-            self._list.select_id(record.id)
-            self._note_registered(record)
-            self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
-            self._values["Baseline SHA-256"].setText(record.baseline_sha256 or "—")
-            self._values["Integrity status"].setText(
-                f"{record.status} — baseline recorded; not yet verified against it"
-            )
-            self._status.setText(
-                "Registered. The initial SHA-256 baseline was created and saved. "
-                "The file has not been verified yet, so its status is UNVERIFIED."
-            )
+            if reply.error.kind is ErrorKind.ALREADY_REGISTERED:
+                self._status.setText(reply.error.message)
+            else:
+                self._status.setText(f"Registration failed: {reply.error.message}")
+            return
+        record = reply.value
+        self.refresh_list()  # show the new registration in the list
+        self._list.select_id(record.id)
+        self._note_registered(record)
+        self._values["Registration"].setText(f"Registered on {record.registered_at} (UTC)")
+        self._values["Baseline SHA-256"].setText(record.baseline_sha256 or "—")
+        self._values["Integrity status"].setText(
+            f"{record.status} — baseline recorded; not yet verified against it"
+        )
+        self._status.setText(
+            "Registered. The initial SHA-256 baseline was created and saved. "
+            "The file has not been verified yet, so its status is UNVERIFIED."
+        )
 
     @Slot(str, str)
     def _on_failed(self, message: str, reason: str) -> None:
@@ -1661,21 +1762,27 @@ class MainWindow(QMainWindow):
             self._status.setText("Cancelled. No baseline was created. Nothing was recorded.")
         elif mode == _MODE_VERIFY:
             self._values["Integrity status"].setText("—")
-            problem = self._end_run(run, END_CANCELLED) if run is not None else None
-            self.refresh_list()
-            self._status.setText(
-                "Cancelled. No verification result was produced."
-                + (
-                    f" The cancellation could not be recorded ({problem}) The attempt shows as “No completion recorded”."
-                    if problem
-                    else " The cancelled attempt is recorded in the history."
-                )
-            )
+            if run is not None:
+                self._end_run(run, END_CANCELLED, then=self._after_cancel_ended)
+            else:
+                self._after_cancel_ended(None)
         else:
             self._status.setText(
                 "Cancelled. No hash was produced."
                 + (" Nothing was recorded." if mode == _MODE_REGISTER else "")
             )
+        self._update_buttons()
+
+    def _after_cancel_ended(self, problem: str | None) -> None:
+        self.refresh_list()
+        self._status.setText(
+            "Cancelled. No verification result was produced."
+            + (
+                f" The cancellation could not be recorded ({problem}) The attempt shows as “No completion recorded”."
+                if problem
+                else " The cancelled attempt is recorded in the history."
+            )
+        )
         self._update_buttons()
 
     # -- helpers ---------------------------------------------------------------
@@ -1725,7 +1832,7 @@ class MainWindow(QMainWindow):
         self._hidden_checkbox.setEnabled(not busy)
         self._discovery_table.setEnabled(not busy)
         can_register = (
-            self._store is not None
+            self._has_db
             and not busy
             and self._discovery_table.selected_file() is not None
             and self._discovery_table.selected_registration_text() == NOT_REGISTERED
@@ -1733,7 +1840,7 @@ class MainWindow(QMainWindow):
         self._disc_register_button.setEnabled(can_register)
         self._disc_register_nobaseline_button.setEnabled(can_register)
         table = self._discovery_table
-        can_batch = self._store is not None and not busy and bool(table.selected_eligible_files())
+        can_batch = self._has_db and not busy and bool(table.selected_eligible_files())
         self._batch_baseline_button.setEnabled(can_batch)
         self._batch_nobaseline_button.setEnabled(can_batch)
         self._select_all_button.setEnabled(not busy and table.eligible_count() > 0)
@@ -1744,14 +1851,14 @@ class MainWindow(QMainWindow):
             f"eligible in this list: {table.eligible_count()}"
         )
         self._hash_button.setEnabled(has_file and not busy)
-        self._register_button.setEnabled(has_file and not busy and self._store is not None)
-        self._register_nobaseline_button.setEnabled(has_file and not busy and self._store is not None)
-        self._verify_button.setEnabled(has_file and not busy and self._store is not None)
+        self._register_button.setEnabled(has_file and not busy and self._has_db)
+        self._register_nobaseline_button.setEnabled(has_file and not busy and self._has_db)
+        self._verify_button.setEnabled(has_file and not busy and self._has_db)
         self._cancel_button.setEnabled(busy)
         self._copy_button.setEnabled(bool(self._digest.text()) and not busy)
         self._opbar.set_busy(busy)  # progress and Cancel appear with the operation, on every page
         self._panel.set_review_available(has_file)
-        has_store = self._store is not None
+        has_store = self._has_db
         self._list.setEnabled(not busy)  # no conflicting operations while one is running
         self._list_filter_bar.setEnabled(not busy)  # rows stay where they are while a run is saving results
         selected = self._list.selected_records()
@@ -1780,22 +1887,56 @@ class MainWindow(QMainWindow):
             thread.deleteLater()
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
-        self._closing = True  # results that arrive after this are discarded, never recorded
-        self._age_timer.stop()
-        if self._batch is not None:
-            self._batch.abort()  # cancel, wait for the hashing thread, and emit nothing more
-            self._batch = None
-        if self._verifier is not None:
-            self._verifier.abort()  # stop and wait for the hashing thread, end the run as cancelled, emit nothing
-            self._verifier = None
-        if self._thread is not None:
-            if self._worker is not None:
-                self._worker.request_cancel()
-            self._thread.quit()
-            self._thread.wait()
-        if self._verify_run is not None and self._store is not None:
-            # Whatever was hashed but not yet saved is discarded: the attempt ends as cancelled. If even that
-            # cannot be written, it simply shows as "No completion recorded"; nothing is ever half-saved.
-            self._end_run(self._verify_run, END_CANCELLED)
-            self._verify_run = None
+        if not self._closing:
+            self._closing = True  # results that arrive after this are discarded, never recorded
+            self._age_timer.stop()
+            if self._batch is not None:
+                self._batch.abort()  # cancel, wait for the hashing thread, and emit nothing more
+                self._batch = None
+            if self._verifier is not None:
+                self._verifier.abort()  # stop and wait for the hashing thread, end the run as cancelled, emit nothing
+                self._verifier = None
+            if self._thread is not None:
+                if self._worker is not None:
+                    self._worker.request_cancel()
+                self._thread.quit()
+                self._thread.wait()
+            if self._verify_run is not None and self._db is not None:
+                # Whatever was hashed but not yet saved is discarded: the attempt ends as cancelled. If even that
+                # cannot be written, it simply shows as "No completion recorded"; nothing is ever half-saved.
+                run, self._verify_run = self._verify_run, None
+                self._db.submit(EndVerification(run, END_CANCELLED), None, must_run=True)
+            if self._db is not None:
+                self._db.begin_shutdown()  # queued reads are answered "closing"; queued writes still run to their end
+                self._db.finish_when_idle()  # the thread stops once every submitted command has been answered
+        if self._db is not None and self._db.state is DbState.STOPPED:
+            self._db_stopped = True
+        if not self._db_stopped:
+            # A write may still be running on the database thread: it is never interrupted. Stay open, say why, and
+            # close from _on_db_stopped. (A warning is shown if this takes unusually long; nothing is ever forced.)
+            event.ignore()
+            self._close_pending = True
+            self.setWindowTitle(f"Hash-Helper {__version__} — closing")
+            self._status.setText("Closing: finishing the database write that is in progress. The window closes by itself.")
+            return
         super().closeEvent(event)
+
+    @Slot()
+    def _on_db_stopped(self) -> None:
+        self._db_stopped = True
+        if self._close_pending:
+            self._close_pending = False
+            QTimer.singleShot(0, self.close)
+
+    @Slot(str)
+    def _on_db_warning(self, message: str) -> None:
+        self._status.setText(message)
+
+    @Slot(str)
+    def _on_db_failed(self, message: str) -> None:
+        """The database connection failed for good: say so, and stop offering anything that needs it."""
+        if self._closing:
+            return
+        self._rail.set_footer("Database problem", "Restart Hash-Helper.", ok=False)
+        self._status.setText(message)
+        self._update_buttons()

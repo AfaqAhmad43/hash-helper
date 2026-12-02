@@ -223,7 +223,6 @@ def test_viewing_history_never_writes_to_the_database(app, store, db_path, tmp_p
         raise AssertionError("viewing history must never hash a file")
 
     monkeypatch.setattr(main_window, "hash_file", refuse)
-    monkeypatch.setattr(history_view, "StorageError", StorageError)
     view = VerificationHistoryView(store)
     with ReadOnlyProof(store, db_path) as proof:
         exercise_everything(view, store)
