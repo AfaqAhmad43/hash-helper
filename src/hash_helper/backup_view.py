@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import backup, timefmt
+from . import backup, restore, timefmt
 from .file_list import format_size_compact
 from .history_view import _item, _read_only_table
 from .settings import SettingsStore
@@ -43,7 +43,9 @@ BANNER = (
 )
 LOC_DESTINATION = "destination"
 LOC_SAFETY = "safety"
-TYPE_WORDS = {LOC_DESTINATION: "Backup", LOC_SAFETY: "Safety copy before upgrade"}
+LOC_PRE_RESTORE = "prerestore"
+TYPE_WORDS = {LOC_DESTINATION: "Backup", LOC_SAFETY: "Safety copy before upgrade", LOC_PRE_RESTORE: "Pre-restore backup"}
+KIND_OF = {LOC_DESTINATION: backup.KIND_MANUAL, LOC_SAFETY: backup.KIND_PRE_MIGRATION, LOC_PRE_RESTORE: backup.KIND_PRE_RESTORE}
 
 NOT_VALIDATED = "Not validated"
 VALIDATING = "Validating…"
@@ -70,6 +72,39 @@ def validation_label(result: backup.ValidationResult | None) -> str:
     if not result.valid:
         return "Invalid"
     return "Valid · older schema" if result.compatibility == backup.COMPAT_OLDER else "Valid"
+
+
+def restore_notice(read: restore.MarkerRead | None, outcome: restore.RestoreOutcome | None):
+    """What the restore card says, from the marker and what this start found. Returns ``None`` (no card) or
+    ``(level, title, text, buttons)``; ``buttons`` is a subset of {"cancel", "dismiss", "retry"}. Fixed sentences only."""
+    if read is None or read.status == "none":
+        return None
+    if read.status == "invalid":
+        return ("warning", "A pending-restore file is damaged",
+                f"It is {read.reason}. Hash-Helper does not apply it and does not remove it. Your database was not changed.", ())
+    marker = read.marker
+    name = marker.backup_file
+    deferred = outcome is not None and outcome.kind == restore.OUT_DEFERRED
+    if marker.state in restore.APPLICABLE:
+        text = (f"The restore from {name} is applied the next time Hash-Helper starts, before anything else, if no other "
+                "Hash-Helper window is running. Nothing has changed yet.")
+        if deferred:
+            text = (f"A restore from {name} was pending at this start, but other Hash-Helper windows are running, so it was "
+                    "not applied. Close them all and start Hash-Helper again. Nothing has changed.")
+        return ("info", "A restore is pending", text, ("cancel",))
+    reason = restore.REASONS.get(marker.outcome_code or "", "")
+    pre = f" The database it replaced is kept in the pre-restore backup {marker.safety_file}." if marker.safety_file else ""
+    if marker.state == restore.APPLIED:
+        found = outcome is not None and outcome.kind == restore.OUT_ALREADY_APPLIED
+        title = "Restore found already applied" if found else "Restore applied"
+        lead = "An earlier start completed this restore before it was interrupted." if found else "The database was restored."
+        return ("info", title, f"{lead} It was restored from {name}.{pre} No file on disk was changed.", ("dismiss",))
+    if marker.state == restore.NOT_APPLIED:
+        return ("warning", "Restore not applied",
+                f"The restore from {name} was not applied, and your database is unchanged: {reason}.{pre}", ("dismiss", "retry"))
+    return ("error", "Restore uncertain: the database was not opened",
+            f"It could not be established whether the restore from {name} was applied: {reason}.{pre} Hash-Helper has not "
+            "opened the database. Inspect it and the pre-restore backup, then acknowledge this to continue.", ("dismiss",))
 
 
 def compatibility_sentence(result: backup.ValidationResult) -> str:
@@ -145,11 +180,18 @@ class BackupView(QWidget):
     validated = Signal(object, object, str)  # BackupEntry, ValidationResult, location
     busyChanged = Signal()
     validationCancelled = Signal()
+    restoreRequested = Signal(str, object)  # location, BackupEntry: the user asked to restore from it
+    cancelRequestRequested = Signal()
+    dismissRequested = Signal()
+    retryRequested = Signal()
 
     def __init__(self, settings: SettingsStore, safety_folder: Path | None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._settings = settings
         self._safety_folder = Path(safety_folder) if safety_folder is not None else None
+        self._pre_restore_folder = (
+            self._safety_folder.parent / backup.PRE_RESTORE_FOLDER_NAME if self._safety_folder is not None else None)
+        self._restore_blocked = False  # a restore request or an unacknowledged outcome exists
         self._signals = _Signals()
         self._signals.scanned.connect(self._on_scanned)
         self._signals.validated.connect(self._on_validated)
@@ -212,7 +254,11 @@ class BackupView(QWidget):
         self._safety = _Section(
             "Safety copies before upgrades",
             "No safety copy has been made yet. One is made automatically before the database is upgraded.", LOC_SAFETY)
-        for section in (self._backups, self._safety):
+        self._prerestore = _Section(
+            "Pre-restore backups",
+            "None yet. One is made automatically, and validated, before a restore replaces the database.", LOC_PRE_RESTORE)
+        self._sections = (self._backups, self._safety, self._prerestore)
+        for section in self._sections:
             section.table.itemSelectionChanged.connect(lambda s=section: self._on_selected(s))
             section.others.itemSelectionChanged.connect(lambda s=section: self._on_other_selected(s))
 
@@ -239,20 +285,53 @@ class BackupView(QWidget):
         title_row.setSpacing(10)
         title_row.addWidget(self._title, 1)
         title_row.addWidget(self._chip, 0, Qt.AlignmentFlag.AlignTop)
+        self._restore_button = QPushButton("Restore…")
+        self._restore_button.setToolTip(
+            "Shows what restoring this backup would replace, and asks you to confirm. Nothing changes until the next start.")
+        self._restore_button.clicked.connect(self._on_restore_clicked)
+        bind_icon(self._restore_button, "rotate-ccw-clock", "text", 16)
         title_row.addWidget(self._validate_button, 0, Qt.AlignmentFlag.AlignTop)
+        title_row.addWidget(self._restore_button, 0, Qt.AlignmentFlag.AlignTop)
         self._detail = Card()
         self._detail.body.setSpacing(6)
         self._detail.body.addLayout(title_row)
         self._detail.body.addWidget(self._facts)
         self._detail.body.addWidget(self._outcome)
 
+        # The restore card: a pending request, or what the last start found (applied, not applied, uncertain).
+        self._restore_title = QLabel()
+        self._restore_title.setProperty("role", "h2")
+        self._restore_title.setAccessibleName("Restore status")
+        self._restore_text = InfoBar("", "info")  # the level (info, warning, error) says how serious the result is
+        self._cancel_request_button = QPushButton("Cancel restore request")
+        self._cancel_request_button.clicked.connect(self.cancelRequestRequested.emit)
+        self._dismiss_button = QPushButton("Dismiss")
+        self._dismiss_button.setToolTip("Acknowledges this result and removes the note that records it.")
+        self._dismiss_button.clicked.connect(self.dismissRequested.emit)
+        self._retry_button = QPushButton("Try again…")
+        self._retry_button.setToolTip("Starts a new restore request (with a new preview and confirmation).")
+        self._retry_button.clicked.connect(self.retryRequested.emit)
+        self._restore_card = Card()
+        self._restore_card.body.setSpacing(8)
+        self._restore_card.body.addWidget(self._restore_title)
+        self._restore_card.body.addWidget(self._restore_text)
+        restore_buttons = QHBoxLayout()
+        restore_buttons.setSpacing(8)
+        for button in (self._cancel_request_button, self._dismiss_button, self._retry_button):
+            restore_buttons.addWidget(button)
+        restore_buttons.addStretch(1)
+        self._restore_card.body.addLayout(restore_buttons)
+        self._restore_card.setVisible(False)
+
         content = QWidget()
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 12)
         content_layout.setSpacing(12)
+        content_layout.addWidget(self._restore_card)
         content_layout.addWidget(destination)
         content_layout.addWidget(self._backups)
         content_layout.addWidget(self._safety)
+        content_layout.addWidget(self._prerestore)
         content_layout.addWidget(self._detail)
         content_layout.addStretch(1)
         scroll = QScrollArea()
@@ -293,6 +372,29 @@ class BackupView(QWidget):
         """The window is closing: cancel, and ignore anything that arrives later. Never waits for a thread."""
         self._gone = True
         self.request_cancel()
+
+    def set_restore_status(self, read: restore.MarkerRead | None, outcome: restore.RestoreOutcome | None) -> None:
+        """Show the restore card for this marker (and what this start found); hide it when there is nothing to say."""
+        notice = restore_notice(read, outcome)
+        self._restore_blocked = notice is not None
+        self._restore_card.setVisible(notice is not None)
+        if notice is not None:
+            level, title, text, buttons = notice
+            self._restore_text.set_level("neutral" if level == "info" else level)
+            self._restore_title.setText(title)
+            self._restore_text.setText(text)
+            self._cancel_request_button.setVisible("cancel" in buttons)
+            self._dismiss_button.setVisible("dismiss" in buttons)
+            self._retry_button.setVisible("retry" in buttons)
+        self._update_buttons()
+
+    def restore_card_title(self) -> str:
+        return self._restore_title.text() if self._restore_card.isVisibleTo(self) else ""
+
+    def _on_restore_clicked(self) -> None:
+        picked = self.selected()
+        if picked is not None:
+            self.restoreRequested.emit(*picked)
 
     def set_window_state(self, *, busy: bool, has_db: bool, backup_running: bool) -> None:
         self._window_busy, self._has_db, self._backup_running = busy, has_db, backup_running
@@ -353,6 +455,10 @@ class BackupView(QWidget):
             jobs.append((LOC_SAFETY, self._safety_folder, backup.KIND_PRE_MIGRATION))
         else:
             self._apply_scan(LOC_SAFETY, None)
+        if self._pre_restore_folder is not None:
+            jobs.append((LOC_PRE_RESTORE, self._pre_restore_folder, backup.KIND_PRE_RESTORE))
+        else:
+            self._apply_scan(LOC_PRE_RESTORE, None)
         self._pending_scans = len(jobs)
         for location, folder, kind in jobs:
             threading.Thread(
@@ -371,12 +477,12 @@ class BackupView(QWidget):
         self._update_buttons()
 
     def _section(self, location: str) -> _Section:
-        return self._backups if location == LOC_DESTINATION else self._safety
+        return {LOC_DESTINATION: self._backups, LOC_SAFETY: self._safety, LOC_PRE_RESTORE: self._prerestore}[location]
 
     def folder_of(self, location: str) -> Path | None:
         if location == LOC_DESTINATION:
             return Path(self.destination()) if self.destination() else None
-        return self._safety_folder
+        return self._safety_folder if location == LOC_SAFETY else self._pre_restore_folder
 
     def _apply_scan(self, location: str, result: backup.ScanResult | None) -> None:
         section = self._section(location)
@@ -402,6 +508,8 @@ class BackupView(QWidget):
             section.notice.setVisible(True)
         elif location == LOC_SAFETY and not result.entries:
             section.empty.setText("No safety copy has been made yet. One is made automatically before the database is upgraded.")
+        elif location == LOC_PRE_RESTORE and not result.entries:
+            section.empty.setText("None yet. One is made automatically, and validated, before a restore replaces the database.")
         elif location == LOC_DESTINATION and not result.entries:
             section.empty.setText("No backups have been made in this destination yet.")
         section.recognised = result.backups
@@ -462,7 +570,7 @@ class BackupView(QWidget):
         return result.reason if not result.valid else "Intact and consistent when it was last validated."
 
     def selected(self) -> tuple[str, backup.BackupEntry] | None:
-        for section in (self._backups, self._safety):
+        for section in self._sections:
             rows = section.table.selectionModel().selectedRows() if section.table.selectionModel() else []
             if rows and rows[0].row() < len(section.recognised):
                 return section.location, section.recognised[rows[0].row()]
@@ -470,11 +578,12 @@ class BackupView(QWidget):
 
     def _on_selected(self, section: _Section) -> None:
         if section.table.selectionModel() and section.table.selectionModel().selectedRows():
-            other = self._safety if section is self._backups else self._backups
-            for table in (other.table, other.others, section.others):
-                table.blockSignals(True)
-                table.clearSelection()
-                table.blockSignals(False)
+            for other in self._sections:
+                tables = (other.table, other.others) if other is not section else (section.others,)
+                for table in tables:
+                    table.blockSignals(True)
+                    table.clearSelection()
+                    table.blockSignals(False)
         picked = self.selected()
         if picked is None:
             self._show_selection(None, None)
@@ -486,10 +595,11 @@ class BackupView(QWidget):
         rows = section.others.selectionModel().selectedRows() if section.others.selectionModel() else []
         if not rows:
             return
-        for table in (self._backups.table, self._safety.table, (self._safety if section is self._backups else self._backups).others):
-            table.blockSignals(True)
-            table.clearSelection()
-            table.blockSignals(False)
+        for other in self._sections:
+            for table in ((other.table,) if other is section else (other.table, other.others)):
+                table.blockSignals(True)
+                table.clearSelection()
+                table.blockSignals(False)
         entries = getattr(section, "others_entries", [])
         entry = entries[rows[0].row()] if rows[0].row() < len(entries) else None
         self._title.setText(entry.name if entry else "Select a backup")
@@ -532,7 +642,7 @@ class BackupView(QWidget):
         token = self._validation_token
         cancel = self._cancel = threading.Event()
         self._validating = (location, entry.name)
-        kind = backup.KIND_MANUAL if location == LOC_DESTINATION else backup.KIND_PRE_MIGRATION
+        kind = KIND_OF[location]
         path = folder / entry.name
 
         def run():
@@ -570,7 +680,7 @@ class BackupView(QWidget):
         self._update_buttons()
 
     def _refresh_rows(self) -> None:
-        for section in (self._backups, self._safety):
+        for section in self._sections:
             for row, entry in enumerate(section.recognised):
                 label = self._status_for(section.location, entry)
                 item = section.table.item(row, 4)
@@ -586,7 +696,7 @@ class BackupView(QWidget):
             self._show_selection(*picked)
 
     def refresh_ages(self) -> None:
-        for section in (self._backups, self._safety):
+        for section in self._sections:
             for row, entry in enumerate(section.recognised):
                 item = section.table.item(row, 1)
                 if item is not None:
@@ -600,3 +710,4 @@ class BackupView(QWidget):
         self._choose_button.setEnabled(idle)
         self._refresh_button.setEnabled(idle)
         self._validate_button.setEnabled(idle and self.selected() is not None)
+        self._restore_button.setEnabled(idle and self.selected() is not None and not self._restore_blocked)

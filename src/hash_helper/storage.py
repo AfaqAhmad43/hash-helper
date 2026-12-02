@@ -30,6 +30,7 @@ from typing import Iterator
 
 from .activity import (
     CATEGORY_BACKUP,
+    CATEGORY_RECOVERY,
     CATEGORY_BASELINE,
     CATEGORY_REGISTRATION,
     CATEGORY_VERIFICATION,
@@ -67,10 +68,12 @@ from .hashing import HashResult
 #      Migrated automatically to version 5 (see _migrate_4_to_5).
 #   5  adds the insert-only activity log (activity_log).
 #      Migrated automatically to version 6 (see _migrate_5_to_6).
-#   6  current: the activity log may also hold the categories backup, recovery and retention.
+#   6  the activity log may also hold the categories backup, recovery and retention.
+#      Migrated automatically to version 7 (see _migrate_6_to_7).
+#   7  current: a unique index makes a recovery entry idempotent (at most one per event and request id).
 # A database with any other version is reported and never modified. Before ANY migration step the database is copied
 # (a validated safety copy in the pre-migration-backups folder beside it); without that copy no migration runs.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # Where a baseline came from (baselines.origin).
 ORIGIN_INITIAL_REGISTRATION = "initial_registration"  # created as part of the original authorized registration
@@ -114,9 +117,10 @@ _REQUIRED_OBJECTS_V5 = _REQUIRED_OBJECTS_V4 | {
 }
 # What a database of each schema version must contain (checked before a migration step and after opening).
 _REQUIRED_OBJECTS_V6 = _REQUIRED_OBJECTS_V5  # the same objects; only the categories the table permits grew
+_REQUIRED_OBJECTS_V7 = _REQUIRED_OBJECTS_V6 | {("index", "activity_recovery_once")}
 _REQUIRED_OBJECTS = {
     2: _REQUIRED_OBJECTS_V3, 3: _REQUIRED_OBJECTS_V3, 4: _REQUIRED_OBJECTS_V4, 5: _REQUIRED_OBJECTS_V5,
-    6: _REQUIRED_OBJECTS_V6,
+    6: _REQUIRED_OBJECTS_V6, 7: _REQUIRED_OBJECTS_V7,
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(_REQUIRED_OBJECTS)  # every schema this application can recognise (and migrate from)
 
@@ -403,7 +407,12 @@ WHEN EXISTS (SELECT 1 FROM activity_log WHERE id = NEW.id)
 BEGIN SELECT RAISE(ABORT, 'the activity log cannot be replaced'); END
 """,
 )
-_ACTIVITY_SCHEMA = (_ACTIVITY_TABLE, *_ACTIVITY_PROTECTIONS)  # a new database
+# At most one recovery entry per (event, request id): recording a restore event again (after a crash, or by a second instance)
+# is a no-op. `detail` is the request id for these entries. (NULLs are distinct to SQLite, so recording requires a detail.)
+_ACTIVITY_ONCE_INDEX = (
+    "CREATE UNIQUE INDEX activity_recovery_once ON activity_log (event, detail) WHERE category = 'recovery'"
+)
+_ACTIVITY_SCHEMA = (_ACTIVITY_TABLE, *_ACTIVITY_PROTECTIONS, _ACTIVITY_ONCE_INDEX)  # a new database
 _ACTIVITY_SCHEMA_V5 = (_ACTIVITY_TABLE_V5, *_ACTIVITY_PROTECTIONS)  # what the 4 -> 5 migration creates
 
 _SCHEMA = (
@@ -505,8 +514,17 @@ def _migrate_5_to_6(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migrate_6_to_7(conn: sqlite3.Connection) -> None:
+    """Schema 6 -> 7: add the unique index that makes recovery entries idempotent.
+
+    Purely additive: one index, no table rebuilt and no row touched. (No recovery entry can exist in schema 6, so the index
+    cannot meet a duplicate.) The caller runs this inside one transaction, so any failure leaves the database as it was.
+    """
+    conn.execute(_ACTIVITY_ONCE_INDEX)
+
+
 # Supported upgrades: old schema version -> the function that upgrades it by one version.
-_MIGRATIONS = {2: _migrate_2_to_3, 3: _migrate_3_to_4, 4: _migrate_4_to_5, 5: _migrate_5_to_6}
+_MIGRATIONS = {2: _migrate_2_to_3, 3: _migrate_3_to_4, 4: _migrate_4_to_5, 5: _migrate_5_to_6, 6: _migrate_6_to_7}
 
 
 class StorageError(Exception):
@@ -1277,6 +1295,26 @@ class Store:
                     file_id=entry.file_id, run_id=entry.run_id, path=entry.path, detail=entry.detail,
                 )
                 return self._conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        except sqlite3.Error as exc:
+            raise StorageError(f"The activity could not be recorded: {exc}") from exc
+
+    def record_activity_once(self, entry: NewActivity) -> bool:
+        """Record a recovery entry AT MOST ONCE per (event, request id). Returns True if it was inserted, False if it was
+        already there. Atomic (one statement under the unique index), so two instances racing cannot both insert it.
+
+        The entry's ``detail`` must be its request id. Writes only the activity log.
+        """
+        if entry.category != CATEGORY_RECOVERY or not entry.detail:
+            raise StorageError("An idempotent entry must be a recovery entry with its request id as the detail.")
+        try:
+            with self._transaction():
+                cursor = self._conn.execute(
+                    "INSERT OR IGNORE INTO activity_log (occurred_at, category, event, outcome, message, file_id, run_id, "
+                    "path, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (_utc_now(), entry.category, entry.event, entry.outcome, entry.message, entry.file_id, entry.run_id,
+                     entry.path, entry.detail),
+                )
+                return cursor.rowcount == 1
         except sqlite3.Error as exc:
             raise StorageError(f"The activity could not be recorded: {exc}") from exc
 

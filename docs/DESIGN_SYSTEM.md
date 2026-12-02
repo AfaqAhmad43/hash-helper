@@ -75,7 +75,17 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
   neutral outlined chip (a record, never green), *Invalid* the warning chip, *Validating…* and *Cancelled* the muted one. The last card
   shows the selected entry's full name (wrapping at its hyphens), type, exact time, schema, size and the validation result in words,
   with **Validate**; a finished validation scrolls it into view. Progress and **Cancel** use the operation bar. Read-only apart from the
-  destination choice and Back up now: no delete, repair, restore or edit control exists.
+  destination choice, Back up now and Restore…: no delete, repair or edit control exists. A third list card, **Pre-restore backups**,
+  has the same shape. **Restore…** (next to Validate, never the primary button) opens the *restore preview*: a dialog with the
+  backup's name and facts, a small grid (current database against this backup: registered files, baselines, runs, results, activity,
+  newest run, newest activity), the plain sentences of what restoring replaces (one of them says the request entry does not survive the
+  restore), a check box, and **Restore at next start…** (disabled until the box is ticked, never the default) beside **Cancel**
+  (the default). The *restore card* sits at the top of the page when there is something to say: a pending request (info, with
+  **Cancel restore request**), an applied restore (info, **Dismiss**), a restore that was not applied (warning, **Dismiss** and
+  **Try again…**), an uncertain one (error: the database was not opened; **Dismiss** asks for an explicit confirmation) or a damaged
+  pending-restore file (warning, no actions). Every sentence is fixed text, never taken from a file. At start-up a small dialog
+  (shown only after 0.3 s) says it is waiting for another Hash-Helper (with **Exit**) or shows the restore's progress (with
+  **Cancel**, removed once the database is about to be replaced).
 * **Settings (the seventh page, gear icon):** a scrolling column of cards, one per job: *Discovery* (a check box), *Startup* and
   *Appearance* (a drop-down each, with a one-line hint underneath), and a read-only *Storage* card showing the database and settings-file
   paths in the selectable wrapping text box, so a long path never clips. A damaged settings file and a failed save are shown as a

@@ -35,12 +35,14 @@ FORMAT_ID = "hash-helper-backup"
 MANIFEST_VERSION = 1
 MAX_MANIFEST_BYTES = 64 * 1024  # a manifest is a few hundred bytes; anything bigger is not one of ours
 SAFETY_FOLDER_NAME = "pre-migration-backups"  # beside the database; never the configured destination
+PRE_RESTORE_FOLDER_NAME = "pre-restore-backups"  # likewise: the mandatory copy made before a restore replaces the database
 STEP_PAGES = 256  # pages copied per backup step: a cancellation is noticed between steps
 
 KIND_MANUAL = "manual"
 KIND_PRE_MIGRATION = "pre-migration"
-KINDS = (KIND_MANUAL, KIND_PRE_MIGRATION)
-_KIND_TOKEN = {KIND_MANUAL: "manual", KIND_PRE_MIGRATION: "premigration"}
+KIND_PRE_RESTORE = "pre-restore"
+KINDS = (KIND_MANUAL, KIND_PRE_MIGRATION, KIND_PRE_RESTORE)
+_KIND_TOKEN = {KIND_MANUAL: "manual", KIND_PRE_MIGRATION: "premigration", KIND_PRE_RESTORE: "prerestore"}
 _TOKEN_KIND = {token: kind for kind, token in _KIND_TOKEN.items()}
 
 STATE_CREATED = "created"
@@ -53,7 +55,7 @@ COUNTED_TABLES = (
 )
 
 _NAME_TIME = r"\d{8}T\d{6}Z"
-BACKUP_NAME = re.compile(rf"^HashHelper-backup-(manual|premigration)-{_NAME_TIME}-[0-9a-f]{{8}}\.sqlite$")
+BACKUP_NAME = re.compile(rf"^HashHelper-backup-(manual|premigration|prerestore)-{_NAME_TIME}-[0-9a-f]{{8}}\.sqlite$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SUFFIX_MANIFEST = ".manifest.json"
 _SUFFIX_PARTIAL = ".partial"
@@ -594,10 +596,10 @@ class ScanResult:
         return [e for e in self.entries if e.state != STATE_BACKUP]
 
 
-_PARTIAL_BACKUP = re.compile(r"^(HashHelper-backup-(?:manual|premigration)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.partial$")
-_MANIFEST_FILE = re.compile(r"^(HashHelper-backup-(?:manual|premigration)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.manifest\.json$")
+_PARTIAL_BACKUP = re.compile(r"^(HashHelper-backup-(?:manual|premigration|prerestore)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.partial$")
+_MANIFEST_FILE = re.compile(r"^(HashHelper-backup-(?:manual|premigration|prerestore)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.manifest\.json$")
 _PARTIAL_MANIFEST = re.compile(
-    r"^(HashHelper-backup-(?:manual|premigration)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.manifest\.json\.partial$"
+    r"^(HashHelper-backup-(?:manual|premigration|prerestore)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.manifest\.json\.partial$"
 )
 
 
@@ -659,6 +661,77 @@ def scan_folder(folder: Path, expected_kind: str) -> ScanResult:
     others = sorted((e for e in entries if e.state != STATE_BACKUP), key=lambda e: e.name)
     result.entries = recognised + others
     return result
+
+
+def make_pre_restore_backup(
+    conn: sqlite3.Connection, folder: Path, cancel: threading.Event | None = None,
+) -> BackupResult:
+    """The mandatory copy made before a restore replaces the database: into ``folder`` (created if needed), validated against
+    the live database's own schema. Independent of the configured destination."""
+    try:
+        Path(folder).mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return BackupResult(STATE_FAILED, reason=f"the pre-restore folder could not be created ({exc.strerror or exc})")
+    return create_backup(conn, Path(folder), KIND_PRE_RESTORE, cancel=cancel)
+
+
+# Header fields SQLite itself changes when it copies a database (the backup API bumps them): the file change counter (24-27),
+# the schema cookie (40-43) and the version-valid-for number (92-95). Every other byte of every page is copied unchanged.
+_HEADER_COUNTERS = tuple(range(24, 28)) + tuple(range(40, 44)) + tuple(range(92, 96))
+
+
+def pages_equal(first: Path, second: Path, cancel: threading.Event | None = None) -> bool:
+    """Are the two database files the same page for page, ignoring only the header counters SQLite changes when it copies?
+
+    This is what "the safety backup represents the database that is about to be replaced" means, checked on the bytes. Both
+    files are only read.
+    """
+    try:
+        if os.path.getsize(first) != os.path.getsize(second):
+            return False
+        with open(first, "rb") as a, open(second, "rb") as b:
+            offset = 0
+            while True:
+                _check_cancel(cancel)
+                x, y = a.read(1024 * 1024), b.read(1024 * 1024)
+                if len(x) != len(y):
+                    return False
+                if not x:
+                    return True
+                if x != y:
+                    x, y = bytearray(x), bytearray(y)
+                    for position in _HEADER_COUNTERS:
+                        if offset <= position < offset + len(x):
+                            x[position - offset] = y[position - offset] = 0
+                    if x != y:
+                        return False
+                offset += len(x)
+    except OSError:
+        return False
+
+
+def record_summary(conn: sqlite3.Connection) -> dict:
+    """The counts and the newest dates of a database, for the restore preview. Read-only; tolerates older schemas."""
+    present = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    summary = {"counts": table_counts(conn), "newest_run": None, "newest_activity": None}
+    if "verification_runs" in present:
+        summary["newest_run"] = conn.execute("SELECT max(started_at) FROM verification_runs").fetchone()[0]
+    if "activity_log" in present:
+        summary["newest_activity"] = conn.execute("SELECT max(occurred_at) FROM activity_log").fetchone()[0]
+    return summary
+
+
+def summarize_backup(path: Path) -> dict:
+    """``record_summary`` of a backup file, opened read-only after the header check (so no extra file is ever created)."""
+    check_header(path)
+    conn = _connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        return record_summary(conn)
+    except sqlite3.Error:
+        raise BackupFailed("the backup could not be read for the preview") from None
+    finally:
+        conn.close()
 
 
 def same_volume(first: str | os.PathLike, second: str | os.PathLike) -> bool | None:

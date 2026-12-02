@@ -91,7 +91,7 @@ def make_backup(store, dest, kind=backup.KIND_MANUAL, **kwargs):
 def test_every_supported_schema_is_checked_against_its_own_structure(db_path):
     Store.open(db_path).close()
     conn = sqlite3.connect(db_path)
-    assert storage.schema_problems(conn, 6) == []
+    assert storage.schema_problems(conn, 7) == [] and storage.schema_problems(conn, 6) == []
     conn.close()
     make_v5(db_path)
     conn = sqlite3.connect(db_path)
@@ -103,7 +103,7 @@ def test_every_supported_schema_is_checked_against_its_own_structure(db_path):
     assert storage.schema_problems(conn, 4) == []
     assert "activity_log" in storage.schema_problems(conn, 5)
     conn.close()
-    assert storage.SUPPORTED_SCHEMA_VERSIONS == frozenset({2, 3, 4, 5, 6})
+    assert storage.SUPPORTED_SCHEMA_VERSIONS == frozenset({2, 3, 4, 5, 6, 7})
 
 
 def test_a_missing_protection_is_named_for_the_backups_own_version(db_path):
@@ -148,7 +148,7 @@ def test_the_5_to_6_migration_keeps_every_entry_and_the_insert_only_protections(
     after = full_dump(db_path, ["activity_log", *CORE])["rows"]
     assert after["activity_log"][: len(before["activity_log"])] == before["activity_log"]  # every old entry, same id and text
     assert {k: v for k, v in after.items() if k != "activity_log"} == {k: v for k, v in before.items() if k != "activity_log"}
-    assert rows(db_path, "PRAGMA foreign_key_check") == [] and rows(db_path, "PRAGMA user_version") == [(6,)]
+    assert rows(db_path, "PRAGMA foreign_key_check") == [] and rows(db_path, "PRAGMA user_version") == [(7,)]
 
 
 def test_a_failed_5_to_6_migration_changes_nothing_and_keeps_the_safety_copy(db_path, tmp_path, monkeypatch):
@@ -259,7 +259,7 @@ def test_a_failure_to_log_the_copy_changes_neither_the_copy_nor_the_upgrade(db_p
         assert s.migrated_from == 4 and s.safety_copy.state == backup.STATE_CREATED and s.list_activity() == []
     finally:
         s.close()
-    assert rows(db_path, "PRAGMA user_version") == [(6,)]
+    assert rows(db_path, "PRAGMA user_version") == [(7,)]
     assert backup.validate_backup(__import__("pathlib").Path(s.safety_copy.path), backup.KIND_PRE_MIGRATION).valid
 
 

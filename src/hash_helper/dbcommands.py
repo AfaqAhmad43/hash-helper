@@ -93,6 +93,22 @@ class CreateBackup:
 
 
 @dataclass(frozen=True)
+class GetRecordSummary:
+    """The counts and newest dates of the live database, for the restore preview (read-only)."""
+
+    READ = True
+
+
+@dataclass(frozen=True)
+class RecordActivityOnce:
+    """Record a recovery entry at most once per (event, request id): a repeat is a no-op. The reply's value is whether it was
+    inserted. Writes only the activity log."""
+
+    entry: NewActivity
+    READ = False
+
+
+@dataclass(frozen=True)
 class RunDetail:
     run_id: int
     READ = True
@@ -169,7 +185,7 @@ class AddInitialBaseline:
 
 
 Command = (
-    ListRegistered | LoadList | GetByPath | Overview | ListRuns | ListActivity | RunDetail | FindResult | CreateBackup
+    ListRegistered | LoadList | GetByPath | Overview | ListRuns | ListActivity | RunDetail | FindResult | CreateBackup | GetRecordSummary | RecordActivityOnce
     | BeginVerification | BeginMultiVerification | RecordResult | EndVerification | RecordActivity
     | AddRegistration | AddRegistrationWithoutBaseline | AddInitialBaseline
 )

@@ -37,6 +37,11 @@ from .activity import (
     EV_RUN_ABORTED,
     EV_RUN_CANCELLED,
     EV_RUN_COMPLETED,
+    EV_REQUEST_CANCELLED,
+    EV_RESTORE_APPLIED,
+    EV_RESTORE_NOT_APPLIED,
+    EV_RESTORE_REQUESTED,
+    EV_RESTORE_UNCERTAIN,
     EV_RUN_STARTED,
     EV_SAFETY_COPY_CREATED,
     OUTCOME_ABORTED,
@@ -83,6 +88,11 @@ EVENT_WORDS = {
     EV_BACKUP_VALIDATED: "Backup validated",
     EV_BACKUP_INVALID: "Backup invalid",
     EV_SAFETY_COPY_CREATED: "Safety copy created",
+    EV_RESTORE_REQUESTED: "Restore requested",
+    EV_RESTORE_APPLIED: "Restore applied",
+    EV_RESTORE_NOT_APPLIED: "Restore not applied",
+    EV_RESTORE_UNCERTAIN: "Restore uncertain",
+    EV_REQUEST_CANCELLED: "Restore request cancelled",
 }
 OUTCOME_WORDS = {
     OUTCOME_RECORDED: "Recorded",

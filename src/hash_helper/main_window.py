@@ -64,7 +64,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from . import backup
+from . import backup, restore
 from .activity import (
     CATEGORY_BACKUP,
     CATEGORY_BASELINE,
@@ -86,7 +86,8 @@ from .activity import (
     NewActivity,
 )
 from .activity_view import ActivityView
-from .backup_view import BackupView
+from .backup_view import KIND_OF, BackupView
+from .restore_dialog import RestorePreviewDialog
 from .batch import FAILED_OUTCOMES, BatchRegistrar, BatchSummary, FileOutcome
 from .dbcommands import (
     AddInitialBaseline,
@@ -100,8 +101,10 @@ from .dbcommands import (
     GetByPath,
     ListRegistered,
     ListRuns,
+    GetRecordSummary,
     LoadList,
     RecordActivity,
+    RecordActivityOnce,
     RecordResult,
     Reply,
     Settle,
@@ -309,6 +312,7 @@ class MainWindow(QMainWindow):
         *,
         database=None,
         settings_store: SettingsStore | None = None,
+        startup_outcome: restore.RestoreOutcome | None = None,
     ) -> None:
         """``database`` is the application's ``Database`` (the database thread). ``store`` is for tests and embedding:
         a ``Store`` given here is served inline, with the same commands and the same replies."""
@@ -649,6 +653,13 @@ class MainWindow(QMainWindow):
             lambda: self._status.setText("Validation cancelled. The backup was not changed.")
         )
         self._backupProgress.connect(self._on_backup_progress)
+        # Restore: requested here, applied at the NEXT start (before any window). What this start found is shown on the page.
+        self._data_dir = Path(database_path).parent if database_path else None
+        self._restore_outcome = startup_outcome
+        self._backup_view.restoreRequested.connect(self._on_restore_requested)
+        self._backup_view.cancelRequestRequested.connect(self._on_cancel_restore_request)
+        self._backup_view.dismissRequested.connect(self._on_dismiss_restore)
+        self._backup_view.retryRequested.connect(self._on_retry_restore)
         self._tabs.addTab(self._backup_view, _PAGES[PAGE_BACKUP][0])
         self._settings_view = SettingsView(self._settings_store)  # never issues a database command
         self._settings_view.changed.connect(self._on_settings_changed)
@@ -697,6 +708,8 @@ class MainWindow(QMainWindow):
         self._on_tab_changed(start)
         self._update_buttons()
         self.refresh_list()
+        self._show_restore_status()
+        self._record_restore_outcome()
 
     def _decorate(self) -> None:
         """Button roles and icons, the tab icons, and (when a theme engine is present) the View > Theme menu."""
@@ -1664,6 +1677,143 @@ class MainWindow(QMainWindow):
                 CATEGORY_BACKUP, EV_BACKUP_INVALID, OUTCOME_FAILED,
                 f"Validation of {name} found a problem: {_sentence(result.reason or 'unknown problem')}", detail=name)
             self._status.setText(f"Validation of {name} found a problem: {_sentence(result.reason or 'unknown problem')}")
+
+    # -- restore (the request; applying happens at the next start, see restore.py) --------------------------------------
+
+    def _show_restore_status(self) -> None:
+        read = restore.read_marker(self._data_dir) if self._data_dir is not None else None
+        self._backup_view.set_restore_status(read, self._restore_outcome)
+        if read is not None and read.status != "none":
+            self._status.setText(self._backup_view.restore_card_title() or self._status.text())
+
+    def _record_restore_outcome(self) -> None:
+        """What this start found (applied, not applied, uncertain) is recorded, at most once per request: the database
+        refuses a repeat, so a crash before the notice is dismissed cannot duplicate it. Best effort."""
+        if self._data_dir is None or self._db is None:
+            return
+        read = restore.read_marker(self._data_dir)
+        outcome = self._restore_outcome
+        if outcome is None or outcome.kind == restore.OUT_NONE:
+            outcome = restore.classify_without_applying(read)
+        entry = restore.outcome_entry(outcome)
+        if entry is not None:
+            self._record_once(entry)
+
+    def _record_once(self, entry: NewActivity) -> None:
+        if self._db is None or self._closing:
+            return
+
+        def done(reply: Reply) -> None:
+            if self._closing:
+                return
+            if not reply.ok:
+                self._activity_unrecorded += 1
+                self._activity_view.set_unrecorded(self._activity_unrecorded)
+            else:
+                self._refresh_activity_if_visible()
+
+        self._db.submit(RecordActivityOnce(entry), done)
+
+    def _on_restore_requested(self, location: str, entry) -> None:
+        """Restore from the selected backup: validate it now, show the preview, ask for the explicit confirmation."""
+        if self._busy() or self._data_dir is None:
+            return
+        folder = self._backup_view.folder_of(location)
+        if folder is None:
+            return
+        self._start_restore_flow(Path(folder) / entry.name, KIND_OF[location])
+
+    def _start_restore_flow(self, path: Path, kind: str) -> None:
+        try:
+            result = backup.validate_backup(path, kind)
+            if not result.valid:
+                self._status.setText(f"That backup cannot be restored: {_sentence(result.reason or 'it is not valid')}")
+                return
+            summary = backup.summarize_backup(path)
+            manifest = backup.read_manifest(path.with_name(backup.manifest_name(path.name)))
+        except (backup.BackupFailed, OSError) as exc:
+            self._status.setText(f"That backup cannot be restored: {_sentence(getattr(exc, 'reason', str(exc)))}")
+            return
+        facts = (path, kind, manifest, summary)
+        if self._db is not None and self._has_db:
+            self._db_call(GetRecordSummary(), lambda reply: self._show_restore_preview(*facts, reply.value if reply.ok else None))
+        else:
+            self._show_restore_preview(*facts, None)
+
+    def _confirm_restore_dialog(self, dialog: RestorePreviewDialog) -> bool:
+        return dialog.exec() == RestorePreviewDialog.DialogCode.Accepted
+
+    def _show_restore_preview(self, path: Path, kind: str, manifest, summary: dict, current: dict | None) -> None:
+        labels = {backup.KIND_MANUAL: "Backup", backup.KIND_PRE_MIGRATION: "Safety copy", backup.KIND_PRE_RESTORE: "Pre-restore backup"}
+        dialog = RestorePreviewDialog(
+            backup_name=path.name, kind_label=labels[kind], created_at=manifest.created_at, backup_schema=manifest.schema_version,
+            current_schema=backup.storage.SCHEMA_VERSION, app_version=manifest.app_version, size=manifest.size, backup=summary,
+            current=current, parent=self)
+        if not self._confirm_restore_dialog(dialog):
+            self._status.setText("Restore cancelled. Nothing was changed.")
+            return
+        try:
+            marker = restore.request_restore(self._data_dir, path, kind)
+        except restore.RestoreError as exc:
+            self._status.setText(f"The restore was not requested: {_sentence(exc.reason)}")
+            return
+        self._record_once(restore.request_entry(marker))
+        self._restore_outcome = None
+        self._show_restore_status()
+        self._status.setText(
+            f"Restore requested from {path.name}. It is applied the next time Hash-Helper starts; nothing has changed yet.")
+        if self._confirm_close_for_restore():
+            self.close()
+
+    def _confirm_close_for_restore(self) -> bool:
+        answer = QMessageBox.question(
+            self, "Restore requested",
+            "The restore is applied the next time Hash-Helper starts, before anything else.\n\nClose Hash-Helper now?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _on_cancel_restore_request(self) -> None:
+        try:
+            marker = restore.cancel_request(self._data_dir)
+        except restore.RestoreError as exc:
+            self._status.setText(_sentence(exc.reason))
+            self._show_restore_status()
+            return
+        self._record_once(restore.cancelled_entry(marker))
+        self._restore_outcome = None
+        self._show_restore_status()
+        self._status.setText("The restore request was withdrawn. Nothing was changed.")
+
+    def _confirm_uncertain_acknowledgement(self) -> bool:
+        answer = QMessageBox.warning(
+            self, "Acknowledge an uncertain restore",
+            "It could not be established whether the restore was applied, so Hash-Helper has not opened the database. "
+            "Continue only after you have inspected the database and the pre-restore backup.\n\nAcknowledge and continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _on_dismiss_restore(self) -> None:
+        read = restore.read_marker(self._data_dir)
+        uncertain = read.status == "ok" and read.marker.state == restore.UNCERTAIN
+        if uncertain and not self._confirm_uncertain_acknowledgement():
+            return
+        try:
+            restore.acknowledge(self._data_dir, confirmed_uncertain=uncertain)
+        except restore.RestoreError as exc:
+            self._status.setText(_sentence(exc.reason))
+            return
+        self._restore_outcome = None
+        self._show_restore_status()
+        self._status.setText(
+            "Acknowledged. Restart Hash-Helper to open the database." if uncertain else "Acknowledged.")
+
+    def _on_retry_restore(self) -> None:
+        """Try again after a restore that was not applied: a NEW request (fresh id, new preview and confirmation)."""
+        read = restore.read_marker(self._data_dir)
+        if read.status != "ok" or read.marker.state != restore.NOT_APPLIED or self._busy():
+            return
+        marker = read.marker
+        self._start_restore_flow(Path(marker.backup_dir) / marker.backup_file, marker.kind)
 
     def _refresh_activity_if_visible(self) -> None:
         """The Activity page reads the log when it is shown and when something was recorded while it is."""

@@ -71,7 +71,7 @@ def test_fresh_database_has_exactly_four_new_history_tables(db_path, store):
     tables = {r[0] for r in rows(db_path, "SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert tables == {"registered_files", "baselines", *HISTORY_TABLES, "activity_log"}  # the activity log arrived in schema 5
     assert len(HISTORY_TABLES) == 4
-    assert rows(db_path, "PRAGMA user_version") == [(6,)]
+    assert rows(db_path, "PRAGMA user_version") == [(7,)]
 
 
 def test_foreign_keys_are_enforced_on_the_application_connection(store):
@@ -452,7 +452,7 @@ def test_v3_database_migrates_to_v4_preserving_every_record(v3_path):
     finally:
         s.close()
     after = full_dump(v3_path)
-    assert after["version"] == 6  # 3 -> 4 -> 5 -> 6
+    assert after["version"] == 7  # 3 -> 4 -> 5 -> 6 -> 7
     assert after["rows"]["registered_files"] == before["rows"]["registered_files"]  # registrations
     assert after["rows"]["baselines"] == before["rows"]["baselines"]  # hashes, timestamps, ids and provenance
     assert [b[6] for b in after["rows"]["baselines"]] == ["initial_registration", "initial_registration", "explicit_later_creation"]
@@ -949,7 +949,7 @@ def test_migrating_a_v3_database_adds_the_registration_protection_without_touchi
     Store.open(v3_path).close()
     assert full_dump(v3_path, ["registered_files", "baselines"])["rows"] == before["rows"]
     assert ("trigger", "registered_files_no_replace") in {(t, n) for t, n, _ in full_dump(v3_path)["objects"]}
-    assert rows(v3_path, "PRAGMA user_version") == [(6,)]  # 3 -> 4 -> 5 -> 6, no other schema version
+    assert rows(v3_path, "PRAGMA user_version") == [(7,)]  # 3 -> 4 -> 5 -> 6 -> 7, no other schema version
     conn = sqlite3.connect(v3_path)
     conn.execute("PRAGMA foreign_keys = ON")
     try:

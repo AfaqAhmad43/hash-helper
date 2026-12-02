@@ -602,6 +602,67 @@ def main() -> None:
             w = open_page((1040, 820), gone, "backup_gone")
             save(w, "backup_destination_unavailable", mode, (1040, 820))
             w.close()
+    if want("restore"):  # the restore card in each state, the pre-restore list, and the restore preview dialog
+        from hash_helper import backup as bk
+        from hash_helper import restore as rs
+        from hash_helper.restore_dialog import RestorePreviewDialog
+        from hash_helper.settings import SettingsStore
+
+        root = Path(WORK) / "restore-shots"
+        dest, data = root / "Backups", root / "data"
+        dest.mkdir(parents=True, exist_ok=True)
+        data.mkdir(parents=True, exist_ok=True)
+        CLOCK.advance(days=1)
+        made = bk.create_backup(store._conn, dest, bk.KIND_MANUAL)
+        CLOCK.advance(hours=2)
+        pre = bk.make_pre_restore_backup(store._conn, data / bk.PRE_RESTORE_FOLDER_NAME)
+        bk.make_safety_copy(store._conn, data / bk.SAFETY_FOLDER_NAME)
+        manifest = bk.read_manifest(Path(made.manifest_path))
+        manifest_sha = bk.file_sha256(Path(made.manifest_path))[0]
+        now = storage._utc_now()
+
+        def marker(state, **extra):
+            return rs.Marker("0123456789abcdef", now, state, now, str(dest), Path(made.path).name, bk.KIND_MANUAL, manifest.sha256,
+                             manifest.size, manifest.schema_version, manifest_sha, **extra)
+
+        safety = dict(safety_file=Path(pre.path).name, safety_sha256=pre.sha256, old_live_sha256="a" * 64, old_live_size=1000)
+        states = {
+            "pending": (marker(rs.REQUESTED), None),
+            "deferred": (marker(rs.REQUESTED), rs.RestoreOutcome(rs.OUT_DEFERRED, None, "0123456789abcdef", Path(made.path).name)),
+            "applied": (marker(rs.APPLIED, **safety), rs.RestoreOutcome(rs.OUT_APPLIED_NOW, None, "0123456789abcdef", Path(made.path).name, Path(pre.path).name)),
+            "found_applied": (marker(rs.APPLIED, **safety), rs.RestoreOutcome(rs.OUT_ALREADY_APPLIED, None, "0123456789abcdef", Path(made.path).name, Path(pre.path).name)),
+            "not_applied": (marker(rs.NOT_APPLIED, outcome_code="sidecar_present"), None),
+            "uncertain": (marker(rs.UNCERTAIN, outcome_code="live_matches_neither", **safety), None),
+        }
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            ss = SettingsStore(data / f"settings_{mode}.json", database_path=data / "hash_helper.db")
+            ss.update(backup_destination=str(dest), theme=mode)
+            for name, (mk, outcome) in states.items():
+                rs.write_marker(data, mk)
+                sizes_for = sizes if name in ("pending", "applied") else [(1040, 820)]
+                for size in sizes_for:
+                    w = make_window(store, size, settings_store=ss, startup_outcome=outcome)
+                    w._tabs.setCurrentIndex(PAGE_BACKUP)
+                    while w._backup_view.is_busy():
+                        app.processEvents()
+                        time.sleep(0.01)
+                    pump(150)
+                    save(w, f"restore_{name}", mode, size)
+                    w.close()
+            rs.remove_marker(data)
+            labels = {bk.KIND_MANUAL: "Backup"}
+            dialog = RestorePreviewDialog(
+                backup_name=Path(made.path).name, kind_label="Backup", created_at=manifest.created_at,
+                backup_schema=manifest.schema_version, current_schema=storage.SCHEMA_VERSION, app_version=manifest.app_version,
+                size=manifest.size, backup=bk.summarize_backup(Path(made.path)), current=bk.record_summary(store._conn))
+            dialog.confirm.setChecked(True)
+            dialog.show()
+            pump(150)
+            path = OUT / f"{mode}_dialog_{SCALE}x_restore_preview.png"
+            dialog.grab().save(str(path))
+            print("saved", path.name, flush=True)
+            dialog.close()
     if want("settings"):  # the Settings page: normal, with a damaged file, and with a change that could not be saved
         from hash_helper.settings import SettingsStore
 

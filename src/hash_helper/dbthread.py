@@ -55,6 +55,7 @@ from .dbcommands import (
     ErrorKind,
     FindResult,
     GetByPath,
+    GetRecordSummary,
     ListRegistered,
     ListActivity,
     ListRuns,
@@ -62,6 +63,7 @@ from .dbcommands import (
     LoadList,
     Overview,
     Recorded,
+    RecordActivityOnce,
     RecordResult,
     Reply,
     RecordActivity,
@@ -170,6 +172,10 @@ class CommandExecutor:
             return backup.create_backup(
                 store._conn, Path(command.destination), backup.KIND_MANUAL, cancel=command.cancel, progress=command.progress
             )
+        if isinstance(command, GetRecordSummary):
+            return backup.record_summary(store._conn)
+        if isinstance(command, RecordActivityOnce):
+            return store.record_activity_once(command.entry)
         if isinstance(command, ListActivity):
             return store.list_activity(command.limit, before_id=command.before_id)
         if isinstance(command, RecordActivity):

@@ -3,6 +3,7 @@ recording, the insert-only protections, persistence across a restart, interrupte
 
 Synthetic files and disposable databases in tmp_path only."""
 
+import os
 import sqlite3
 
 import pytest
@@ -61,10 +62,10 @@ def downgrade_to_v4(path):
 
 
 def test_a_new_database_is_created_directly_at_the_current_schema_with_an_empty_protected_log(db_path, store):
-    assert SCHEMA_VERSION == 6 and rows(db_path, "PRAGMA user_version") == [(6,)]
+    assert SCHEMA_VERSION == 7 and rows(db_path, "PRAGMA user_version") == [(7,)]
     assert rows(db_path, "SELECT count(*) FROM activity_log") == [(0,)]
     names = {r[0] for r in rows(db_path, "SELECT name FROM sqlite_master WHERE tbl_name = 'activity_log'")}
-    assert {"activity_log", "activity_log_no_update", "activity_log_no_delete", "activity_log_no_replace"} <= names
+    assert {"activity_log", "activity_log_no_update", "activity_log_no_delete", "activity_log_no_replace", "activity_recovery_once"} <= names
 
 
 def test_a_version_4_database_migrates_atomically_and_every_record_survives(tmp_path, db_path):
@@ -87,7 +88,7 @@ def test_a_version_4_database_migrates_atomically_and_every_record_survives(tmp_
     finally:
         migrated.close()
     after = full_dump(db_path, CORE)
-    assert after["version"] == 6
+    assert after["version"] == 7
     assert after["rows"] == before["rows"]  # registrations, baselines (hash, time, origin) and history, byte for byte
     assert rows(db_path, "PRAGMA foreign_key_check") == []
 
@@ -108,7 +109,7 @@ def test_a_failed_migration_leaves_the_version_4_database_exactly_as_it_was(tmp_
 def test_a_database_from_a_newer_version_is_refused_and_left_untouched(db_path, store):
     store.close()
     conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA user_version = 7")
+    conn.execute("PRAGMA user_version = 8")
     conn.commit()
     conn.close()
     before = db_path.read_bytes()
@@ -336,10 +337,10 @@ def test_every_best_effort_event_and_outcome_can_be_recorded(store, category, ev
 
 
 def test_the_catalogue_is_complete_and_the_atomic_events_are_a_subset(store):
-    assert set(A.ATOMIC_EVENTS) < set(A.EVENTS) and len(A.EVENTS) == len(set(A.EVENTS)) == 17
+    assert set(A.ATOMIC_EVENTS) < set(A.EVENTS) and len(A.EVENTS) == len(set(A.EVENTS)) == 22
     assert {A.OUTCOME_RECORDED, A.OUTCOME_STARTED, A.OUTCOME_COMPLETED, A.OUTCOME_CANCELLED, A.OUTCOME_ABORTED,
             A.OUTCOME_FAILED, A.OUTCOME_NOT_CONFIRMED} == set(A.OUTCOMES)
-    assert not any("discovery" in e or "recovery" in e for e in A.EVENTS)  # neither is recorded in this version
+    assert not any("discovery" in e for e in A.EVENTS)  # discovery is never recorded
 
 
 @pytest.mark.parametrize("entry", [
@@ -470,3 +471,95 @@ def test_logging_never_changes_registered_files_or_trusted_baselines(store, db_p
     assert full_dump(db_path, ["registered_files", "baselines"])["rows"] == rows_before
     assert (path.read_bytes(), path.stat().st_mtime_ns) == snapshot
     assert rows(db_path, "PRAGMA foreign_key_check") == []
+
+
+# -- schema 7: the unique index that makes recovery entries idempotent ---------------------------------------------------------------------
+
+
+def make_v6(path):
+    """A genuine schema-6 database: the current one without the idempotency index, marked as version 6."""
+    conn = sqlite3.connect(path)
+    conn.execute("DROP INDEX activity_recovery_once")
+    conn.execute("PRAGMA user_version = 6")
+    conn.commit()
+    conn.close()
+
+
+def test_the_6_to_7_migration_adds_only_the_index_and_keeps_every_entry(db_path, tmp_path):
+    s = Store.open(db_path)
+    register(s, tmp_path)
+    s.record_activity(NewActivity(A.CATEGORY_RECOVERY, "recovery.x", A.OUTCOME_COMPLETED, "kept", detail="d1"))
+    s.close()
+    make_v6(db_path)
+    before = full_dump(db_path)
+    assert rows(db_path, "SELECT name FROM sqlite_master WHERE name = 'activity_recovery_once'") == []
+    migrated = Store.open(db_path)
+    try:
+        assert migrated.migrated_from == 6
+        assert migrated.record_activity_once(NewActivity(A.CATEGORY_RECOVERY, "recovery.y", A.OUTCOME_COMPLETED, "m", detail="r1"))
+    finally:
+        migrated.close()
+    after = full_dump(db_path)
+    assert after["version"] == 7
+    assert all(row in after["rows"]["activity_log"] for row in before["rows"]["activity_log"])  # every old entry, unchanged
+    assert {k: v for k, v in after["rows"].items() if k != "activity_log"} == {
+        k: v for k, v in before["rows"].items() if k != "activity_log"}
+    assert rows(db_path, "SELECT name FROM sqlite_master WHERE name = 'activity_recovery_once'") == [("activity_recovery_once",)]
+
+
+def test_a_failed_6_to_7_migration_changes_nothing_and_keeps_the_safety_copy(db_path, tmp_path, monkeypatch):
+    Store.open(db_path).close()
+    make_v6(db_path)
+    before = full_dump(db_path)
+    monkeypatch.setattr(storage, "_ACTIVITY_ONCE_INDEX", "CREATE UNIQUE INDEX activity_recovery_once ON nowhere (x)")
+    with pytest.raises(StorageError):
+        Store.open(db_path)
+    assert full_dump(db_path) == before
+    assert any(n.endswith(".manifest.json") for n in os.listdir(db_path.parent / "pre-migration-backups"))
+
+
+def test_the_database_makes_a_recovery_entry_at_most_once_per_event_and_request(store):
+    entry = NewActivity(A.CATEGORY_RECOVERY, A.EV_RESTORE_APPLIED, A.OUTCOME_COMPLETED, "applied", detail="a" * 16)
+    assert store.record_activity_once(entry) is True and store.record_activity_once(entry) is False
+    with pytest.raises(sqlite3.IntegrityError):
+        store._conn.execute(  # a plain insert of the same (event, request id) is refused by the index itself
+            "INSERT INTO activity_log (occurred_at, category, event, outcome, message, detail) "
+            "VALUES ('t', 'recovery', ?, 'completed', 'again', ?)", (A.EV_RESTORE_APPLIED, "a" * 16))
+    store.record_activity_once(NewActivity(A.CATEGORY_RECOVERY, A.EV_RESTORE_NOT_APPLIED, A.OUTCOME_FAILED, "m", detail="a" * 16))
+    store.record_activity_once(NewActivity(A.CATEGORY_RECOVERY, A.EV_RESTORE_APPLIED, A.OUTCOME_COMPLETED, "m", detail="b" * 16))
+    assert len(store.list_activity()) == 3  # a different event, and a different request, are different entries
+    for bad in (NewActivity(A.CATEGORY_RECOVERY, "recovery.x", A.OUTCOME_FAILED, "m"),  # no request id
+                NewActivity(A.CATEGORY_ERROR, "error.x", A.OUTCOME_FAILED, "m", detail="a" * 16)):  # not a recovery entry
+        with pytest.raises(StorageError):
+            store.record_activity_once(bad)
+    other_kind = NewActivity(A.CATEGORY_ERROR, A.EV_RESTORE_APPLIED, A.OUTCOME_FAILED, "m", detail="a" * 16)
+    store.record_activity(other_kind)  # the index only governs recovery entries
+
+
+def test_two_connections_racing_to_record_the_same_entry_insert_it_once(db_path):
+    Store.open(db_path).close()
+    entry = NewActivity(A.CATEGORY_RECOVERY, A.EV_RESTORE_APPLIED, A.OUTCOME_COMPLETED, "applied", detail="c" * 16)
+    results = []
+    import threading
+
+    gate = threading.Barrier(2)
+
+    def record():
+        mine = Store.open(db_path)  # each thread has its own connection, as each instance would
+        try:
+            gate.wait()
+            results.append(mine.record_activity_once(entry))
+        finally:
+            mine.close()
+
+    threads = [threading.Thread(target=record) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert sorted(results) == [False, True]
+    reader = Store.open(db_path)
+    try:
+        assert len(reader.list_activity()) == 1
+    finally:
+        reader.close()
