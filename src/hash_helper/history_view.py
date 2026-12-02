@@ -1,7 +1,8 @@
 """Verification History tab: a strictly READ-ONLY view of the persisted verification runs.
 
-* The view only calls read methods of the Store (``list_verification_runs``, ``verification_run_detail``
-  and ``verification_overview``). It never writes, repairs, deletes, hashes, or looks at a file.
+* The view only submits READ commands to the database thread (``ListRuns``, ``RunDetail`` and ``Overview``, which
+  call ``list_verification_runs``, ``verification_run_detail`` and ``verification_overview``) and renders the replies
+  when they arrive; it never waits. It never writes, repairs, deletes, hashes, or looks at a file.
 * It shows what was RECORDED at the time. Nothing is recalculated from current file contents or current
   baselines, and nothing here is the files' current status (that is the Registered files list, and even
   that is only the latest stored result).
@@ -29,6 +30,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import timefmt
+from .dbcommands import ErrorKind, ListRuns, Overview, Reply, RunDetail
+from .dbthread import as_database
 from .file_list import HISTORICAL_TOOLTIP
 from .ui import status as ui_status
 from .ui import tokens as tk
@@ -53,8 +56,6 @@ from .storage import (
     FileHistory,
     RunDetailRow,
     RunOverview,
-    StorageError,
-    Store,
 )
 
 PAGE_SIZE = 200
@@ -250,9 +251,15 @@ class VerificationHistoryView(QGroupBox):
 
     run_selected = Signal(object)  # RunOverview | None
 
-    def __init__(self, store: Store | None = None, parent: QWidget | None = None) -> None:
+    def __init__(self, store=None, parent: QWidget | None = None) -> None:
+        """``store`` is a ``Database`` (a ``Store`` is accepted for tests and embedding and is served inline)."""
         super().__init__("Verification history", parent)
-        self._store = store
+        self._db = as_database(store)
+        self._gone = [False]  # set when the widget is destroyed: a late reply must not touch it
+        self.destroyed.connect(lambda *_: self._gone.__setitem__(0, True))
+        self._refresh_generation = 0  # the newest refresh wins; an older reply is dropped
+        self._older_generation = 0
+        self._detail_generation = 0
         self._runs: list[RunOverview] = []
         self._detail_cache: tuple | None = None  # (run, detail rows, histories) of the selected run
         self._active_run_id: int | None = None
@@ -306,7 +313,7 @@ class VerificationHistoryView(QGroupBox):
         layout.addWidget(self._placeholder)
         layout.addWidget(self._splitter, 1)
         layout.addLayout(buttons)
-        self._show_empty(NO_STORAGE if store is None else NO_HISTORY)
+        self._show_empty(NO_STORAGE if self._db is None else NO_HISTORY)
         self._update_buttons()
 
     # -- public ---------------------------------------------------------------------------------------------------------
@@ -318,32 +325,54 @@ class VerificationHistoryView(QGroupBox):
         self._active_run_id = run_id
         self._render_runs()
 
+    def _usable(self, reply: Reply) -> bool:
+        """Is this reply still wanted? (not after the widget is gone, and not once the application is closing)"""
+        if self._gone[0]:
+            return False
+        return reply.ok or reply.error.kind is not ErrorKind.SHUTDOWN
+
     def refresh(self) -> None:
         """Read the history again (the first page, or as many runs as are already shown), keeping the selection."""
-        if self._store is None:
+        if self._db is None:
             self._show_empty(NO_STORAGE)
             return
         selected = self.selected_run_id()
-        try:
-            wanted = max(PAGE_SIZE, len(self._runs))
-            runs = self._store.list_verification_runs(wanted)
-        except StorageError as exc:
-            self._show_empty(f"The verification history could not be loaded: {exc}")
+        wanted = max(PAGE_SIZE, len(self._runs))
+        self._refresh_generation += 1
+        generation = self._refresh_generation
+        self._db.submit(ListRuns(wanted), lambda reply: self._on_refreshed(generation, selected, wanted, reply))
+
+    def _on_refreshed(self, generation: int, selected: int | None, wanted: int, reply: Reply) -> None:
+        if generation != self._refresh_generation or not self._usable(reply):
             return
-        self._runs = runs
-        self._more_available = len(runs) == wanted  # a full page: there may be older runs
+        if not reply.ok:
+            self._show_empty(f"The verification history could not be loaded: {reply.error.message}")
+            return
+        self._runs = reply.value
+        self._more_available = len(self._runs) == wanted  # a full page: there may be older runs
         self._render_runs(select=selected)
 
     def load_older(self) -> None:
-        if self._store is None or not self._runs:
+        if self._db is None or not self._runs:
             return
-        try:
-            older = self._store.list_verification_runs(PAGE_SIZE, before_id=self._runs[-1].run_id)
-        except StorageError as exc:
-            self._summary.setText(f"The older runs could not be loaded: {exc}")
+        self._older_generation += 1
+        generation = self._older_generation
+        before = len(self._runs)
+        self._db.submit(
+            ListRuns(PAGE_SIZE, before_id=self._runs[-1].run_id),
+            lambda reply: self._on_older(generation, before, reply),
+        )
+
+    def _on_older(self, generation: int, before: int, reply: Reply) -> None:
+        if generation != self._older_generation or not self._usable(reply):
             return
-        self._runs = self._runs + older
-        self._more_available = len(older) == PAGE_SIZE
+        if not reply.ok:
+            self._summary.setText(f"The older runs could not be loaded: {reply.error.message}")
+            return
+        if len(self._runs) != before:  # the list was refreshed meanwhile: these "older" runs may already be in it
+            return
+        self._runs = self._runs + reply.value
+        self._more_available = len(reply.value) == PAGE_SIZE
         self._render_runs(select=self.selected_run_id())
 
     def selected_run_id(self) -> int | None:
@@ -383,7 +412,7 @@ class VerificationHistoryView(QGroupBox):
 
     def _render_runs(self, select: int | None = None) -> None:
         if not self._runs:
-            self._show_empty(NO_STORAGE if self._store is None else NO_HISTORY)
+            self._show_empty(NO_STORAGE if self._db is None else NO_HISTORY)
             return
         self._placeholder.setVisible(False)
         self._splitter.setVisible(True)
@@ -434,15 +463,43 @@ class VerificationHistoryView(QGroupBox):
             self._summary.setText("Select a run to see its files and their recorded results.")
             return
         self._set_summary(run)
-        try:
-            rows = self._store.verification_run_detail(run.run_id) if self._store else []
-            histories = self._store.verification_overview([r.file_id for r in rows]) if self._store else {}
-        except StorageError as exc:
-            table.setRowCount(0)
-            self._detail_cache = None
-            self._summary.setText(f"The details of run #{run.run_id} could not be loaded: {exc}")
+        if self._db is None:
+            self._detail_cache = (run, [], {})
+            self._fill_detail()
             return
-        self._detail_cache = (run, rows, histories)  # kept so the ages can be re-read without asking the database again
+        # Never show the previous run's files under this run: clear them now and say what is happening until they arrive.
+        self._detail_table.setRowCount(0)
+        self._detail_cache = None
+        self._summary.setText(f"{self._summary.text()} Loading the files of this run…")
+        self._detail_generation += 1
+        generation = self._detail_generation
+        self._db.submit(RunDetail(run.run_id), lambda reply: self._on_detail_rows(generation, run, reply))
+
+    def _detail_failed(self, run: RunOverview, reply: Reply) -> None:
+        self._detail_table.setRowCount(0)
+        self._detail_cache = None
+        self._summary.setText(f"The details of run #{run.run_id} could not be loaded: {reply.error.message}")
+
+    def _on_detail_rows(self, generation: int, run: RunOverview, reply: Reply) -> None:
+        if generation != self._detail_generation or not self._usable(reply):
+            return
+        if not reply.ok:
+            self._detail_failed(run, reply)
+            return
+        rows = reply.value
+        self._db.submit(
+            Overview(tuple(r.file_id for r in rows)),
+            lambda histories: self._on_detail_histories(generation, run, rows, histories),
+        )
+
+    def _on_detail_histories(self, generation: int, run: RunOverview, rows, reply: Reply) -> None:
+        if generation != self._detail_generation or not self._usable(reply):
+            return
+        if not reply.ok:
+            self._detail_failed(run, reply)
+            return
+        self._detail_cache = (run, rows, reply.value)  # kept so the ages can be re-read without asking the database again
+        self._set_summary(run)  # drops the "Loading…" note
         self._fill_detail()
 
     def _set_summary(self, run: RunOverview) -> None:
@@ -501,5 +558,5 @@ class VerificationHistoryView(QGroupBox):
             self._fill_detail()
 
     def _update_buttons(self) -> None:
-        self._refresh_button.setEnabled(self._store is not None)
-        self._older_button.setEnabled(self._store is not None and self._more_available)
+        self._refresh_button.setEnabled(self._db is not None)
+        self._older_button.setEnabled(self._db is not None and self._more_available)

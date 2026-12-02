@@ -19,33 +19,23 @@ This controller then works through the files one at a time:
   registered. After cancellation is requested nothing further is committed.
   Registrations that were already saved are kept.
 
-All database access happens on the thread that owns the controller (SQLite
-connections are thread-bound); only hashing runs on worker threads.
+All database access goes through the database thread (``dbthread``): this controller submits one command at a time
+and continues in the reply callback, which runs on the controller's own (UI) thread. Only hashing runs on worker threads.
+The pipeline stays strictly sequential: one file is checked, hashed, saved and reported before the next one starts.
 
 Cancellation and shutdown boundaries (the exact rules):
 
-* Everything that follows a hash result (the cancellation check, the
-  transaction, and recording the outcome) runs inside ONE slot on the
-  controller's thread, and a cancel request from the window is delivered on that
-  same thread as a separate event. A request therefore takes effect either
-  before that slot starts or after it has finished; it can never interleave with
-  the transaction.
-* The decision point is the check of the cancel flag immediately before the
-  transaction begins. If the flag is set there, no transaction is started and
-  the file is reported as Cancelled. If the check passes, the transaction runs
-  to its end and the file is reported by what the database actually holds: a
+* The decision point is the check of the cancel flag immediately before the save command is SUBMITTED. If the flag is
+  set there, nothing is submitted and the file is reported as Cancelled. If the check passes, the command is queued and
+  then runs to its end on the database thread: a submitted save is never skipped or interrupted. A cancel that arrives
+  while it is queued or running only prevents further files, and the file is reported by what the database holds: a
   committed registration is never undone, and never reported as cancelled.
-* A cancel request that arrives from another thread after that check (not
-  possible from the window) cannot stop a transaction that is about to start;
-  it only prevents further files.
-* Reported outcomes follow the DATABASE, not the exception path. An unexpected
-  exception before the commit leaves nothing behind (the transaction rolls back)
-  and is reported as a failure. An exception that happens after the commit has
-  succeeded can never turn that registration into a failed or cancelled one:
-  whenever the store call raises, the controller asks the database what is
-  actually committed for the file and reports exactly that, with an explicit
-  note if an error followed the commit. If even that lookup fails, the report
-  says plainly that it could not be confirmed. Nothing is ever retried or undone.
+* Reported outcomes follow the DATABASE, not the exception path. An unexpected exception before the commit leaves
+  nothing behind (the transaction rolls back) and is reported as a failure. An exception that happens after the commit
+  has succeeded can never turn that registration into a failed or cancelled one: whenever a save fails, the database
+  thread asks the database what is actually committed for the file (before running any other command) and the reply says
+  so; the controller reports exactly that, with an explicit note if an error followed the commit. If even that lookup
+  fails, the report says plainly that it could not be confirmed. Nothing is ever retried or undone.
   The outcome is also recorded before anything that could fail while reporting
   it (signals to the window), and the next file is always scheduled.
 * Closing the window calls ``abort()``: nothing further is committed or
@@ -70,10 +60,17 @@ from .hashing import (
     REASON_READ_ERROR,
     HashResult,
 )
-from .storage import AlreadyRegisteredError, RegisteredFile, StorageError, Store
-
-_UNCONFIRMED = object()  # "the database could not be asked": neither success nor failure is claimed
-_DIFFERENT = object()  # a registration exists, but it is not what this attempt tried to save
+from .dbcommands import (
+    AddRegistration,
+    AddRegistrationWithoutBaseline,
+    ErrorKind,
+    GetByPath,
+    Reply,
+    Settle,
+    without_nothing_recorded,
+)
+from .dbthread import as_database
+from .storage import RegisteredFile
 
 # Per-file outcomes.
 REGISTERED_WITH_BASELINE = "Registered with baseline"
@@ -162,14 +159,14 @@ class BatchRegistrar(QObject):
 
     def __init__(
         self,
-        store: Store,
+        store,  # a Database (a Store is accepted for tests and embedding and runs inline)
         paths: list[str],
         with_baseline: bool,
         make_worker: Callable[[str], QObject],
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self._store = store
+        self._db = as_database(store)
         self._queue = list(paths)
         self._total = len(paths)
         self._with_baseline = with_baseline
@@ -234,37 +231,42 @@ class BatchRegistrar(QObject):
         if not self._recorded:
             self._record(FileOutcome(path, STORAGE_FAILED, f"Unexpected error: {exc} Nothing was recorded for this file."))
 
-    def _lookup_committed(self, path: str, expected_sha256: str | None):
-        """What the database holds for this file that matches what we tried to save.
+    def _guarded(self, path: str, handler: Callable[[Reply], None]) -> Callable[[Reply], None]:
+        """A reply callback that ignores replies after abort and turns an unforeseen error into a failure for the file."""
 
-        Returns the committed record, None if the file has no record at all, _DIFFERENT if it has
-        one that is not what we tried to save, or _UNCONFIRMED if the database could not be asked.
-        """
-        try:
-            record = self._store.get_by_path(path)
-        except Exception:  # noqa: BLE001 - any failure to ask means we cannot confirm
-            return _UNCONFIRMED
-        if record is None:
-            return None
-        if expected_sha256 is None:  # without a baseline: a record that has one is not ours
-            return record if record.baseline_sha256 is None else _DIFFERENT
-        return record if record.baseline_sha256 == expected_sha256 else _DIFFERENT
+        def run(reply: Reply) -> None:
+            if self._aborted:
+                return
+            try:
+                handler(reply)
+            except Exception as exc:  # noqa: BLE001 - nothing unexpected may leave the batch stuck
+                self._record_unexpected(path, exc)
 
-    def _settle_after_store_failure(self, path: str, message: str, expected_sha256: str | None) -> None:
-        """The store call raised. Report what the DATABASE says happened; never retry, never undo.
+        return run
+
+    def _settle_after_store_failure(self, path: str, reply: Reply, expected_sha256: str | None) -> None:
+        """The save failed. Report what the DATABASE says happened (the database thread asked it); never retry, never undo.
 
         A transaction that rolled back left nothing, which is reported as a failure. A transaction that
         had already committed stays committed and is reported as registered, with a note that an error
-        followed. If the database cannot be asked, no claim is made either way.
+        followed. If the database could not be asked, no claim is made either way.
         """
-        found = self._lookup_committed(path, expected_sha256)
-        if found is _UNCONFIRMED:
+        message = reply.error.message
+        settled = reply.settled
+        if settled is None:  # the command never ran (closing, or the database thread has failed) or was not asked
+            never_ran = reply.error.kind in (ErrorKind.SHUTDOWN, ErrorKind.UNAVAILABLE)
+            state = Settle.NOT_SAVED if never_ran else Settle.UNKNOWN
+        else:
+            state = settled.state
+        if state is not Settle.NOT_SAVED:
+            message = without_nothing_recorded(message)  # only a confirmed "not saved" may say nothing was recorded
+        if state is Settle.UNKNOWN:
             self._record(FileOutcome(
                 path, STORAGE_FAILED,
                 f"{message} It could not be confirmed whether this file was saved; check the registered files list."))
-        elif found is None:
+        elif state is Settle.NOT_SAVED:
             self._record(FileOutcome(path, STORAGE_FAILED, f"{message} Nothing was recorded for this file."))
-        elif found is _DIFFERENT:
+        elif state is Settle.DIFFERENT:
             self._record(FileOutcome(
                 path, STORAGE_FAILED,
                 f"{message} This attempt recorded nothing; the file already has a different registration, "
@@ -274,16 +276,27 @@ class BatchRegistrar(QObject):
             self._record(FileOutcome(
                 path, outcome,
                 f"Registered. An error occurred after the registration had been committed ({message}); "
-                "the registration is intact.", found))
+                "the registration is intact.", settled.value))
+
+    def _on_saved(self, path: str, expected_sha256: str | None, success_text: str, reply: Reply) -> None:
+        if reply.ok:
+            outcome = REGISTERED_WITH_BASELINE if expected_sha256 is not None else REGISTERED_WITHOUT_BASELINE
+            self._record(FileOutcome(path, outcome, success_text, reply.value))
+        elif reply.error.kind is ErrorKind.ALREADY_REGISTERED:
+            self._record(FileOutcome(path, ALREADY_REGISTERED, reply.error.message))
+        else:
+            self._settle_after_store_failure(path, reply, expected_sha256)
 
     def _process(self, path: str) -> None:
         # Re-check eligibility NOW: neither the database nor the file system is trusted to be unchanged.
-        try:
-            if self._store.get_by_path(path) is not None:
-                self._record(FileOutcome(path, ALREADY_REGISTERED, "Already registered. Its record was not changed."))
-                return
-        except StorageError as exc:
-            self._record(FileOutcome(path, STORAGE_FAILED, str(exc)))
+        self._db.submit(GetByPath(path), self._guarded(path, lambda reply: self._after_precheck(path, reply)))
+
+    def _after_precheck(self, path: str, reply: Reply) -> None:
+        if not reply.ok:
+            self._record(FileOutcome(path, STORAGE_FAILED, reply.error.message))
+            return
+        if reply.value is not None:
+            self._record(FileOutcome(path, ALREADY_REGISTERED, "Already registered. Its record was not changed."))
             return
         try:
             info = os.stat(path)
@@ -332,16 +345,10 @@ class BatchRegistrar(QObject):
         if self._cancel_requested:
             self._record(FileOutcome(path, CANCELLED, "Cancelled before this file was saved."))
             return
-        try:
-            record = self._store.add_registration_without_baseline(path, size)
-        except AlreadyRegisteredError as exc:
-            self._record(FileOutcome(path, ALREADY_REGISTERED, str(exc)))
-        except StorageError as exc:
-            self._settle_after_store_failure(path, str(exc), expected_sha256=None)
-        except Exception as exc:  # noqa: BLE001 - what happened is decided by what the database holds
-            self._settle_after_store_failure(path, f"Unexpected error: {exc}", expected_sha256=None)
-        else:
-            self._record(FileOutcome(path, REGISTERED_WITHOUT_BASELINE, "Registered without a baseline.", record))
+        self._db.submit(
+            AddRegistrationWithoutBaseline(path, size),
+            self._guarded(path, lambda reply: self._on_saved(path, None, "Registered without a baseline.", reply)),
+        )
 
     # -- with a baseline: hash first, then one atomic write -------------------------------------------
 
@@ -378,16 +385,10 @@ class BatchRegistrar(QObject):
         if self._cancel_requested:
             self._record(FileOutcome(path, CANCELLED, "Cancelled before this file was saved."))
             return
-        try:
-            record = self._store.add_registration(result)
-        except AlreadyRegisteredError as exc:
-            self._record(FileOutcome(path, ALREADY_REGISTERED, str(exc)))
-        except StorageError as exc:
-            self._settle_after_store_failure(path, str(exc), expected_sha256=result.sha256)
-        except Exception as exc:  # noqa: BLE001 - what happened is decided by what the database holds
-            self._settle_after_store_failure(path, f"Unexpected error: {exc}", expected_sha256=result.sha256)
-        else:
-            self._record(FileOutcome(path, REGISTERED_WITH_BASELINE, "Registered with its initial baseline.", record))
+        self._db.submit(
+            AddRegistration(result),
+            self._guarded(path, lambda reply: self._on_saved(path, result.sha256, "Registered with its initial baseline.", reply)),
+        )
 
     @Slot(str, str)
     def _on_hash_failed(self, message: str, reason: str) -> None:
