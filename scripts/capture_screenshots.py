@@ -205,6 +205,26 @@ def main() -> None:
             if want("registered"):
                 save(w, "registered", mode, size)
             w._list.clearSelection()
+            if want("selected_one"):  # one file selected: what is stored about it (the dock is opened in a narrow window)
+                w._list.select_ids([store.get_by_path(files["cover.jpg"]).id])
+                w._panel.set_folded(False)
+                pump(120)
+                save(w, "selected_one", mode, size)
+                w._list.select_ids([store.get_by_path(files["06 - Outro.flac"]).id])  # no baseline: Create Baseline is offered
+                pump(120)
+                save(w, "selected_nobaseline", mode, size)
+                w._list.clearSelection()
+            if want("review"):  # the single-file review in the same panel, after Calculate SHA-256
+                w.select_path(str(files["01 - Intro.flac"]))
+                w.calculate_hash()
+                wait_idle(w)
+                pump(150)
+                save(w, "review", mode, size)
+                w._panel.set_mode("selected")  # switching away and back keeps the review's content
+                w._panel.set_mode("review")
+                w._selected_path = None
+                w._clear_result()
+                w._update_buttons()
             if want("registered_search"):
                 w._list_search.setText("aurora")
                 w._apply_list_filter()

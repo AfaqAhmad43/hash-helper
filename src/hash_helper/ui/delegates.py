@@ -149,7 +149,7 @@ class TableDelegate(QStyledItemDelegate):
         key = index.data(STATUS_KEY_ROLE) if kind == STATUS else None
         if key in t.status:
             label, detail = split_status_text(text)
-            left = self._chip(painter, QRect(left, rect.top(), max(0, right - left), rect.height()), label, key, enabled, font, t)
+            left = draw_chip(painter, QRect(left, rect.top(), max(0, right - left), rect.height()), label, key, enabled, font, t)
             text = detail
             colour = QColor(t.text_muted if enabled else t.disabled_text)
             left += 8
@@ -168,29 +168,36 @@ class TableDelegate(QStyledItemDelegate):
             painter.drawRect(QRectF(rect).adjusted(1.5, 1.5, -1.5, -1.5))
         painter.restore()
 
-    @staticmethod
-    def _chip(painter: QPainter, area: QRect, label: str, key: str, enabled: bool, font: QFont, t: tk.Tokens) -> int:
-        """Draw the status chip at the left of ``area``; returns the x just after it."""
-        style = t.status[key]
-        chip_font = QFont(font)
-        chip_font.setWeight(QFont.Weight.DemiBold)
-        metrics = QFontMetrics(chip_font)
-        inner = _CHIP_PAD_L + _CHIP_ICON + _CHIP_GAP + _CHIP_PAD_R
-        label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, max(0, area.width() - inner))
-        width = min(area.width(), inner + metrics.horizontalAdvance(label))
-        box = QRectF(area.left(), area.center().y() - _CHIP_H / 2 + 0.5, width, _CHIP_H)
-        fg = QColor(style.fg if enabled else t.disabled_text)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(style.tint if enabled else t.surface_subtle))
-        painter.drawRoundedRect(box, tk.RADIUS_SM, tk.RADIUS_SM)
-        role = f"status:{key}" if enabled else "disabled_text"
-        pixmap = icons.pixmap(style.icon, role, _CHIP_ICON)
-        painter.drawPixmap(QPointF(box.left() + _CHIP_PAD_L, box.center().y() - _CHIP_ICON / 2), pixmap)
-        painter.setFont(chip_font)
-        painter.setPen(fg)
-        text_box = QRectF(box.left() + _CHIP_PAD_L + _CHIP_ICON + _CHIP_GAP, box.top(), width - inner + _CHIP_PAD_R, box.height())
-        painter.drawText(text_box, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), label)
-        return int(box.right())
+
+def chip_width(label: str, font: QFont) -> int:
+    """The width a chip needs for ``label`` (its text is semibold)."""
+    chip_font = QFont(font)
+    chip_font.setWeight(QFont.Weight.DemiBold)
+    return _CHIP_PAD_L + _CHIP_ICON + _CHIP_GAP + _CHIP_PAD_R + QFontMetrics(chip_font).horizontalAdvance(label)
+
+
+def draw_chip(painter: QPainter, area: QRect, label: str, key: str, enabled: bool, font: QFont, t: tk.Tokens) -> int:
+    """Draw the status chip at the left of ``area``; returns the x just after it."""
+    style = t.status[key]
+    chip_font = QFont(font)
+    chip_font.setWeight(QFont.Weight.DemiBold)
+    metrics = QFontMetrics(chip_font)
+    inner = _CHIP_PAD_L + _CHIP_ICON + _CHIP_GAP + _CHIP_PAD_R
+    label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, max(0, area.width() - inner))
+    width = min(area.width(), inner + metrics.horizontalAdvance(label))
+    box = QRectF(area.left(), area.center().y() - _CHIP_H / 2 + 0.5, width, _CHIP_H)
+    fg = QColor(style.fg if enabled else t.disabled_text)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(style.tint if enabled else t.surface_subtle))
+    painter.drawRoundedRect(box, tk.RADIUS_SM, tk.RADIUS_SM)
+    role = f"status:{key}" if enabled else "disabled_text"
+    pixmap = icons.pixmap(style.icon, role, _CHIP_ICON)
+    painter.drawPixmap(QPointF(box.left() + _CHIP_PAD_L, box.center().y() - _CHIP_ICON / 2), pixmap)
+    painter.setFont(chip_font)
+    painter.setPen(fg)
+    text_box = QRectF(box.left() + _CHIP_PAD_L + _CHIP_ICON + _CHIP_GAP, box.top(), width - inner + _CHIP_PAD_R, box.height())
+    painter.drawText(text_box, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), label)
+    return int(box.right())
 
 
 def split_status_text(text: str) -> tuple[str, str]:

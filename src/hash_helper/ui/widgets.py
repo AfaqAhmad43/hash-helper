@@ -8,14 +8,16 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QTextOption
 from PySide6.QtWidgets import (
     QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLayout,
+    QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QSpacerItem,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from . import icons, theme
 from . import tokens as tk
+from .delegates import chip_width, draw_chip
 from .icons import bind_icon
 
 _LEVELS = {
@@ -521,3 +524,183 @@ class EmptyState(QWidget):
     def set_icon(self, name: str) -> None:
         self._icon_name = name
         bind_icon(self._icon, name, "accent" if not self._compact else "text_muted", self._icon_size)
+
+
+# -- status chip, digest box, adaptive row, operation bar --------------------------------------------------------------------------
+
+
+class StatusChip(QWidget):
+    """The same tinted icon-and-word chip the tables draw, as a widget (for a details panel)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._key: str | None = None
+        self._label = ""
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        theme.notifier.changed.connect(self.update)
+
+    def set_status(self, key: str | None, label: str) -> None:
+        self._key, self._label = key, label
+        self.setAccessibleName(label)
+        self.updateGeometry()
+        self.update()
+
+    def status_key(self) -> str | None:
+        return self._key
+
+    def label(self) -> str:
+        return self._label
+
+    def sizeHint(self) -> QSize:  # noqa: N802 (Qt naming)
+        if self._key is None:
+            return QSize(0, 0)
+        return QSize(chip_width(self._label, self.font()) + 2, 26)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        if self._key is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        draw_chip(painter, QRect(0, 0, self.width(), self.height()), self._label, self._key, self.isEnabled(), self.font(),
+                  theme.tokens())
+
+
+class WrapText(QPlainTextEdit):
+    """Read-only, selectable text that wraps anywhere (a long path or a hash has no spaces to break at) and is exactly
+    as tall as its text, so it never needs a scroll bar and never clips.
+    """
+
+    def __init__(self, text: str = "", *, min_lines: int = 1, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAnywhere)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setTabChangesFocus(True)
+        self._min_lines = min_lines
+        self.setPlainText(text)
+        self._refit()
+
+    def _refit(self) -> None:
+        width = max(self.viewport().width(), 40)
+        self.document().setTextWidth(width)
+        # for a plain-text document the layout's height is a number of lines, wrapped lines included
+        wrapped = int(self.document().documentLayout().documentSize().height() + 0.999)
+        lines = max(getattr(self, "_min_lines", 1), wrapped)
+        margins = 2 * int(self.document().documentMargin())
+        chrome = 0 if self.property("plain") else 8  # a boxed text has a border and padding; a plain one has neither
+        self.setFixedHeight(lines * self.fontMetrics().lineSpacing() + margins + chrome)
+
+    def event(self, event) -> bool:
+        handled = super().event(event)
+        if event.type() == QEvent.Type.DynamicPropertyChange:  # "plain" is set after construction
+            self._refit()
+        return handled
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().resizeEvent(event)
+        self._refit()
+
+    def changeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().changeEvent(event)
+        self._refit()
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, text: str) -> None:  # noqa: N802 (Qt naming)
+        self.setPlainText(text)
+        self._refit()
+
+    def set_break_anywhere(self, anywhere: bool) -> None:
+        """True (the default) for text with no spaces to break at, such as a path or a hash; False for a sentence."""
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAnywhere if anywhere else QTextOption.WrapMode.WordWrap)
+        self._refit()
+
+    def clear(self) -> None:
+        super().clear()
+        self._refit()
+
+
+class DigestBox(WrapText):
+    """A SHA-256 digest: monospaced, boxed like an input, wrapped so all 64 characters can be read at once.
+
+    It offers the little of the QLineEdit interface the window uses (``text``, ``setText``, ``clear``).
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(min_lines=2, parent=parent)
+        self.setProperty("mono", True)
+
+
+class AdaptiveRow(QWidget):
+    """Two children side by side when there is room, one above the other when there is not.
+
+    ``compactChanged`` is emitted (with the new state) when the width crosses ``threshold``.
+    """
+
+    compactChanged = Signal(bool)
+
+    def __init__(self, main: QWidget, side: QWidget, *, threshold: int, side_width: int, gap: int = 16,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._threshold = threshold
+        self._side_width = side_width
+        self._side = side
+        self._compact = False
+        self._layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(gap)
+        self._layout.addWidget(main, 1)
+        self._layout.addWidget(side)
+        side.setFixedWidth(side_width)
+
+    def is_compact(self) -> bool:
+        return self._compact
+
+    def threshold(self) -> int:
+        return self._threshold
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().resizeEvent(event)
+        compact = self.width() < self._threshold
+        if compact is self._compact:
+            return
+        self._compact = compact
+        if compact:
+            self._layout.setDirection(QBoxLayout.Direction.TopToBottom)
+            self._side.setMinimumWidth(0)
+            self._side.setMaximumWidth(16777215)
+        else:
+            self._layout.setDirection(QBoxLayout.Direction.LeftToRight)
+            self._side.setFixedWidth(self._side_width)
+        self.compactChanged.emit(compact)
+
+
+class OperationBar(QFrame):
+    """Status text, then (while something runs) a progress bar and Cancel. It is global: every page shows it."""
+
+    def __init__(self, status: QLabel, progress: QProgressBar, cancel: QPushButton, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("OperationBar")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(12)
+        row.addWidget(status, 1)
+        row.addWidget(progress)
+        row.addWidget(cancel)
+        progress.setFixedWidth(220)
+        self._progress = progress
+        self._cancel = cancel
+        self.set_busy(False)
+
+    def set_busy(self, busy: bool) -> None:
+        """While busy the bar is a card of its own with the progress bar and Cancel in it."""
+        if self.property("busy") is busy:
+            return
+        self.setProperty("busy", busy)
+        self._cancel.setVisible(busy)
+        self._progress.setVisible(busy)
+        m = 12 if busy else 0
+        self.layout().setContentsMargins(m + 2, m // 2 + 2 if busy else 0, m, m // 2 + 2 if busy else 0)
+        repolish(self)

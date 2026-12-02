@@ -61,6 +61,7 @@ HEADERS = (
     "Last definitive verification",
 )
 NAME, PATH, SIZE, REGISTERED, ATTEMPT, DEFINITIVE = range(6)
+AUTO_HIDE = (REGISTERED, PATH)  # left out, in this order, when the table is too narrow for every column
 
 HISTORICAL_TOOLTIP = (
     "A historical record of the file at that moment. It does not show the file's current state: "
@@ -236,6 +237,15 @@ class RegisteredFilesModel(QAbstractTableModel):
         self._sort_order = Qt.SortOrder.AscendingOrder
         self._terms: tuple[str, ...] = ()
         self._mask = 0
+        self.path_column_hidden = False  # then the name's tooltip also gives the full path
+
+    def facts_for_id(self, record_id: int):
+        """(attempt text, attempt status key, definitive text, definitive status key) for a registered file, or None."""
+        index = self._index_of_id.get(record_id)
+        if index is None:
+            return None
+        row = self._row(index)
+        return row.attempt, row.attempt_key, row.definitive, row.definitive_key
 
     # -- Qt model interface ----------------------------------------------------
 
@@ -277,7 +287,7 @@ class RegisteredFilesModel(QAbstractTableModel):
             return row.attempt if column == ATTEMPT else row.definitive
         if role == Qt.ItemDataRole.ToolTipRole:
             if column == NAME:
-                return record.file_name
+                return record.file_name + ("\n" + record.path if self.path_column_hidden else "")
             if column == PATH:
                 return record.path
             if column == SIZE:
@@ -480,6 +490,7 @@ class RegisteredFileTable(QTableView):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self._saved_widths: dict[int, int] = {}  # widths of columns hidden for want of room (see fit_columns)
         self._model = RegisteredFilesModel(self)
         self.setModel(self._model)
         self.verticalHeader().setVisible(False)
@@ -499,7 +510,7 @@ class RegisteredFileTable(QTableView):
         # column from its contents (that cost grows with the square of the row count when rows are reloaded).
         # The path takes whatever space is left.
         char = self.fontMetrics().averageCharWidth()
-        for column, chars in ((NAME, 24), (SIZE, 10), (REGISTERED, 25), (ATTEMPT, 31), (DEFINITIVE, 33)):
+        for column, chars in ((NAME, 22), (SIZE, 10), (REGISTERED, 25), (ATTEMPT, 29), (DEFINITIVE, 31)):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             header.resizeSection(column, chars * char)
         header.setSectionResizeMode(PATH, QHeaderView.ResizeMode.Stretch)
@@ -518,6 +529,43 @@ class RegisteredFileTable(QTableView):
         self.selectionModel().selectionChanged.connect(lambda *_: self.itemSelectionChanged.emit())
 
     # -- data ----------------------------------------------------------------
+
+    # -- fitting the columns to the width -----------------------------------------------------------------------------------
+
+    def hidden_columns(self) -> set[int]:
+        """The columns left out for want of room (the registration time first, then the path). They are not lost:
+        the selected file's panel gives both, and with the path hidden the name's tooltip carries it."""
+        return {c for c in AUTO_HIDE if self.horizontalHeader().isSectionHidden(c)}
+
+    def _natural_width(self, column: int) -> int:
+        """A column's width as the user (or the default) set it: a hidden section reports 0, so its width is remembered."""
+        header = self.horizontalHeader()
+        if header.isSectionHidden(column):
+            return self._saved_widths.get(column, 0)
+        width = header.sectionSize(column)
+        self._saved_widths[column] = width
+        return width
+
+    def fit_columns(self) -> None:
+        header = self.horizontalHeader()
+        room = self.viewport().width()
+        if room <= 0:
+            return
+        fixed = sum(self._natural_width(c) for c in (NAME, SIZE, ATTEMPT, DEFINITIVE))
+        path_min = header.minimumSectionSize()
+        registered = self._natural_width(REGISTERED)
+        show_registered = fixed + registered + path_min <= room
+        show_path = fixed + (registered if show_registered else 0) + path_min <= room
+        for column, show in ((REGISTERED, show_registered), (PATH, show_path)):
+            if show == header.isSectionHidden(column):
+                if not show:
+                    self._natural_width(column)  # remember its width before it is hidden
+                header.setSectionHidden(column, not show)
+        self._model.path_column_hidden = not show_path
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().resizeEvent(event)
+        self.fit_columns()
 
     def _on_theme_changed(self, *_args) -> None:
         self.viewport().update()
@@ -539,6 +587,10 @@ class RegisteredFileTable(QTableView):
 
     def history_of(self, record_id: int) -> FileHistory | None:
         return self._model.history_of(record_id)
+
+    def facts_for(self, record_id: int):
+        """What the list shows in the two verification columns for this file (see ``RegisteredFilesModel.facts_for_id``)."""
+        return self._model.facts_for_id(record_id)
 
     def set_filter(self, text: str, mask: int = 0) -> None:
         self._model.set_filter(text, mask)
