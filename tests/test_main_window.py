@@ -1,6 +1,7 @@
 """GUI tests (offscreen Qt). Only synthetic files and disposable databases."""
 
 import os
+import re
 import sqlite3
 import time
 
@@ -9,6 +10,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from hash_helper import main_window
+from time_support import AGE, is_age
 from hash_helper.hashing import HashingCancelled, HashingError
 from hash_helper.file_list import ATTEMPT, DEFINITIVE, REGISTERED
 from hash_helper.main_window import MainWindow, format_size
@@ -525,7 +527,7 @@ def test_file_changing_during_hashing_gives_no_result(app, window, abc_file, db_
         lambda *a, **k: (_ for _ in ()).throw(HashingError("The file changed while it was being read, so no hash was produced.", "changed")),
     )
     verify(app, window, abc_file)
-    assert integrity(window).startswith("Could not be completed, recorded ")
+    assert integrity(window).startswith("Could not be completed, ")
     assert "could not be completed" in window._status.text()
     assert "No MATCH or CHANGED result" in window._status.text()
     assert window._digest.text() == ""
@@ -824,7 +826,7 @@ def test_list_is_loaded_with_every_registered_file_as_unverified(app, store, tmp
         assert [r[0] for r in rows] == ["one.bin", "two.bin"]
         assert rows[0][1] == os.path.abspath(tmp_path / "one.bin")
         assert all(r[ATTEMPT] == "UNVERIFIED (never attempted)" and r[DEFINITIVE] == "None yet" for r in rows)
-        assert len(rows[0][REGISTERED]) == 19  # YYYY-MM-DD HH:MM:SS
+        assert is_age(rows[0][REGISTERED])  # a relative age; the exact time is in the tooltip
         assert w._list.isVisible() and not w._list_note.isVisible()
     finally:
         w.close()
@@ -939,7 +941,7 @@ def test_failed_retry_keeps_the_earlier_result_with_its_timestamp(app, window, s
     list_verify(app, window, "one.bin")
     second = table_rows(window)[0]
     assert state(second[ATTEMPT]) == "Could not be completed"  # the newest attempt is shown as what it was
-    assert second[DEFINITIVE] == first[DEFINITIVE] + ", older than the latest attempt"  # the earlier MATCH keeps its own time, marked as older
+    assert second[DEFINITIVE] == first[DEFINITIVE].replace("historical,", "historical, older than the latest attempt,", 1)  # the earlier MATCH keeps its own time, marked as older
     assert "could not be completed" in window._status.text()
 
 
@@ -1006,8 +1008,8 @@ def test_stored_results_are_shown_in_the_next_session_as_historical(app, store, 
     try:
         second.show()
         row = table_rows(second)[0]
-        assert state(row[ATTEMPT]) == "MATCH" and "recorded " in row[ATTEMPT] and " UTC" in row[ATTEMPT]  # always with its time
-        assert "(historical)" in row[DEFINITIVE] and "older than" not in row[DEFINITIVE]
+        assert state(row[ATTEMPT]) == "MATCH" and re.fullmatch(r"MATCH, " + AGE, row[ATTEMPT])  # always with its age
+        assert ", historical, " in row[DEFINITIVE] and "older than" not in row[DEFINITIVE]
     finally:
         second.close()
 

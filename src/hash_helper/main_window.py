@@ -44,7 +44,7 @@ import stat
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -110,6 +110,7 @@ from .storage import (
 )
 from .verification import CHANGED, can_verify, compare_with_baseline, failure_result
 
+AGE_REFRESH_MS = 60_000  # relative ages ("3 minutes ago") are re-read from the clock this often
 _DOCK_BELOW = 1000  # page width (px) under which the file panel moves from beside the list to below it
 _PANEL_WIDTH = 340
 
@@ -451,6 +452,10 @@ class MainWindow(QMainWindow):
         self._details_timer.setInterval(40)  # a run saves a result per file: refresh the panel once per burst
         self._details_timer.timeout.connect(self._refresh_details)
         self._last_selected_ids: tuple[int, ...] = ()
+        self._age_timer = QTimer(self)
+        self._age_timer.setInterval(AGE_REFRESH_MS)
+        self._age_timer.timeout.connect(self.refresh_ages)
+        self._age_timer.start()
         for signal in (self._list.model().dataChanged, self._list.model().modelReset, self._list.model().layoutChanged):
             signal.connect(lambda *_a: self._details_timer.start())
 
@@ -1174,6 +1179,21 @@ class MainWindow(QMainWindow):
         self._list_verify_all_button.setVisible(index == 0)
         self._refresh_history_if_visible()
 
+    def refresh_ages(self) -> None:
+        """Let the relative ages move on with the clock. Only what is on screen is updated: the list re-reads the rows it
+        shows (nothing is reloaded, re-sorted or re-filtered), the History re-reads its small tables from the rows it
+        already holds, and the file panel re-reads its one file."""
+        if self._closing or self.isMinimized():
+            return
+        self._list.refresh_ages()
+        self._history_view.refresh_ages()
+        self._refresh_details()
+
+    def changeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self.refresh_ages()  # the window may have been hidden for a long while: bring the ages up to date
+
     def _on_list_selection_changed(self) -> None:
         """A different set of rows was selected: show it in the panel (unless this is only the same selection restored)."""
         ids = tuple(self._list.selected_ids())
@@ -1761,6 +1781,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         self._closing = True  # results that arrive after this are discarded, never recorded
+        self._age_timer.stop()
         if self._batch is not None:
             self._batch.abort()  # cancel, wait for the hashing thread, and emit nothing more
             self._batch = None

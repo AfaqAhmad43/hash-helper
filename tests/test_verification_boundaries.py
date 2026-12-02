@@ -235,7 +235,7 @@ def test_a_commit_failure_AFTER_the_commit_happened_is_reported_as_saved(app, wi
     assert history_counts(db_path) == (1, 1, 1, 1)
     assert "Saved to the verification history" in window._status.text()
     assert "could NOT be saved" not in window._status.text()
-    assert row(window)[ATTEMPT].startswith("MATCH, recorded ")
+    assert row(window)[ATTEMPT].startswith("MATCH, ")
     assert rows(db_path, "SELECT state FROM verification_run_ends") == [("completed",)]  # not marked aborted
     check_integrity(db_path)
 
@@ -327,7 +327,7 @@ def test_a_cancel_after_the_result_was_saved_changes_nothing(app, window, librar
     window._cancel_hashing()  # nothing is running
     app.processEvents()
     assert full_dump(db_path) == before
-    assert row(window)[ATTEMPT].startswith("MATCH, recorded ")
+    assert row(window)[ATTEMPT].startswith("MATCH, ")
 
 
 def test_a_cancelled_attempt_never_lets_an_older_match_look_current(app, window, library, db_path, monkeypatch):
@@ -339,7 +339,7 @@ def test_a_cancelled_attempt_never_lets_an_older_match_look_current(app, window,
     wait_until_idle(app, window)
     second = row(window)
     assert second[ATTEMPT].startswith("Cancelled, no result")  # the newest attempt is what it was
-    assert second[DEFINITIVE] == first[DEFINITIVE] + ", older than the latest attempt"  # the MATCH keeps its own time and is labelled older
+    assert second[DEFINITIVE] == first[DEFINITIVE].replace("historical,", "historical, older than the latest attempt,", 1)  # the MATCH keeps its own time and is labelled older
 
 
 # -- closing the window ---------------------------------------------------------------------------------------------------
@@ -428,14 +428,14 @@ def test_another_instance_finishing_its_run_replaces_no_completion_recorded(app,
     assert row(window)[ATTEMPT].startswith("No completion recorded")
     store.record_verification_result(run, "MATCH", current_sha256=ABC, current_size=3)  # ...and finishes it
     window.refresh_list()
-    assert row(window)[ATTEMPT].startswith("MATCH, recorded ")
+    assert row(window)[ATTEMPT].startswith("MATCH, ")
 
 
 def test_a_new_verification_works_while_an_older_run_is_unfinished(app, window, library, store, db_path):
     store.begin_verification(store.get_by_path(library).id, ABC)  # an unfinished run from "earlier"
     verify(app, window, library)
     assert history_counts(db_path) == (2, 2, 1, 1)
-    assert row(window)[ATTEMPT].startswith("MATCH, recorded ")  # the newest attempt decides
+    assert row(window)[ATTEMPT].startswith("MATCH, ")  # the newest attempt decides
     check_integrity(db_path)
     assert open_runs(db_path) == [1]
 
@@ -450,7 +450,7 @@ def test_a_saved_match_is_presented_as_a_timestamped_historical_record(app, wind
     text = window._status.text()
     assert re.search(r"Saved to the verification history at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC", text)
     assert "historical record of that moment, not proof of the file's current state" in text
-    assert "(historical)" in row(window)[DEFINITIVE] and "recorded " in row(window)[DEFINITIVE]
+    assert row(window)[DEFINITIVE].startswith("MATCH, historical, ")
     assert "does not show the file's current state" in window._list.cell_tooltip(0, DEFINITIVE)
 
 
@@ -501,7 +501,7 @@ def test_a_run_start_that_committed_before_raising_is_reported_honestly(app, win
     monkeypatch.setattr(main_window, "hash_file", hash_file)
     verify(app, window, library)
     assert history_counts(db_path) == (2, 2, 1, 1)
-    assert row(window)[ATTEMPT].startswith("MATCH, recorded ")
+    assert row(window)[ATTEMPT].startswith("MATCH, ")
     check_integrity(db_path)
     assert open_runs(db_path) == [1]
 
@@ -654,6 +654,6 @@ def test_the_list_never_presents_an_older_definitive_result_as_the_newest_attemp
     attempt_cell, definitive_cell = row(window)[ATTEMPT], row(window)[DEFINITIVE]
     label = {"cancelled": "Cancelled, no result", "aborted": "Aborted, no result", "open": "No completion recorded"}[newer]
     assert attempt_cell.startswith(label) and outcome not in attempt_cell  # the newest attempt is shown as what it was
-    assert definitive_cell.startswith(f"{outcome}, recorded ") and "(historical)" in definitive_cell
-    assert definitive_cell.endswith("older than the latest attempt")
+    assert definitive_cell.startswith(f"{outcome}, historical") and ", historical" in definitive_cell
+    assert ", older than the latest attempt, " in definitive_cell  # before the age: a cut-off column loses the age, never this
     assert "does not show the file's current state" in window._list.cell_tooltip(0, DEFINITIVE)

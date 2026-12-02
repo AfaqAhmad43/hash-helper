@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget
 
+from . import timefmt
 from .storage import RegisteredFile
 from .ui.delegates import split_status_text
 from .ui.widgets import Card, StatusChip, WrapText, repolish
@@ -33,12 +34,18 @@ COMPACT_MAX_HEIGHT = 250  # the dock below the table, when it is open
 
 @dataclass(frozen=True)
 class FileFacts:
-    """What the list already knows about one file's latest attempt and last definitive verification."""
+    """What the list already knows about one file's latest attempt and last definitive verification.
+
+    ``attempt_at`` and ``definitive_at`` are the stored UTC timestamps (None when there is none): the panel shows them
+    as exact local times, with their UTC offset, under the relative ages in ``attempt`` and ``definitive``.
+    """
 
     attempt: str
     attempt_key: str | None
     definitive: str
     definitive_key: str | None
+    attempt_at: str | None = None
+    definitive_at: str | None = None
 
 
 _split = split_status_text
@@ -56,6 +63,9 @@ class _FactRow(QWidget):
         self._rest.setWordWrap(True)
         self._rest.setProperty("role", "secondary")
         self._rest.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._exact = QLabel()  # the exact local time, with its offset from UTC; the UTC time is in its tooltip
+        self._exact.setProperty("role", "hint")
+        self._exact.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         chip_row = QHBoxLayout()
         chip_row.setContentsMargins(0, 0, 0, 0)
         chip_row.addWidget(self.chip)
@@ -66,8 +76,13 @@ class _FactRow(QWidget):
         layout.addWidget(self._caption)
         layout.addLayout(chip_row)
         layout.addWidget(self._rest)
+        layout.addWidget(self._exact)
 
-    def show_fact(self, key: str | None, text: str) -> None:
+    def show_fact(self, key: str | None, text: str, at: str | None = None) -> None:
+        self._exact.setVisible(bool(at))
+        if at:
+            self._exact.setText(timefmt.exact_local(at))
+            self._exact.setToolTip(timefmt.exact_tooltip(at))
         if key is None:
             self.chip.set_status(None, "")
             self.chip.setVisible(False)
@@ -81,6 +96,9 @@ class _FactRow(QWidget):
 
     def texts(self) -> tuple[str, str]:
         return self.chip.label(), self._rest.text()
+
+    def exact_text(self) -> str:
+        return self._exact.text() if not self._exact.isHidden() else ""
 
 
 class SelectedFileView(QWidget):
@@ -122,6 +140,7 @@ class SelectedFileView(QWidget):
             value = WrapText("—")
             value.setProperty("plain", True)
             value.setAccessibleName(name)
+            value.set_break_anywhere(False)  # sentences and times wrap at spaces; only the hash (set later) breaks anywhere
             grid.addWidget(caption, row, 0, Qt.AlignmentFlag.AlignTop)
             grid.addWidget(value, row, 1)
             self._values[name] = value
@@ -172,9 +191,9 @@ class SelectedFileView(QWidget):
         self._name.setText(record.file_name)
         self._path.setText(record.path)
         if facts is not None:
-            self.attempt.show_fact(facts.attempt_key, facts.attempt)
-            self.definitive.show_fact(facts.definitive_key, facts.definitive)
-        self._values["Registered"].setText(f"{record.registered_at.replace('T', ' ').split('+')[0]} UTC")
+            self.attempt.show_fact(facts.attempt_key, facts.attempt, facts.attempt_at)
+            self.definitive.show_fact(facts.definitive_key, facts.definitive, facts.definitive_at)
+        self._set_time("Registered", record.registered_at)
         self._values["Size when registered"].setText(f"{record.size_bytes:,} bytes")
         hashed = bool(record.baseline_sha256)
         self._baseline_value.setProperty("mono", hashed)  # a hash is monospaced; the sentence below is not
@@ -182,11 +201,20 @@ class SelectedFileView(QWidget):
         repolish(self._baseline_value)
         if record.baseline_sha256:
             self._baseline_value.setText(record.baseline_sha256)
-            created = (record.baseline_created_at or "").replace("T", " ").split("+")[0]
-            self._values["Baseline created"].setText(f"{created} UTC" if created else "—")
+            self._set_time("Baseline created", record.baseline_created_at)
         else:
             self._baseline_value.setText("None: registered without a baseline")
-            self._values["Baseline created"].setText("—")
+            self._set_time("Baseline created", None)
+
+    def _set_time(self, name: str, iso: str | None) -> None:
+        """A stored time as its relative age, then the exact local time with its UTC offset; the tooltip adds UTC."""
+        value = self._values[name]
+        if not iso:
+            value.setText("—")
+            value.setToolTip("")
+            return
+        value.setText(f"{timefmt.age_text(iso)} · {timefmt.exact_local(iso)}")
+        value.setToolTip(timefmt.exact_tooltip(iso))
 
     # -- readers (used by tests) -----------------------------------------------------------------------------------------------
 

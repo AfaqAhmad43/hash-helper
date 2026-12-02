@@ -86,7 +86,7 @@ selection tints it with `selected` and puts a 3 px accent bar on its left edge. 
 rectangle (8 px) in the status tint, a Lucide icon and the status word in the status colour, followed by the rest of the sentence
 in muted text. The icon shape and the word are the cues besides colour: Changed (warning triangle), Missing (file with
 question mark), Inaccessible (lock), Matched (circle-check, neutral), Never verified (dashed circle), No baseline
-(slashed circle), Attempt not finished (clock), Warning (circle-x). Numbers and hashes are monospaced.
+(slashed circle), Attempt not finished (clock), Warning (circle-x). Numbers and hashes are monospaced. Times are relative ages ("3 days ago"); the chip's word comes first, then the qualifiers that say a record is old (*historical*, *older than the latest attempt*), then the age, so a narrow column cuts the age and never a qualifier. Exact times are in the tooltip (local time with its UTC offset, then UTC) and, in full, in the file panel and the History details.
 
 ## 6. Icons, radius, spacing, depth
 

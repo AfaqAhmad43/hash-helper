@@ -9,6 +9,10 @@ native Windows title bar is not part of a widget grab and is therefore not in th
     python scripts/capture_screenshots.py --out <folder outside the repository>
     python scripts/capture_screenshots.py --out shots --scale 1.5 --sizes 1040x820 --themes dark
 
+Time is simulated too: the database stamps its rows and the screens work out relative ages ("3 days ago") from one fake
+clock that the script moves forward between phases, so the gallery shows varied, reproducible ages whenever it is made.
+(The clock of the capture process is patched from this script only; no application or storage source is changed.)
+
 Display scaling is simulated for the whole process with Qt's own scale factor (Windows' Settings scaling cannot be changed
 from a script).
 """
@@ -21,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,11 +54,28 @@ from PySide6.QtCore import QEvent, QPointF, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QHoverEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from hash_helper import main_window  # noqa: E402
+from hash_helper import main_window, storage, timefmt  # noqa: E402
 from hash_helper.hashing import HashingCancelled, HashingError, hash_file  # noqa: E402
 from hash_helper.main_window import MainWindow  # noqa: E402
 from hash_helper.storage import END_CANCELLED, Store  # noqa: E402
 from hash_helper.ui.theme import ThemeManager, ThemeMode  # noqa: E402
+
+class FakeClock:
+    """One clock for the database's time stamps and for the screens' relative ages."""
+
+    def __init__(self, start: datetime) -> None:
+        self.moment = start
+
+    def now(self) -> datetime:
+        return self.moment
+
+    def advance(self, **delta) -> None:
+        self.moment += timedelta(**delta)
+
+
+CLOCK = FakeClock(datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=4, hours=7))
+storage._utc_now = lambda: CLOCK.now().isoformat(timespec="seconds")  # noqa: SLF001 (this script only)
+timefmt.set_clock(CLOCK.now)
 
 app = QApplication([])
 theme = ThemeManager(app)
@@ -166,7 +188,7 @@ def hover_row(window, row: int) -> None:
 
 
 def main() -> None:
-    store, files = library()
+    store, files = library()  # registered 4 days and 7 hours ago
     gate = Gate()
     main_window.hash_file = gate
     modes = [m for m in ARGS.themes.split(",") if m]
@@ -176,9 +198,11 @@ def main() -> None:
     def want(name: str) -> bool:
         return wanted is None or name in wanted
 
+    CLOCK.advance(days=1, hours=2)
     probe = make_window(store, (1280, 820))
     probe._list_verify_all_button.click()  # a real Verify All: the history gets a completed run (and INACCESSIBLE, MISSING, CHANGED)
     wait_idle(probe)
+    CLOCK.advance(days=2, hours=5)
     gate.block_on = "03 - Harbor Lights.flac"  # a second run that is cancelled midway
     gate.reached.clear()
     probe._list.select_ids([r.id for r in store.list_registered()[:6]])
@@ -189,9 +213,11 @@ def main() -> None:
     probe._cancel_hashing()
     wait_idle(probe)
     gate.block_on = None
+    CLOCK.advance(hours=21)
     first = store.list_registered()[0]
     run = store.begin_verification(first.id, first.baseline_sha256)  # a run that has no end record
     probe.close()
+    CLOCK.advance(hours=3)  # "now": the open run started 3 hours ago, the cancelled one a day ago, the first Verify All 3 days ago
 
     for mode in modes:
         theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
@@ -245,12 +271,12 @@ def main() -> None:
             if want("discovery"):
                 w._tabs.setCurrentIndex(1)
                 save(w, "discovery_initial", mode, size)
+                (Path(WORK) / "Music" / "new.txt").write_bytes(b"new")  # one file that is not registered yet
                 w.discover_folder(str(Path(WORK) / "Music"))
                 end = time.monotonic() + 20
                 while w._worker is not None and time.monotonic() < end:
                     app.processEvents()
                 pump(200)
-                (Path(WORK) / "Music" / "new.txt").write_bytes(b"new")
                 w.select_all_discovered()
                 save(w, "discovery_scanned", mode, size)
                 t = w._discovery_table
@@ -258,6 +284,7 @@ def main() -> None:
                                       (files["07 - Interlude.flac"], "Changed during hashing"), (files["08 - Reprise.flac"], "Cancelled")):
                     t.set_batch_outcome(str(path), outcome)
                 save(w, "discovery_batch_result", mode, size)
+                (Path(WORK) / "Music" / "new.txt").unlink(missing_ok=True)  # so the next theme or size scans the same files
             if want("history"):
                 w._tabs.setCurrentIndex(2)
                 w._history_view.refresh()
@@ -285,21 +312,29 @@ def main() -> None:
                 if "pixmap" in shot:
                     shot["pixmap"].save(str(OUT / f"{mode}_dialog_authorization_{SCALE}x.png"))
                     print("saved dialog", mode, flush=True)
-            if want("busy") and size == sizes[1 if len(sizes) > 1 else 0]:
-                w._tabs.setCurrentIndex(0)
-                gate.block_on = "02 - Allegro.flac"
-                gate.reached.clear()
-                gate.release.clear()
-                w._list_verify_all_button.click()
-                end = time.monotonic() + 20
-                while not gate.reached.is_set() and time.monotonic() < end:
-                    app.processEvents()
-                pump(200)
-                w._progress.setValue(42)
-                save(w, "busy_disabled_controls", mode, size)
-                w._cancel_hashing()
-                wait_idle(w)
-                gate.block_on = None
+            w.close()
+
+    if want("busy"):
+        # A real Verify All writes to the (disposable) database, so it runs after every other state has been captured:
+        # the light and dark images of the other states then show exactly the same data.
+        size = sizes[1 if len(sizes) > 1 else 0]
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            w = make_window(store, size)
+            w._tabs.setCurrentIndex(0)
+            gate.block_on = "02 - Allegro.flac"
+            gate.reached.clear()
+            gate.release.clear()
+            w._list_verify_all_button.click()
+            end = time.monotonic() + 20
+            while not gate.reached.is_set() and time.monotonic() < end:
+                app.processEvents()
+            pump(200)
+            w._progress.setValue(42)
+            save(w, "busy_disabled_controls", mode, size)
+            w._cancel_hashing()
+            wait_idle(w)
+            gate.block_on = None
             w.close()
 
     if want("storage_problem"):

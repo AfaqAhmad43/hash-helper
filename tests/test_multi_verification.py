@@ -211,7 +211,7 @@ def test_verify_all_runs_every_eligible_file_in_one_multi_file_run(app, window, 
     assert rows(db_path, "SELECT state, reason FROM verification_run_ends") == [("completed", None)]
     assert [r[0] for r in rows(db_path, "SELECT outcome FROM verification_results ORDER BY id")] == ["MATCH"] * 3
     states = rows_by_name(window)
-    assert all(c3.startswith("MATCH, recorded ") and "(historical)" in c4 for c3, c4 in states.values())
+    assert all(c3.startswith("MATCH, ") and ", historical, " in c4 for c3, c4 in states.values())
     assert "Verification run completed: 3 of 3 files have a saved result (3 MATCH" in window._status.text()
     assert "not proof of the files' current state" in window._status.text()
     assert window._verifier is None and window._select_button.isEnabled() and not window._cancel_button.isEnabled()
@@ -362,7 +362,7 @@ def test_all_five_outcomes_in_one_run(app, window, store, db_path, tmp_path, has
     assert "(1 MATCH, 1 CHANGED, 1 MISSING, 1 INACCESSIBLE, 1 could not be completed)" in window._status.text()
     states = rows_by_name(window)
     assert states["unstable.bin"][0].startswith("Could not be completed") and states["unstable.bin"][1] == "None yet"
-    assert states["changed.bin"][0].startswith("CHANGED, recorded") and states["missing.bin"][0].startswith("MISSING, recorded")
+    assert states["changed.bin"][0].startswith("CHANGED, ") and states["missing.bin"][0].startswith("MISSING, ")
     check_integrity(db_path)
 
 
@@ -455,7 +455,7 @@ def test_cancel_between_files_keeps_saved_results_and_starts_no_new_file(app, wi
     assert history_counts(db_path) == (1, 3, 1, 1)
     assert rows(db_path, "SELECT state FROM verification_run_ends") == [("cancelled",)]
     states = rows_by_name(window)
-    assert states["a.bin"][0].startswith("MATCH, recorded ")  # the committed result survived the cancellation
+    assert states["a.bin"][0].startswith("MATCH, ")  # the committed result survived the cancellation
     assert states["b.bin"][0].startswith("Cancelled, no result") and states["c.bin"][0].startswith("Cancelled, no result")
     assert "1 of 3 files have a saved result" in window._status.text() and "2 not processed" in window._status.text()
     check_integrity(db_path)
@@ -658,7 +658,7 @@ def test_a_result_that_cannot_be_saved_aborts_the_run_and_is_never_shown_as_save
     assert "Verification run stopped: 1 of 3 files have a saved result" in text and "2 not processed" in text
     assert "WARNING" in text and "b.bin" in text and "calculated as MATCH but its result is NOT saved" in text
     states = rows_by_name(window)
-    assert states["a.bin"][0].startswith("MATCH, recorded ")
+    assert states["a.bin"][0].startswith("MATCH, ")
     assert states["b.bin"][0].startswith("Aborted, no result") and states["c.bin"][0].startswith("Aborted, no result")
     assert not any("MATCH" in states[n][0] for n in ("b.bin", "c.bin"))  # the unsaved MATCH is nowhere in the list
     check_integrity(db_path)
@@ -785,13 +785,13 @@ def test_an_older_single_file_match_is_never_shown_as_the_latest_attempt_of_a_ca
     pump_until(app, lambda: window._thread is None)
     assert rows(db_path, "SELECT scope FROM verification_runs") == [("single_file",)]
     earlier = rows_by_name(window)["a.bin"]
-    assert earlier[0].startswith("MATCH, recorded ")
+    assert earlier[0].startswith("MATCH, ")
     window.verify_all_registered()
     window._cancel_hashing()  # cancelled before any file starts
     wait_run(app, window)
     now = rows_by_name(window)["a.bin"]
     assert now[0].startswith("Cancelled, no result")  # the newest attempt is what it was
-    assert now[1] == earlier[1] + ", older than the latest attempt"
+    assert now[1] == earlier[1].replace("historical,", "historical, older than the latest attempt,", 1)
     assert rows(db_path, "SELECT scope FROM verification_runs ORDER BY id") == [("single_file",), ("multi_file",)]
 
 
@@ -804,9 +804,9 @@ def test_a_completed_run_replaces_older_attempts_as_the_latest(app, window, stor
     wait_run(app, window)
     run_all(app, window)
     states = rows_by_name(window)
-    assert states["a.bin"][0].startswith("CHANGED, recorded ")
-    assert "older than" not in states["a.bin"][1] and states["a.bin"][1].startswith("CHANGED, recorded ")
-    assert states["b.bin"][0].startswith("MATCH, recorded ")
+    assert states["a.bin"][0].startswith("CHANGED, ")
+    assert "older than" not in states["a.bin"][1] and states["a.bin"][1].startswith("CHANGED, ")
+    assert states["b.bin"][0].startswith("MATCH, ")
     check_integrity(db_path)
 
 
@@ -826,7 +826,7 @@ def test_every_affected_file_has_a_consistent_latest_attempt_and_definitive_resu
     assert a.definitive_is_latest_attempt and b.definitive_is_latest_attempt and not c.definitive_is_latest_attempt
     assert c.definitive.outcome == "MATCH" and c.definitive.run_id < c.attempt_run_id
     states = rows_by_name(window)
-    assert states["c.bin"][1].endswith("older than the latest attempt") and "older than" not in states["a.bin"][1]
+    assert "older than the latest attempt" in states["c.bin"][1] and "older than" not in states["a.bin"][1]
     check_integrity(db_path)
 
 
@@ -900,7 +900,7 @@ def test_a_cancel_during_a_result_transaction_lets_it_finish_and_stops_further_f
     assert history_counts(db_path) == (1, 3, 2, 1)  # b's transaction finished and stands; a's was never rolled back
     assert rows(db_path, "SELECT state FROM verification_run_ends") == [("cancelled",)]
     states = rows_by_name(window)
-    assert states["a.bin"][0].startswith("MATCH, recorded ") and states["b.bin"][0].startswith("MATCH, recorded ")
+    assert states["a.bin"][0].startswith("MATCH, ") and states["b.bin"][0].startswith("MATCH, ")
     assert states["c.bin"][0].startswith("Cancelled, no result")
     assert "2 of 3 files have a saved result" in window._status.text() and "1 not processed" in window._status.text()
     check_integrity(db_path)
@@ -937,7 +937,7 @@ def test_a_failed_save_after_a_cancel_aborts_the_run_and_keeps_earlier_results(a
     log.restore()
     assert history_counts(db_path) == (1, 3, 1, 1)  # a.bin survives; b.bin was not saved
     assert rows(db_path, "SELECT state, reason FROM verification_run_ends") == [("aborted", "result_not_saved")]
-    assert "NOT saved" in window._status.text() and rows_by_name(window)["a.bin"][0].startswith("MATCH, recorded ")
+    assert "NOT saved" in window._status.text() and rows_by_name(window)["a.bin"][0].startswith("MATCH, ")
     check_integrity(db_path)
 
 

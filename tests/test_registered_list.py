@@ -384,7 +384,7 @@ def test_one_stored_result_changes_one_row_with_one_signal_and_no_reset(table):
     model.dataChanged.connect(lambda first, last, *_: changed.append((first.row(), first.column(), last.row(), last.column())))
     table.update_history(2, hist(2, "MATCH", definitive=result(2, "MATCH")))
     assert changed == [(1, 0, 1, len(HEADERS) - 1)] and reset.count() == 0
-    assert table.cell_text(1, ATTEMPT).startswith("MATCH, recorded") and table.cell_text(0, ATTEMPT) == file_list.NEVER_ATTEMPTED
+    assert table.cell_text(1, ATTEMPT).startswith("MATCH, ") and table.cell_text(0, ATTEMPT) == file_list.NEVER_ATTEMPTED
 
 
 def test_an_update_never_moves_a_row_until_the_next_reload_sort_or_filter(table):

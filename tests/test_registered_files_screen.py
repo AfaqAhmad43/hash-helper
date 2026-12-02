@@ -10,7 +10,7 @@ import pytest
 from PySide6.QtGui import QTextOption
 from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QPushButton, QWidget
 
-from hash_helper import main_window
+from hash_helper import main_window, timefmt
 from hash_helper.details_panel import (
     MODE_REVIEW,
     MODE_SELECTED,
@@ -25,10 +25,19 @@ from hash_helper.storage import RegisteredFile, Store
 from hash_helper.ui import tokens as tk
 from hash_helper.ui.widgets import AdaptiveRow, DigestBox, OperationBar, StatusChip, WrapText
 from multi_support import ControlledHash, make_library, pump_until, select_names, wait_run
+from time_support import freeze, unfreeze
 from ui_support import app, manager, system  # noqa: F401
 
 ABC = hashlib.sha256(b"abc").hexdigest()
 T1 = "2026-11-30T10:00:00+00:00"
+
+
+@pytest.fixture(autouse=True)
+def frozen_clock():
+    """Relative ages depend on "now": these tests use 2026-12-01 12:00 UTC, a day after the stored times below."""
+    freeze()
+    yield
+    unfreeze()
 
 
 def settle():
@@ -113,8 +122,8 @@ def record(i=1, baseline=True, name="a.flac"):
     return RegisteredFile(i, rf"C:\Music\Album\{name}", name, 1234, T1, ABC if baseline else None, T1 if baseline else None)
 
 
-def facts(attempt="MATCH, recorded 2026-11-30 10:00:00 UTC", key=tk.MATCHED):
-    return FileFacts(attempt, key, "MATCH, recorded 2026-11-30 10:00:00 UTC (historical)", key)
+def facts(attempt="MATCH, 1 day ago", key=tk.MATCHED):
+    return FileFacts(attempt, key, "MATCH, historical, 1 day ago", key, attempt_at=T1, definitive_at=T1)
 
 
 def test_the_selected_file_page_handles_nothing_one_and_many(app, manager):
@@ -123,9 +132,11 @@ def test_the_selected_file_page_handles_nothing_one_and_many(app, manager):
     view.show_selection(1, record(), facts())
     assert view.is_showing_one() and not view.is_showing_nothing()
     assert view.name_text() == "a.flac" and view.path_text() == r"C:\Music\Album\a.flac"
-    assert view.attempt.texts() == ("MATCH", "recorded 2026-11-30 10:00:00 UTC")
-    assert view.definitive.texts()[0] == "MATCH" and "(historical)" in view.definitive.texts()[1]
-    assert view.value("Registered") == "2026-11-30 10:00:00 UTC" and view.value("Size when registered") == "1,234 bytes"
+    assert view.attempt.texts() == ("MATCH", "1 day ago")
+    assert view.definitive.texts() == ("MATCH", "historical, 1 day ago")
+    assert view.attempt.exact_text() == timefmt.exact_local(T1) and view.definitive.exact_text() == timefmt.exact_local(T1)
+    assert "(UTC" in view.attempt.exact_text()  # the exact time always says which zone it is in
+    assert view.value("Registered") == f"1 day ago · {timefmt.exact_local(T1)}" and view.value("Size when registered") == "1,234 bytes"
     assert view.value("Baseline") == ABC  # the whole hash, not a shortened one
     view.show_selection(3, None, None)
     assert view.is_showing_many() and view.many_text() == "3 files selected" and not view.is_showing_one()
@@ -238,7 +249,8 @@ def test_a_hidden_path_is_still_one_hover_away_and_the_panel_always_has_it(app, 
 def test_the_list_gives_the_panel_what_its_two_status_columns_show(app, manager):
     table = RegisteredFileTable()
     table.load([rec(1)])
-    attempt, attempt_key, definitive, definitive_key = table.facts_for(1)
+    attempt, attempt_key, definitive, definitive_key, attempt_at, definitive_at = table.facts_for(1)
+    assert attempt_at is None and definitive_at is None  # never attempted: there is no time to show
     assert attempt == "UNVERIFIED (never attempted)" and definitive == "None yet"  # an unverified file with a baseline
     assert (attempt_key, definitive_key) == (table.cell_status_key(0, 4), table.cell_status_key(0, 5))
     assert table.facts_for(999) is None
