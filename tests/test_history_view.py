@@ -528,7 +528,7 @@ def test_the_tab_is_the_third_one_and_refreshes_when_shown(app, store, tmp_path)
     w = MainWindow(store=store)
     w.show()
     try:
-        assert [w._tabs.tabText(i) for i in range(w._tabs.count())] == ["Dashboard", "Registered files", "Folder discovery", "Verification history"]
+        assert [w._tabs.tabText(i) for i in range(w._tabs.count())] == ["Dashboard", "Registered files", "Folder discovery", "Verification history", "Settings"]
         assert w._history_view._runs_table.rowCount() == 0  # not read until it is shown
         w._tabs.setCurrentWidget(w._history_view)
         assert w._history_view._runs_table.rowCount() == 5

@@ -283,7 +283,7 @@ def test_the_application_opens_on_the_dashboard_and_navigation_stays_consistent(
     try:
         assert window._tabs.currentIndex() == PAGE_DASHBOARD and window._rail.current() == PAGE_DASHBOARD
         assert window._header.title() == "Dashboard" and window._tabs.currentWidget() is window._dashboard
-        assert [window._rail.button(i).text() for i in range(4)] == ["Dashboard", "Registered files", "Folder discovery", "Verification history"]
+        assert [window._rail.button(i).text() for i in range(5)] == ["Dashboard", "Registered files", "Folder discovery", "Verification history", "Settings"]
         for page in (PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY, PAGE_DASHBOARD):
             window._rail.button(page).click()
             assert window._tabs.currentIndex() == page and window._rail.current() == page

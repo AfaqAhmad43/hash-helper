@@ -26,7 +26,7 @@ INVENTORY = frozenset(
     {
         "chevron-down", "circle-check", "circle-dashed", "circle-slash", "circle-x", "clock", "copy", "check",
         "file-question-mark", "files", "folder", "folder-plus", "folder-search", "funnel", "info", "layout-dashboard", "lock", "monitor",
-        "moon", "play", "refresh-cw", "rotate-ccw-clock", "search", "shield-check", "sun", "triangle-exclamation-point",
+        "moon", "play", "refresh-cw", "rotate-ccw-clock", "search", "settings", "shield-check", "sun", "triangle-exclamation-point",
         "x",
     }
 )

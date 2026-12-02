@@ -56,7 +56,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from hash_helper import main_window, storage, timefmt  # noqa: E402
 from hash_helper.hashing import HashingCancelled, HashingError, hash_file  # noqa: E402
-from hash_helper.main_window import PAGE_DASHBOARD, PAGE_DISCOVERY, PAGE_FILES, PAGE_HISTORY, MainWindow  # noqa: E402
+from hash_helper.main_window import PAGE_DASHBOARD, PAGE_DISCOVERY, PAGE_FILES, PAGE_HISTORY, PAGE_SETTINGS, MainWindow  # noqa: E402
 from hash_helper.storage import END_CANCELLED, Store  # noqa: E402
 from hash_helper.ui.theme import ThemeManager, ThemeMode  # noqa: E402
 
@@ -473,6 +473,39 @@ def main() -> None:
             save(w, "dashboard_history_unreadable", mode, (1280, 820))
             w.close()
             broken.close()
+    if want("settings"):  # the Settings page: normal, with a damaged file, and with a change that could not be saved
+        from hash_helper.settings import SettingsStore
+
+        folder = Path(WORK) / "settings-data"
+        folder.mkdir(exist_ok=True)
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            good = SettingsStore(folder / f"settings_{mode}.json", database_path=folder / "hash-helper.db")
+            good.update(include_hidden=True, start_page="files", theme=mode)
+            for size in sizes:
+                saved = SettingsStore(good.path, database_path=folder / "hash-helper.db")
+                saved.load()  # read once, as at startup
+                w = make_window(store, size, settings_store=saved)
+                w._tabs.setCurrentIndex(PAGE_SETTINGS)
+                save(w, "settings", mode, size)
+                w.close()
+            bad = folder / f"damaged_{mode}.json"
+            bad.write_bytes(b"{this is not json")
+            damaged = SettingsStore(bad, database_path=folder / "hash-helper.db")
+            damaged.load()
+            w = make_window(store, (1040, 820), settings_store=damaged)
+            w._tabs.setCurrentIndex(PAGE_SETTINGS)
+            save(w, "settings_damaged", mode, (1040, 820))
+            w.close()
+            blocked = SettingsStore(folder / "no-such-folder" / "blocked", database_path=folder / "hash-helper.db")
+            blocked.path.parent.parent.joinpath("no-such-folder").write_text("a file where the folder should be")  # makes saving fail
+            w = make_window(store, (1040, 820), settings_store=blocked)
+            w._tabs.setCurrentIndex(PAGE_SETTINGS)
+            w._settings_view.start_combo.setCurrentIndex(w._settings_view.start_combo.findData("files"))
+            save(w, "settings_save_failed", mode, (1040, 820))
+            w.close()
+            blocked.path.parent.parent.joinpath("no-such-folder").unlink()
+        theme.set_mode(ThemeMode.LIGHT)
     if want("theme_switch"):
         theme.set_mode(ThemeMode.LIGHT)
         w = make_window(store, (1280, 820))

@@ -56,6 +56,10 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
 * The page area: breadcrumb (`Library`), the page title (25 px, semibold, Display face), a one-line subtitle, and the page's actions
   at the right (**Select File…**, **Discover Folder…**, and on the Registered files page its one primary action). Content sits in
   cards on the page colour; one card per job.
+* **Settings (the fifth page, gear icon):** a scrolling column of cards, one per job: *Discovery* (a check box), *Startup* and
+  *Appearance* (a drop-down each, with a one-line hint underneath), and a read-only *Storage* card showing the database and settings-file
+  paths in the selectable wrapping text box, so a long path never clips. A damaged settings file and a failed save are shown as a
+  warning bar at the top of the page; "Saved." appears only when a change really was written. No destructive or reset controls.
 * **Operation bar** under the header on every page: the status line and, while something runs, a card with the progress bar and
   Cancel. It is global, so an operation can always be cancelled.
 * **Dashboard (the landing page):** the always-visible historical notice, then eight tiles (a status chip, the count at the right,

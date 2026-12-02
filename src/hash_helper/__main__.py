@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QApplication
 
 from .dbthread import Database
 from .main_window import MainWindow
+from .settings import SettingsStore
 from .storage import StorageError, Store, default_database_path
 from .ui.theme import ThemeManager
 
@@ -39,7 +40,8 @@ def main() -> int:
     if database is not None:
         # A safety net for a quit that did not come through the window: wait for the database thread (never force it).
         app.aboutToQuit.connect(lambda: database.shutdown_blocking(lambda message: print(message, file=sys.stderr)))
-    window = MainWindow(database=database, storage_problem=problem, theme=theme)
+    settings_store = SettingsStore.for_database(default_database_path())  # read once, from beside the database
+    window = MainWindow(database=database, storage_problem=problem, theme=theme, settings_store=settings_store)
     window.show()
     return app.exec()
 

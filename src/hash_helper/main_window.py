@@ -87,6 +87,8 @@ from .discovery import DiscoveryResult
 from .discovery_view import NOT_REGISTERED, DiscoveredFileTable, DiscoveryWorker
 from .file_list import STATUS_FILTERS, RegisteredFileTable, format_utc
 from .history_view import VerificationHistoryView
+from .settings import START_FILES, SettingsStore
+from .settings_view import SettingsView
 from .hashing import HashingCancelled, HashingError, HashResult, hash_file
 from .multi_verify import RunSummary, VerificationRunner
 from .ui.icons import bind_icon
@@ -211,7 +213,7 @@ class PageStack(QStackedWidget):
 
 
 # What each page says about itself in the page header (the breadcrumb is always "Library").
-PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY = range(4)  # the position of each page, in the rail and the stack
+PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY, PAGE_SETTINGS = range(5)  # the position of each page, in the rail and the stack
 _PAGES = (
     ("Dashboard", "layout-dashboard",
      "What is recorded about your registered files. A summary of the past, not a check made now."),
@@ -221,6 +223,8 @@ _PAGES = (
      "List the files in a folder, then choose which to register. Nothing is read or stored until you authorize it."),
     ("Verification history", "rotate-ccw-clock",
      "A read-only record of every verification run, as it was recorded at the time."),
+    ("Settings", "settings",
+     "Everyday preferences. Changes apply immediately and never touch your files or what is recorded about them."),
 )
 
 
@@ -271,11 +275,15 @@ class MainWindow(QMainWindow):
         theme: ThemeManager | None = None,
         *,
         database=None,
+        settings_store: SettingsStore | None = None,
     ) -> None:
         """``database`` is the application's ``Database`` (the database thread). ``store`` is for tests and embedding:
         a ``Store`` given here is served inline, with the same commands and the same replies."""
         super().__init__()
         self._theme = theme
+        # Preferences: read once by the caller. A window built without a store keeps defaults for the session and writes nothing.
+        self._settings_store = settings_store if settings_store is not None else SettingsStore()
+        self._has_settings_file = settings_store is not None
         self.setWindowTitle(f"Hash-Helper {__version__}")
         self.setMinimumWidth(820)
         self.resize(1280, 820)  # the navigation rail takes 224 px of it
@@ -510,6 +518,7 @@ class MainWindow(QMainWindow):
         self._discovery_summary.setAccessibleName("Scan status")
         self._hidden_checkbox = CheckBox("Include hidden files")
         self._hidden_checkbox.setToolTip("Applies to the next scan. Hidden files are left out by default.")
+        self._hidden_checkbox.setChecked(self._settings_store.settings.include_hidden)  # a per-scan override, never saved from here
         scan_card = Card(padding=(16, 12, 16, 12))
         scan_card.body.setSpacing(6)
         path_row = QHBoxLayout()
@@ -591,6 +600,9 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(list_box, _PAGES[PAGE_FILES][0])
         self._tabs.addTab(discovery_box, _PAGES[PAGE_DISCOVERY][0])
         self._tabs.addTab(self._history_view, _PAGES[PAGE_HISTORY][0])
+        self._settings_view = SettingsView(self._settings_store)  # never issues a database command
+        self._settings_view.changed.connect(self._on_settings_changed)
+        self._tabs.addTab(self._settings_view, _PAGES[PAGE_SETTINGS][0])
         self._tabs.currentChanged.connect(self._on_tab_changed)
 
         self._rail = NavRail()
@@ -625,7 +637,14 @@ class MainWindow(QMainWindow):
         self.setTabOrder(self._list_search, self._list_status_filter)
         self.setTabOrder(self._list_status_filter, self._list)
         self._decorate()
-        self._on_tab_changed(0)
+        start = PAGE_FILES if self._settings_store.settings.start_page == START_FILES else PAGE_DASHBOARD  # never Settings
+        if self._theme is not None and self._has_settings_file:  # a window without a store leaves the theme as the caller set it
+            saved_mode = ThemeMode(self._settings_store.settings.theme)
+            if self._theme.mode is not saved_mode:
+                self._theme.set_mode(saved_mode)
+            self._sync_theme_menu()
+        self._tabs.setCurrentIndex(start)
+        self._on_tab_changed(start)
         self._update_buttons()
         self.refresh_list()
 
@@ -665,10 +684,28 @@ class MainWindow(QMainWindow):
             action.setCheckable(True)
             action.setChecked(self._theme.mode is mode)
             action.setData(mode.value)
-            action.triggered.connect(lambda _checked=False, m=mode: self._theme.set_mode(m))
+            action.triggered.connect(lambda _checked=False, m=mode: self._choose_theme(m))
             group.addAction(action)
         theme_menu.setToolTipsVisible(True)
         self._theme_actions = group
+
+    def _choose_theme(self, mode: ThemeMode) -> None:
+        """The View > Theme menu goes through the same preference as the Settings page."""
+        self._theme.set_mode(mode)
+        self._settings_store.update(theme=mode.value)
+        self._settings_view.refresh()
+
+    def _sync_theme_menu(self) -> None:
+        for action in self._theme_actions.actions():
+            action.setChecked(action.data() == self._theme.mode.value)
+
+    def _on_settings_changed(self, settings) -> None:
+        """A preference was changed on the Settings page: apply it now. (The start page applies at the next start.)"""
+        if self._theme is not None and self._theme.mode.value != settings.theme:
+            self._theme.set_mode(ThemeMode(settings.theme))
+            self._sync_theme_menu()
+        if self._hidden_checkbox.isEnabled() and self._hidden_checkbox.isChecked() != settings.include_hidden:
+            self._hidden_checkbox.setChecked(settings.include_hidden)  # the new default is the box's state until a scan overrides it
 
     @Slot(int, int, str)
     def _on_scan_progress(self, files: int, folders: int, current: str) -> None:

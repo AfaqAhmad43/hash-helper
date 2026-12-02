@@ -11,3 +11,5 @@ repository root names this dependency.
 
 `layout-dashboard.svg` was added for the Dashboard page. It is written out from Lucide's `layout-dashboard` icon (four rounded
 rectangles) rather than copied byte for byte from the 1.73.0 release folder; compare it with that file when the icons are next updated.
+
+`settings.svg` (the gear for the Settings page) is likewise written out from Lucide's `settings` icon rather than copied byte for byte from the 1.73.0 release folder; compare it with that file when the icons are next updated.

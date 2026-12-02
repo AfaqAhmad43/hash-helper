@@ -2,7 +2,7 @@
 
 * One Fusion style, one palette and one global style sheet, all generated from ``tokens``.
 * ``System`` follows the Windows app-colour setting live; ``Light`` and ``Dark`` are session choices
-  (nothing is saved: persistent settings come with the Settings page). Forcing a scheme also flips the
+  (the choice is saved by the Settings page, in settings.json, and applied at startup). Forcing a scheme also flips the
   native title bar, because Qt tells Windows (DWM) which one the window uses.
 * Windows high contrast is honoured: the custom theme steps aside and the system's own colours are used.
 * Native dialogs (the file pickers) follow Windows, not this choice.
