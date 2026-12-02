@@ -197,7 +197,7 @@ def window(app, manager, tmp_path):
 
 def test_at_most_one_button_per_tab_is_primary(window):
     primaries = [b.text() for b in window.findChildren(QPushButton) if b.property("role") == "primary"]
-    assert sorted(primaries) == ["Register with baselines…", "Verify All Registered Files"]
+    assert sorted(primaries) == ["Back up now", "Register with baselines…", "Verify All Registered Files"]  # one per page
 
 
 def test_the_action_buttons_have_icons_that_are_muted_when_disabled(window):

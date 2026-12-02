@@ -112,8 +112,8 @@ def make_rail():
 def test_the_rail_lists_the_pages_marks_the_current_one_and_reports_clicks(app, manager):
     rail = make_rail()
     rail.show()
-    assert rail.count() == len(_PAGES) == 6 and rail.width() == tk.RAIL_WIDTH
-    assert [rail.button(i).text() for i in range(6)] == [p[0] for p in _PAGES]
+    assert rail.count() == len(_PAGES) == 7 and rail.width() == tk.RAIL_WIDTH
+    assert [rail.button(i).text() for i in range(7)] == [p[0] for p in _PAGES]
     assert rail.button(0).isChecked() and not rail.button(1).isChecked()
     seen = []
     rail.pageSelected.connect(seen.append)
@@ -128,9 +128,9 @@ def test_the_rail_collapses_to_icons_with_tooltips_and_expands_again(app, manage
     rail.show()
     rail.set_compact(True)
     assert rail.width() == tk.RAIL_COMPACT_WIDTH and rail.is_compact()
-    assert [rail.button(i).text() for i in range(6)] == ["", "", "", "", "", ""]
-    assert [rail.button(i).toolTip() for i in range(6)] == [p[0] for p in _PAGES]  # the name stays reachable
-    assert all(not rail.button(i).icon().isNull() for i in range(6)) and rail.button(0).accessibleName() == _PAGES[0][0]
+    assert [rail.button(i).text() for i in range(7)] == ["", "", "", "", "", "", ""]
+    assert [rail.button(i).toolTip() for i in range(7)] == [p[0] for p in _PAGES]  # the name stays reachable
+    assert all(not rail.button(i).icon().isNull() for i in range(7)) and rail.button(0).accessibleName() == _PAGES[0][0]
     rail.set_compact(False)
     assert rail.width() == tk.RAIL_WIDTH and rail.button(1).text() == _PAGES[1][0] and rail.button(1).toolTip() == ""
 
@@ -198,7 +198,7 @@ def window(app, manager, tmp_path):
 
 
 def test_the_rail_and_the_page_area_stay_in_step_and_the_header_names_the_page(window):
-    assert window._tabs.count() == window._rail.count() == len(_PAGES) == 6
+    assert window._tabs.count() == window._rail.count() == len(_PAGES) == 7
     assert window._tabs.currentIndex() == PAGE_DASHBOARD and window._rail.current() == PAGE_DASHBOARD  # the app opens on the Dashboard
     for index, (title, _icon, subtitle) in enumerate(_PAGES):
         window._rail.button(index).click()
@@ -255,6 +255,6 @@ def test_the_page_header_carries_the_global_entry_actions_and_the_pages_primary_
 
 
 def test_the_status_line_is_in_the_operation_bar_which_every_page_shows(window):
-    for index in range(6):
+    for index in range(7):
         window._tabs.setCurrentIndex(index)
         assert window._status.isVisibleTo(window) and window._opbar.isAncestorOf(window._status)

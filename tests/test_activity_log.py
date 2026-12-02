@@ -60,8 +60,8 @@ def downgrade_to_v4(path):
 # -- schema 5 and the migration ---------------------------------------------------------------------------------------------
 
 
-def test_a_new_database_is_created_directly_at_schema_5_with_an_empty_protected_log(db_path, store):
-    assert SCHEMA_VERSION == 5 and rows(db_path, "PRAGMA user_version") == [(5,)]
+def test_a_new_database_is_created_directly_at_the_current_schema_with_an_empty_protected_log(db_path, store):
+    assert SCHEMA_VERSION == 6 and rows(db_path, "PRAGMA user_version") == [(6,)]
     assert rows(db_path, "SELECT count(*) FROM activity_log") == [(0,)]
     names = {r[0] for r in rows(db_path, "SELECT name FROM sqlite_master WHERE tbl_name = 'activity_log'")}
     assert {"activity_log", "activity_log_no_update", "activity_log_no_delete", "activity_log_no_replace"} <= names
@@ -82,11 +82,12 @@ def test_a_version_4_database_migrates_atomically_and_every_record_survives(tmp_
     migrated = Store.open(db_path)
     try:
         assert migrated.migrated_from == 4
-        assert migrated.list_activity() == []  # the migration writes nothing to the new log
+        (entry,) = migrated.list_activity()  # the migration itself writes nothing; only the safety copy's own entry exists
+        assert entry.event == A.EV_SAFETY_COPY_CREATED and entry.category == A.CATEGORY_BACKUP
     finally:
         migrated.close()
     after = full_dump(db_path, CORE)
-    assert after["version"] == 5
+    assert after["version"] == 6
     assert after["rows"] == before["rows"]  # registrations, baselines (hash, time, origin) and history, byte for byte
     assert rows(db_path, "PRAGMA foreign_key_check") == []
 
@@ -97,7 +98,7 @@ def test_a_failed_migration_leaves_the_version_4_database_exactly_as_it_was(tmp_
     s.close()
     downgrade_to_v4(db_path)
     before = full_dump(db_path)
-    monkeypatch.setattr(storage, "_ACTIVITY_SCHEMA", (storage._ACTIVITY_TABLE, "CREATE TRIGGER nonsense"))  # fails after the table
+    monkeypatch.setattr(storage, "_ACTIVITY_SCHEMA_V5", (storage._ACTIVITY_TABLE_V5, "CREATE TRIGGER nonsense"))  # fails after the table
     with pytest.raises(StorageError):
         Store.open(db_path)
     assert full_dump(db_path) == before  # still version 4, no activity table, nothing else touched
@@ -107,7 +108,7 @@ def test_a_failed_migration_leaves_the_version_4_database_exactly_as_it_was(tmp_
 def test_a_database_from_a_newer_version_is_refused_and_left_untouched(db_path, store):
     store.close()
     conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA user_version = 6")
+    conn.execute("PRAGMA user_version = 7")
     conn.commit()
     conn.close()
     before = db_path.read_bytes()
@@ -335,7 +336,7 @@ def test_every_best_effort_event_and_outcome_can_be_recorded(store, category, ev
 
 
 def test_the_catalogue_is_complete_and_the_atomic_events_are_a_subset(store):
-    assert set(A.ATOMIC_EVENTS) < set(A.EVENTS) and len(A.EVENTS) == len(set(A.EVENTS)) == 11
+    assert set(A.ATOMIC_EVENTS) < set(A.EVENTS) and len(A.EVENTS) == len(set(A.EVENTS)) == 17
     assert {A.OUTCOME_RECORDED, A.OUTCOME_STARTED, A.OUTCOME_COMPLETED, A.OUTCOME_CANCELLED, A.OUTCOME_ABORTED,
             A.OUTCOME_FAILED, A.OUTCOME_NOT_CONFIRMED} == set(A.OUTCOMES)
     assert not any("discovery" in e or "recovery" in e for e in A.EVENTS)  # neither is recorded in this version

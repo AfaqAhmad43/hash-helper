@@ -56,7 +56,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from hash_helper import main_window, storage, timefmt  # noqa: E402
 from hash_helper.hashing import HashingCancelled, HashingError, hash_file  # noqa: E402
-from hash_helper.main_window import PAGE_DASHBOARD, PAGE_DISCOVERY, PAGE_FILES, PAGE_ACTIVITY, PAGE_HISTORY, PAGE_SETTINGS, MainWindow  # noqa: E402
+from hash_helper.main_window import PAGE_DASHBOARD, PAGE_DISCOVERY, PAGE_FILES, PAGE_ACTIVITY, PAGE_BACKUP, PAGE_HISTORY, PAGE_SETTINGS, MainWindow  # noqa: E402
 from hash_helper.storage import END_CANCELLED, Store  # noqa: E402
 from hash_helper.ui.theme import ThemeManager, ThemeMode  # noqa: E402
 
@@ -520,6 +520,88 @@ def main() -> None:
             save(w, "activity_failed", mode, (1040, 820))
             w.close()
             bad.close()
+    if want("backup"):  # backups and safety copies listed apart; valid, invalid, unrecognised; no destination; unavailable destination
+        import sqlite3 as _sqlite3
+
+        from hash_helper import backup as bk
+        from hash_helper.settings import SettingsStore
+
+        root = Path(WORK) / "backup-shots"
+        dest, data = root / "Backups", root / "data"
+        dest.mkdir(parents=True, exist_ok=True)
+        data.mkdir(parents=True, exist_ok=True)
+        safety = data / bk.SAFETY_FOLDER_NAME
+        manual = []
+        for days in (6, 3, 1):
+            CLOCK.advance(days=1) if days == 6 else CLOCK.advance(days=2 if days == 3 else 1)
+            manual.append(bk.create_backup(store._conn, dest, bk.KIND_MANUAL))
+        damaged = Path(manual[1].path)
+        raw = bytearray(damaged.read_bytes())
+        raw[len(raw) // 2] ^= 0xFF
+        damaged.write_bytes(bytes(raw))  # one backup was damaged after it was made: Validate will say so
+        (dest / "HashHelper-backup-manual-20260101T000000Z-aaaaaaaa.sqlite").write_bytes(b"unfinished")
+        (dest / "HashHelper-backup-manual-20260101T000000Z-bbbbbbbb.sqlite.manifest.json").write_bytes(b"{}")
+        bad = "HashHelper-backup-manual-20260101T000000Z-cccccccc.sqlite"
+        (dest / bad).write_bytes(b"x")
+        (dest / (bad + ".manifest.json")).write_bytes(b"not a manifest")
+        old = _sqlite3.connect(os.path.join(WORK, "old_schema.db"))
+        Store.open(os.path.join(WORK, "old_schema.db")).close()
+        old.execute("DROP TABLE IF EXISTS activity_log")
+        old.execute("PRAGMA user_version = 4")
+        old.commit()
+        CLOCK.advance(hours=1)
+        bk.make_safety_copy(old, safety)  # a real safety copy of an older (schema 4) database
+        old.close()
+        CLOCK.advance(days=1)
+        bk.make_safety_copy(store._conn, safety)
+        shots = SettingsStore(data / "settings.json", database_path=data / "hash_helper.db")
+        shots.update(backup_destination=str(dest))  # (the theme is set per mode below)
+
+        def open_page(size, settings, name, validate=None):
+            w = make_window(store, size, settings_store=settings)
+            w._tabs.setCurrentIndex(PAGE_BACKUP)
+            view = w._backup_view
+            while view.is_busy():
+                app.processEvents()
+                time.sleep(0.01)
+            pump(150)
+            if validate is not None:
+                section, row = validate
+                (view._backups if section == "dest" else view._safety).table.selectRow(row)
+                view.validate_selected()
+                while view.is_busy():
+                    app.processEvents()
+                    time.sleep(0.01)
+            return w
+
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            shots.update(theme=mode)
+            for size in sizes:
+                w = open_page(size, shots, "backup_populated", validate=("dest", 0))
+                save(w, "backup_populated", mode, size)
+                w.close()
+            w = open_page((1040, 820), shots, "backup_invalid", validate=("dest", 1))
+            save(w, "backup_invalid_selected", mode, (1040, 820))
+            w.close()
+            w = open_page((1040, 820), shots, "backup_safety", validate=("safety", 0))
+            w._backup_view._safety.table.selectRow(1)
+            w._backup_view.validate_selected()
+            while w._backup_view.is_busy():
+                app.processEvents()
+                time.sleep(0.01)
+            save(w, "backup_safety_older_schema", mode, (1040, 820))
+            w.close()
+            none = SettingsStore(data / f"none_{mode}.json", database_path=data / "hash_helper.db")
+            none.update(theme=mode)
+            w = open_page((1040, 820), none, "backup_none")
+            save(w, "backup_no_destination", mode, (1040, 820))
+            w.close()
+            gone = SettingsStore(data / f"gone_{mode}.json", database_path=data / "hash_helper.db")
+            gone.update(backup_destination=str(root / "Unplugged drive"), theme=mode)
+            w = open_page((1040, 820), gone, "backup_gone")
+            save(w, "backup_destination_unavailable", mode, (1040, 820))
+            w.close()
     if want("settings"):  # the Settings page: normal, with a damaged file, and with a change that could not be saved
         from hash_helper.settings import SettingsStore
 

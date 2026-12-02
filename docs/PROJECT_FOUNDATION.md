@@ -481,6 +481,14 @@ The operation log is separate from verification History.
 
 Advanced filtering, exporting, and log-cleanup controls are deferred.
 
+### 8.9 Backup
+
+The application provides a dedicated Backup area for the database backups described in Section 10.2. It shows the configured destination (with a warning when it is on the same drive as the database), lets the user create a backup now (with progress and a way to cancel), and lists the backups it finds, each with its validation state and a way to validate it again.
+
+The list has two clearly distinguished kinds. **Backups** are those in the configured destination. **Safety copies made before a database upgrade** are those in a dedicated folder beside the database. The safety copies are listed and can be validated even when the configured destination is unavailable.
+
+Files that look like unfinished or unrecognised backup material are shown separately and inertly, with the reason. Controls for restoration, automatic backups, retention and encryption appear only when the corresponding capability has been approved and implemented. The application never shows a control or a status for a function that does not exist.
+
 ## 9. Application Startup and Shutdown
 
 ### 9.1 Startup
@@ -512,6 +520,8 @@ If no safe checkpoint is available, the application must explain the situation a
 
 It must not force an unsafe shutdown that risks corrupting local application data.
 
+A backup that is in progress when shutdown is requested is cancelled directly through the backup's thread-safe cancellation signal, which the window sets itself; it is not a command queued behind the running backup. The backup stops at its next safe step boundary and discards its own unpublished partial files, the database thread completes its current command and shuts down cleanly, and the application waits for the thread to terminate, using the existing shutdown warning if the wait is long. The application never forcibly terminates the database thread. If the backup had already been completely published when the cancellation arrived, the completed backup remains valid.
+
 ### 9.3 Basic Crash Recovery
 
 The application must provide basic protection against interrupted operations caused by crashes or unexpected shutdowns.
@@ -523,6 +533,10 @@ On the next launch, it should:
 - Avoid duplicate or inconsistent records.
 - Report incomplete operations.
 - Allow the user to start a new operation.
+
+A backup interrupted by a crash or an unexpected shutdown leaves, at worst, an unpublished partial file or a backup file without a completed manifest. Neither is ever recognised as a valid backup.
+
+Ordinary startup does not modify, repair, clean up or delete any backup file, partial file or manifest, and does not write to the backup destination. The single exception is the mandatory pre-migration safety copy (Section 10.3). When startup finds that a schema migration is required, the application creates a safety copy before the migration begins. That separately governed operation only adds new, uniquely named files in the dedicated safety-copy folder beside the database. It never modifies, replaces or deletes an existing backup file, partial file or manifest. It is not a general startup cleanup and authorises no other startup write.
 
 Automatic resumption of interrupted operations is deferred.
 
@@ -537,6 +551,7 @@ Locally stored information includes:
 - Verification history.
 - Application settings.
 - Persistent operation logs.
+- Database backups (Section 10.2), stored in a destination the user configures.
 
 The data must remain available between application sessions.
 
@@ -552,11 +567,11 @@ The following decisions were made during implementation design and are approved 
 - **Atomic registration:** a registered-file record and its initial baseline are written in a single transaction, so a failed or interrupted registration leaves no partial or invalid record.
 - **Baseline protection:** baselines are append-only. They are never updated or deleted, registered-file records are never deleted, and a file has at most one initial baseline. Baseline replacement remains unsupported in the initial version. Each baseline records its origin: `initial_registration` (created as part of the original authorized registration) or `explicit_later_creation` (created afterwards for an existing registration through a separate, explicitly authorized action).
 - **Deferred initial baseline:** the initial baseline may be created at registration or later, for a registration that has none, always with explicit authorization and only after the file has been completely and reliably hashed. The later baseline is added to the existing registration in a single transaction; the registration record is unchanged, and an existing baseline is never replaced.
-- **Schema versioning and migration:** the database records its schema version (currently 5: version 3 added the `explicit_later_creation` origin, version 4 added the verification history, and version 5 added the activity log). A supported older schema (version 2 or 3) is migrated only by defined migrations, one version at a time, each that runs in a single transaction, keeps every existing record unchanged (including each baseline's hash, timestamp, and origin), preserves the append-only protections, and leaves the database untouched if it fails or is interrupted. A new database is created directly at the current version. A database that is corrupt, unrecognized, structurally unexpected, or of any other unsupported (older or newer) version is reported to the user and left unmodified. A database is never reset, repaired, recreated, or replaced automatically.
+- **Schema versioning and migration:** the database records its schema version (currently 6: version 3 added the `explicit_later_creation` origin, version 4 added the verification history, version 5 added the activity log, and version 6 widened the activity log's permitted categories to include `backup`, `recovery` and `retention`, rebuilding that one table with every entry preserved unchanged). A supported older schema (version 2 or 3) is migrated only by defined migrations, one version at a time, each that runs in a single transaction, keeps every existing record unchanged (including each baseline's hash, timestamp, and origin), preserves the append-only protections, and leaves the database untouched if it fails or is interrupted. A new database is created directly at the current version. A database that is corrupt, unrecognized, structurally unexpected, or of any other unsupported (older or newer) version is reported to the user and left unmodified. A database is never reset, repaired, recreated, or replaced automatically.
 
 - **Verification history:** insert-only, like baselines (the database rejects updating or deleting any history row). Four tables: runs, run targets, results, and run ends. Insert-only also holds under SQLite's REPLACE conflict resolution (which deletes a conflicting row without firing delete triggers): every key that could conflict is refused by an explicit insert trigger, and baselines and registered-file records are protected the same way against replacement (registration records are not otherwise made immutable). Each run's targets, the registered file and the exact baseline being checked, are recorded before any hashing, and composite foreign keys guarantee that a target's baseline belongs to the same registered file and that a result belongs to its run, file and baseline. A run end is written once and is final; a run with targets and no end record is a valid, recoverable state, never corruption. A MATCH or CHANGED result is accepted only if it agrees with the baseline that was checked. For each file, the latest verification attempt, the latest recorded result, and the latest definitive verification (MATCH, CHANGED, MISSING or INACCESSIBLE) are distinct, and an older definitive result is never presented as the outcome of a newer attempt. A stored result is a historical record of that moment, never proof of a file's current state. Multi-file verification (Verify Selected, Verify All Registered Files) uses one `multi_file` run: only files with a trusted baseline are eligible and the rest are reported as skipped with their reason; every eligible target is recorded, with its registration and baseline re-read, before any file is read; each file's result is committed on its own, with the last result committed together with the run's `completed` end; a result that cannot be saved ends the run as ABORTED once the database has been read back to confirm what it holds. Cancellation follows one rule for single-file and multi-file verification: a cancel (or window close) that arrives before a result's transaction begins wins and discards the unsaved result; once that transaction has begun it is allowed to finish, cancellation then only prevents further files from starting, and committed results are never rolled back.
 
-- **Activity log (the operation log of Section 8.8):** a persistent, chronological, insert-only record of significant operations and how they ended, kept in one table, `activity_log` (schema 5; added by a defined, atomic 4 to 5 migration that only creates the table and its protections and writes nothing). Each entry has an id (the order of entries is the order of ids, never the clock), a UTC timestamp, a category (`registration`, `baseline`, `verification`, `error`), an event name, an outcome (`recorded`, `started`, `completed`, `cancelled`, `aborted`, `failed`, `not_confirmed`), a descriptive message fixed when it was written, and optional links to a registered file, a verification run and a path. The database rejects updating, deleting or replacing an entry, including under REPLACE conflict resolution. It is separate from the verification history, which keeps every per-file result and is never copied into the log; a run's entries link to the run, and the application opens the run's history from them. Entries that state a committed fact (a registration, a baseline created later, a verification run's start, and its completed, cancelled or aborted end) are written in the same transaction as that fact, so an entry exists exactly when the fact does; "completed" means the application finished and recorded the run, never that every file matched. Entries with no committed fact behind them (a registration or baseline that failed or could not be confirmed, a file that could not be read for registration, a batch registration's summary) are written separately and best effort: a failure to write one never changes or blocks the operation, and the application states how many events of the session could not be recorded. Discovery is not recorded, and no recovery entries are written (startup writes nothing; a run with no end record stays "No completion recorded", and the log shows only its start). If the database itself is failing, nothing can be logged. Retention, cleanup, deletion, export and advanced filtering remain deferred: the log grows without limit until an approved later design, and adding any of them would need its own approved migration.
+- **Activity log (the operation log of Section 8.8):** a persistent, chronological, insert-only record of significant operations and how they ended, kept in one table, `activity_log` (schema 5; added by a defined, atomic 4 to 5 migration that only creates the table and its protections and writes nothing). Each entry has an id (the order of entries is the order of ids, never the clock), a UTC timestamp, a category (`registration`, `baseline`, `verification`, `error`, `backup`, `recovery`, `retention`), an event name, an outcome (`recorded`, `started`, `completed`, `cancelled`, `aborted`, `failed`, `not_confirmed`), a descriptive message fixed when it was written, and optional links to a registered file, a verification run and a path. The database rejects updating, deleting or replacing an entry, including under REPLACE conflict resolution. It is separate from the verification history, which keeps every per-file result and is never copied into the log; a run's entries link to the run, and the application opens the run's history from them. Entries that state a committed fact (a registration, a baseline created later, a verification run's start, and its completed, cancelled or aborted end) are written in the same transaction as that fact, so an entry exists exactly when the fact does; "completed" means the application finished and recorded the run, never that every file matched. Entries with no committed fact behind them (a registration or baseline that failed or could not be confirmed, a file that could not be read for registration, a batch registration's summary) are written separately and best effort: a failure to write one never changes or blocks the operation, and the application states how many events of the session could not be recorded. Backup operations are recorded here as described in Section 10.3 (the `recovery` and `retention` categories are reserved for later slices). Discovery is not recorded, and no recovery entries are written (startup writes nothing; a run with no end record stays "No completion recorded", and the log shows only its start). If the database itself is failing, nothing can be logged. Retention, cleanup, deletion, export and advanced filtering remain deferred: the log grows without limit until an approved later design, and adding any of them would need its own approved migration.
 - **Application settings:** stored outside the database, in `settings.json` in the same data folder as the database (derived from the database's location), read once at startup and written atomically when a setting changes. It holds only the preferences of Section 8.6 as implemented (hidden files in discovery, the startup page, and the theme); no registration, baseline, history or log record is stored in it. A missing file is normal; a damaged one is reported and the defaults are used.
 
 History retention and cleanup, log retention, cleanup and export, and any other storage architecture beyond these decisions remain deferred until the relevant work is designed and approved.
@@ -565,7 +580,98 @@ Reliable local storage and protection of existing records take priority.
 
 The application should use safe data-writing practices to reduce the risk of accidental loss or corruption of its own stored data.
 
-Backup and restoration functionality are deferred from the initial version.
+Database backup and recovery are described in Sections 10.2 to 10.4. The parts that are implemented and the parts that remain deferred are distinguished there.
+
+### 10.2 Backup and Recovery: Established Requirements
+
+The application must protect the user's records with database backups, without ever endangering the database, the registered files or the trusted history. The following are requirements of the product.
+
+1. **Manual and automatic backups.** The user can create a backup of the application database at any time. The user can also configure automatic backups.
+2. **Backup history and validation.** The application keeps a visible history of the backups it knows about and validates them. A backup is not treated as valid until it has been completely written and validated.
+3. **Restoration with a preview and explicit confirmation.** The user can restore the database from a backup. Before anything is replaced, the application shows a preview of what the backup contains compared with the current database. The user must give explicit confirmation.
+4. **Retention.** Backup retention is configurable. Cleanup of old backups is previewed first. The last valid backup is never deleted by cleanup.
+5. **Destinations.** Backups can be stored in local folders, on removable storage, and in network locations the user can already reach through the file system.
+6. **Encryption.** Backup encryption is configurable and optional.
+7. **Offline operation.** Backup and recovery work entirely offline. No cloud service, account or internet connection is required or used.
+8. **Preservation.** Backup and recovery preserve the database, the registered-file records, the trusted baselines and the verification history. They never create, replace or modify a trusted baseline and never rewrite verification history.
+9. **Registered files are never touched.** Backup and recovery never modify, rename, move, delete or otherwise write to a registered file or its metadata. A backup contains records about files (paths, sizes, digests, history), never the files themselves.
+10. **Interruption and shutdown.** Interrupted backup and recovery operations, and controlled shutdown during them, are handled safely as described in Sections 9.2 and 9.3. Existing backups and the live database are never left in a half-changed state.
+
+### 10.3 Backup and Recovery: Approved Technical Decisions
+
+**Status.** The first backup slice (U10a) is implemented: pre-migration safety copies, manual backups, validation, sidecar manifests, backup listing, re-validation, and the Activity Log events for those operations. Not yet implemented, and deferred to later slices: restoration, automatic backup scheduling, retention cleanup, backup encryption and multiple configured destinations. The decisions below cover both.
+
+**Backup format.**
+- A backup is a plain SQLite database file accompanied by a sidecar manifest file.
+- The manifest is published only after the backup file has been completely written and validated. A backup file without a valid, completed manifest is not recognised as a valid backup.
+- An existing backup file or manifest is never overwritten.
+
+**Manifests and discovery.**
+- A manifest is untrusted data, whoever wrote it. It is validated strictly: its format identifier, its manifest version, every required field and the type and range of each field. A manifest with a missing, duplicated, unexpected or mistyped field, or with an unsupported version, is not recognised.
+- A manifest may name only a plain file name. A path, a directory component or a drive in a manifest is rejected, and no path taken from a manifest is ever followed. The backup file's location is determined from the directory being examined and the manifest's own file name, and the manifest's content must agree with it.
+- Malformed, unsupported or inconsistent manifests are reported as unrecognised entries with the reason. They never stop discovery.
+- Discovery and validation only read. They never modify, repair or delete an existing backup file or manifest.
+- Only files that follow the application's naming for backup files, partial files and manifests are ever listed. Other files are ignored.
+
+**Snapshot and cancellation.**
+- The snapshot is taken with SQLite's backup API, executed through the database thread, which keeps exclusive ownership of the runtime SQLite connection.
+- A running backup is cancelled through a thread-safe signal that it checks between steps (and within long checks), not through a command queued behind it. The same signal is used for user cancellation and for shutdown.
+- Cancellation discards only the files that operation created. Once the backup and its manifest have been published, cancellation has no effect and the backup stands.
+
+**Validation.**
+- Every backup is validated against its own actual schema version: database integrity, foreign-key consistency, that the schema version is a supported one, that the tables and protections expected for that version are present, that the version agrees with its manifest, and its SHA-256 digest and size.
+- A backup that is valid for its own older schema is a valid backup. Whether it is also compatible with the currently running application is reported separately: a backup at the current schema version can be used as it is, an older supported schema would be upgraded by the normal migration when it is used, and a newer or unsupported schema is rejected.
+- Validation never modifies a backup or its manifest.
+- These checks establish that a backup is intact and internally consistent. They are not proof of authenticity: the digest and the manifest do not protect against deliberate modification by someone who can write to the destination, and the application does not claim tamper resistance.
+
+**Pre-migration safety copies.**
+- Before any schema migration can modify the database, the application creates a safety copy and validates it against the database's own schema. This is mandatory and independent of any automatic-backup setting.
+- Safety copies are stored in a dedicated local folder, `pre-migration-backups`, beside the database. They are never stored in the configured destination, and their creation never depends on it.
+- If the safety copy cannot be created and validated, the migration does not run and the database is left untouched.
+- The Backup area lists them separately from ordinary backups (Section 8.9).
+
+**Restoration architecture.** (Not yet implemented.)
+- Restoration uses a pending-restore design executed at the next start.
+- A restore always first creates and validates a mandatory safety backup of the current database (a pre-restore backup). If that safety backup fails, the restoration stops and the live database is not replaced.
+
+**Automatic backups.** (Not yet implemented.)
+- Automatic backups are scheduled at application startup only.
+- The default interval is seven days since the last successful automatic backup. A failed or cancelled backup does not reset the interval.
+- No automatic backup is made on exit.
+
+**Retention.** (Not yet implemented.)
+- Retention is configurable.
+- Cleanup initially requires the user to review a preview and explicitly confirm. No backup is deleted unattended.
+- Cleanup never selects the newest valid backup, any pre-migration safety copy, any pre-restore safety copy, or any backup that has not passed validation.
+
+**Destinations.**
+- Initially one destination is configured. It can be a local folder, a removable-storage folder or a network folder reachable through the file system.
+- Availability and write access are validated whenever an operation uses the destination.
+- The user is warned when the destination is on the same drive as the database, since that protects against corruption but not against loss of the drive.
+- The design must not prevent a later extension to several destinations.
+
+**Activity log.**
+- Backup and recovery operations are recorded in the persistent Activity Log: successful and failed backup attempts, validation, restore requests and outcomes, and retention actions. Each is recorded when the corresponding capability is implemented. Implemented: backup created, failed and cancelled, validation passed and failed, and the pre-migration safety copy.
+- Entries describe backup operations. A backup entry never states the outcome of a migration, and the Activity Log has no migration-outcome event.
+- A pre-migration safety copy is recorded best effort after the migration has succeeded, because the database it was made from cannot yet hold backup entries. If the migration fails, the validated safety copy and its manifest remain, without an Activity Log entry.
+- Writing an entry never decides whether a backup or a migration proceeds, and a failure to write one never invalidates a completed backup or compromises a migration.
+- Passphrases and other secrets are never recorded.
+- Because the log is part of the database being backed up, a backup contains the entries made before it was taken and not the entry describing itself.
+
+**Encryption.**
+- Encryption is an optional feature, implemented in a separate slice after its own focused security design and explicit approval.
+- No cipher, key-derivation function, parameters or dependency is selected by this document.
+
+### 10.4 Backup and Recovery: Decisions Not Yet Made
+
+The following are deliberately unresolved and must not be assumed:
+
+- Retention limits (the age and the count after which a backup becomes eligible for cleanup).
+- The encryption algorithm, key-derivation function and its parameters, how a passphrase or key is supplied, whether a key can be recovered, and any dependency needed.
+- The behaviour of automatic backups when the destination is unavailable.
+- The behaviour for several destinations.
+- Detailed restoration-preview content and the exact restore procedure.
+- How network locations that are slow or intermittently unreachable are handled beyond reporting the failure.
 
 ## 11. Technical Direction
 
@@ -660,7 +766,7 @@ The following functionality is outside the initial implementation scope unless e
 - Advanced operation-log filtering and exports.
 - Windows desktop notifications.
 - Advanced settings and configuration.
-- Backup and restoration management.
+- Restoration of the database from a backup, automatic backup scheduling, retention cleanup, backup encryption, and multiple backup destinations. (Manual backup, validation, pre-migration safety copies and backup listing are implemented; see Section 10.3.)
 - Database architecture beyond what is necessary for the initial implementation.
 - Online update checking and update management.
 - Windows installer and portable distribution packaging.

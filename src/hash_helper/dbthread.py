@@ -35,9 +35,12 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QCoreApplication, QObject, QThread, QTimer, Signal, Slot
+
+from . import backup
 
 from .dbcommands import (
     AddInitialBaseline,
@@ -46,6 +49,7 @@ from .dbcommands import (
     BeginMultiVerification,
     BeginVerification,
     Command,
+    CreateBackup,
     DbError,
     EndVerification,
     ErrorKind,
@@ -162,6 +166,10 @@ class CommandExecutor:
             return store.verification_overview(None if command.file_ids is None else list(command.file_ids))
         if isinstance(command, ListRuns):
             return store.list_verification_runs(command.limit, before_id=command.before_id)
+        if isinstance(command, CreateBackup):
+            return backup.create_backup(
+                store._conn, Path(command.destination), backup.KIND_MANUAL, cancel=command.cancel, progress=command.progress
+            )
         if isinstance(command, ListActivity):
             return store.list_activity(command.limit, before_id=command.before_id)
         if isinstance(command, RecordActivity):

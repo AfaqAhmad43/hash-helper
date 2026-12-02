@@ -222,10 +222,10 @@ def activity(store):
     return list(reversed(store.list_activity(1000)))
 
 
-def test_activity_is_the_fifth_page_between_history_and_settings(app, store):
+def test_activity_is_the_page_after_history(app, store):
     w = MainWindow(store=store)
     try:
-        assert [w._tabs.tabText(i) for i in range(6)][3:] == ["Verification history", "Activity", "Settings"]
+        assert [w._tabs.tabText(i) for i in range(7)][3:] == ["Verification history", "Activity", "Backup", "Settings"]
         assert PAGE_ACTIVITY == PAGE_HISTORY + 1 and w._tabs.widget(PAGE_ACTIVITY) is w._activity_view
         w._rail.button(PAGE_ACTIVITY).click()
         assert w._tabs.currentIndex() == PAGE_ACTIVITY and w._header.title() == "Activity"

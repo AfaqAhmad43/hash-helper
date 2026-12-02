@@ -11,8 +11,10 @@ interrupted by the database thread, because a transaction cannot be interrupted 
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
 from enum import Enum
+from typing import Callable
 
 from .activity import NewActivity
 from .hashing import HashResult
@@ -70,6 +72,23 @@ class ListActivity:
 
     limit: int = 200
     before_id: int | None = None
+    READ = True
+
+
+@dataclass(frozen=True)
+class CreateBackup:
+    """Back the database up into ``destination`` with SQLite's backup API (a manual backup).
+
+    It only READS the runtime database: no transaction is opened and nothing on that connection is written. ``cancel`` is a
+    thread-safe signal the backup checks between steps (set from the UI thread: it never waits behind this command in the
+    queue), and ``progress(done, total)`` is called on the database thread (it must only emit a signal). Because it is a
+    read, a backup still waiting in the queue is not run once shutdown has begun. The reply's value is a
+    ``backup.BackupResult``; an expected failure is a result, not an error.
+    """
+
+    destination: str
+    cancel: threading.Event
+    progress: Callable[[int, int], None] | None = None
     READ = True
 
 
@@ -150,7 +169,7 @@ class AddInitialBaseline:
 
 
 Command = (
-    ListRegistered | LoadList | GetByPath | Overview | ListRuns | ListActivity | RunDetail | FindResult
+    ListRegistered | LoadList | GetByPath | Overview | ListRuns | ListActivity | RunDetail | FindResult | CreateBackup
     | BeginVerification | BeginMultiVerification | RecordResult | EndVerification | RecordActivity
     | AddRegistration | AddRegistrationWithoutBaseline | AddInitialBaseline
 )

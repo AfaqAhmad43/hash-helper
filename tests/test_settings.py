@@ -20,6 +20,7 @@ from hash_helper.main_window import (
     PAGE_DISCOVERY,
     PAGE_FILES,
     PAGE_ACTIVITY,
+    PAGE_BACKUP,
     PAGE_HISTORY,
     PAGE_SETTINGS,
     MainWindow,
@@ -220,11 +221,11 @@ def test_the_storage_section_shows_the_two_locations_and_nothing_to_click(app, t
 
 
 def test_navigation_order_and_page_constants(app):
-    assert (PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY, PAGE_ACTIVITY, PAGE_SETTINGS) == (0, 1, 2, 3, 4, 5)
+    assert (PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY, PAGE_ACTIVITY, PAGE_BACKUP, PAGE_SETTINGS) == (0, 1, 2, 3, 4, 5, 6)
     window = MainWindow()
     try:
-        assert [window._tabs.tabText(i) for i in range(6)] == [
-            "Dashboard", "Registered files", "Folder discovery", "Verification history", "Activity", "Settings"]
+        assert [window._tabs.tabText(i) for i in range(7)] == [
+            "Dashboard", "Registered files", "Folder discovery", "Verification history", "Activity", "Backup", "Settings"]
         assert window._tabs.widget(PAGE_SETTINGS) is window._settings_view
         assert window._rail.button(PAGE_SETTINGS).text() == "Settings"
     finally:
@@ -453,3 +454,21 @@ def test_the_settings_module_only_touches_its_own_file(settings_file, tmp_path):
     store.update(theme="dark", include_hidden=True)
     assert other.read_bytes() == b"database bytes"
     assert sorted(p.name for p in other.parent.iterdir()) == ["hash-helper.db", "settings.json"]
+
+
+def test_the_backup_destination_is_saved_with_the_other_preferences_and_is_optional(settings_file):
+    store = make_store(settings_file)
+    assert store.settings.backup_destination is None
+    store.update(theme="dark")
+    assert "backup_destination" not in json.loads(settings_file.read_text(encoding="utf-8"))  # absent until one is chosen
+    store.update(backup_destination="E:/Backups")
+    again = make_store(settings_file)
+    assert again.settings.backup_destination == "E:/Backups" and again.settings.theme == "dark"
+
+
+@pytest.mark.parametrize("value", [5, True, [], "", None, "x" * 5000])
+def test_an_invalid_backup_destination_in_the_file_is_ignored(settings_file, value):
+    settings_file.parent.mkdir(parents=True)
+    settings_file.write_text(json.dumps({"version": 1, "theme": "dark", "backup_destination": value}), encoding="utf-8")
+    store = make_store(settings_file)
+    assert store.settings.backup_destination is None and store.settings.theme == "dark" and store.load_problem is None

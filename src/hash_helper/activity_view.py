@@ -22,6 +22,11 @@ from PySide6.QtWidgets import (
 
 from . import timefmt
 from .activity import (
+    EV_BACKUP_CANCELLED,
+    EV_BACKUP_CREATED,
+    EV_BACKUP_FAILED,
+    EV_BACKUP_INVALID,
+    EV_BACKUP_VALIDATED,
     EV_BASELINE_CREATED,
     EV_BASELINE_FAILED,
     EV_BATCH_FINISHED,
@@ -33,6 +38,7 @@ from .activity import (
     EV_RUN_CANCELLED,
     EV_RUN_COMPLETED,
     EV_RUN_STARTED,
+    EV_SAFETY_COPY_CREATED,
     OUTCOME_ABORTED,
     OUTCOME_CANCELLED,
     OUTCOME_COMPLETED,
@@ -71,6 +77,12 @@ EVENT_WORDS = {
     EV_BASELINE_FAILED: "Baseline problem",
     EV_BATCH_FINISHED: "Batch registration",
     EV_FILE_UNREADABLE: "File unreadable",
+    EV_BACKUP_CREATED: "Backup created",
+    EV_BACKUP_FAILED: "Backup problem",
+    EV_BACKUP_CANCELLED: "Backup cancelled",
+    EV_BACKUP_VALIDATED: "Backup validated",
+    EV_BACKUP_INVALID: "Backup invalid",
+    EV_SAFETY_COPY_CREATED: "Safety copy created",
 }
 OUTCOME_WORDS = {
     OUTCOME_RECORDED: "Recorded",

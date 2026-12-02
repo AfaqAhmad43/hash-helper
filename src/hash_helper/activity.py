@@ -22,7 +22,14 @@ CATEGORY_REGISTRATION = "registration"
 CATEGORY_BASELINE = "baseline"
 CATEGORY_VERIFICATION = "verification"
 CATEGORY_ERROR = "error"
-CATEGORIES = (CATEGORY_REGISTRATION, CATEGORY_BASELINE, CATEGORY_VERIFICATION, CATEGORY_ERROR)
+CATEGORY_BACKUP = "backup"
+CATEGORY_RECOVERY = "recovery"  # reserved: restore is not implemented yet
+CATEGORY_RETENTION = "retention"  # reserved: retention cleanup is not implemented yet
+CATEGORIES = (
+    CATEGORY_REGISTRATION, CATEGORY_BASELINE, CATEGORY_VERIFICATION, CATEGORY_ERROR, CATEGORY_BACKUP, CATEGORY_RECOVERY,
+    CATEGORY_RETENTION,
+)
+CATEGORIES_V5 = CATEGORIES[:4]  # what schema 5 permitted (the 4 -> 5 migration still creates exactly that)
 
 # Outcomes (schema CHECK). "completed" for a verification run means the application finished and recorded it, never that every
 # file matched; per-file results stay in the verification history.
@@ -50,9 +57,16 @@ EV_REGISTRATION_FAILED = "registration.failed"  # failed, or not confirmed
 EV_BASELINE_FAILED = "baseline.failed"
 EV_BATCH_FINISHED = "registration.batch_finished"
 EV_FILE_UNREADABLE = "error.file_unreadable"  # the file could not be read, so nothing was registered
+EV_BACKUP_CREATED = "backup.created"  # a backup was written, validated and published
+EV_BACKUP_FAILED = "backup.failed"
+EV_BACKUP_CANCELLED = "backup.cancelled"  # nothing was published
+EV_BACKUP_VALIDATED = "backup.validated"  # a validation found the backup intact and consistent
+EV_BACKUP_INVALID = "backup.invalid"  # a validation found a problem
+EV_SAFETY_COPY_CREATED = "backup.safety_copy_created"  # the mandatory copy made before a schema upgrade
 EVENTS = (
     EV_REGISTRATION_ADDED, EV_REGISTRATION_ADDED_NO_BASELINE, EV_BASELINE_CREATED, EV_RUN_STARTED, EV_RUN_COMPLETED,
     EV_RUN_CANCELLED, EV_RUN_ABORTED, EV_REGISTRATION_FAILED, EV_BASELINE_FAILED, EV_BATCH_FINISHED, EV_FILE_UNREADABLE,
+    EV_BACKUP_CREATED, EV_BACKUP_FAILED, EV_BACKUP_CANCELLED, EV_BACKUP_VALIDATED, EV_BACKUP_INVALID, EV_SAFETY_COPY_CREATED,
 )
 # The events whose entries are written inside the transaction of the fact they describe.
 ATOMIC_EVENTS = frozenset({

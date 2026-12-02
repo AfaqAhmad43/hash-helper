@@ -34,14 +34,18 @@ class Settings:
     include_hidden: bool = False  # the starting state of the Discovery page's "Include hidden files" box
     start_page: str = START_DASHBOARD  # the page the next start opens on
     theme: str = THEME_SYSTEM  # follow Windows, or always Light / Dark
+    backup_destination: str | None = None  # the one folder backups are made in (none chosen yet)
 
     def to_json(self) -> dict:
-        return {
+        document = {
             "version": FORMAT_VERSION,
             "include_hidden": self.include_hidden,
             "start_page": self.start_page,
             "theme": self.theme,
         }
+        if self.backup_destination is not None:
+            document["backup_destination"] = self.backup_destination
+        return document
 
 
 def settings_path_for(database_path: str | os.PathLike[str]) -> Path:
@@ -57,10 +61,12 @@ def parse_settings(data: object) -> Settings:
     hidden = data.get("include_hidden")
     start = data.get("start_page")
     theme = data.get("theme")
+    destination = data.get("backup_destination")
     return Settings(
         include_hidden=hidden if isinstance(hidden, bool) else defaults.include_hidden,
         start_page=start if isinstance(start, str) and start in START_PAGES else defaults.start_page,
         theme=theme if isinstance(theme, str) and theme in THEMES else defaults.theme,
+        backup_destination=destination if isinstance(destination, str) and 0 < len(destination) <= 4096 else None,
     )
 
 

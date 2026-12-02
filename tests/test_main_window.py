@@ -1776,7 +1776,7 @@ def test_window_opens_a_migrated_database_and_everything_still_works(app, tmp_pa
     w = MainWindow(store=store)
     try:
         w.show()
-        assert "upgraded from schema version 2 to 5" in w._status.text()
+        assert "upgraded from schema version 2 to 6" in w._status.text()
         assert "No registrations or baselines were changed" in w._status.text()
         assert {r[0]: state(r[ATTEMPT]) for r in table_rows(w)} == {"old_a.bin": "UNVERIFIED", "old_b.bin": "No baseline"}
         list_verify(app, w, "old_a.bin")  # the migrated baseline verifies normally

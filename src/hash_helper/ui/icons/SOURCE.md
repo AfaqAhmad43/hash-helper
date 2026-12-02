@@ -15,3 +15,5 @@ rectangles) rather than copied byte for byte from the 1.73.0 release folder; com
 `settings.svg` (the gear for the Settings page) is likewise written out from Lucide's `settings` icon rather than copied byte for byte from the 1.73.0 release folder; compare it with that file when the icons are next updated.
 
 `activity.svg` (the Activity page) is likewise written out from Lucide's `activity` icon rather than copied byte for byte from the 1.73.0 release folder; compare it with that file when the icons are next updated.
+
+`archive.svg` (the Backup page) is likewise written out from Lucide's `archive` icon rather than copied byte for byte from the 1.73.0 release folder; compare it with that file when the icons are next updated.

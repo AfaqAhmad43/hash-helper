@@ -14,8 +14,9 @@ from .ui.theme import ThemeManager
 def open_database() -> tuple[Database | None, str | None]:
     """The startup handover to the database thread.
 
-    ``Store.open`` runs here, on the UI thread, before any window exists: it creates or migrates the schema (after its
-    safety copy), validates the structure and recovers interrupted runs, exactly as before. That connection is then closed
+    ``Store.open`` runs here, on the UI thread, before any window exists: it creates the schema, or migrates an older one
+    (after first making a validated safety copy in ``pre-migration-backups`` beside the database; without that copy no
+    migration runs), and validates the structure. That connection is then closed
     and the database thread opens the file itself (the same structure and protection checks, no migration work left to
     do), so from here on the thread owns the only connection and the UI thread never touches the database directly.
     """

@@ -29,10 +29,12 @@ from pathlib import Path
 from typing import Iterator
 
 from .activity import (
+    CATEGORY_BACKUP,
     CATEGORY_BASELINE,
     CATEGORY_REGISTRATION,
     CATEGORY_VERIFICATION,
     CATEGORIES,
+    CATEGORIES_V5,
     EV_BASELINE_CREATED,
     EV_REGISTRATION_ADDED,
     EV_REGISTRATION_ADDED_NO_BASELINE,
@@ -40,6 +42,7 @@ from .activity import (
     EV_RUN_CANCELLED,
     EV_RUN_COMPLETED,
     EV_RUN_STARTED,
+    EV_SAFETY_COPY_CREATED,
     OUTCOME_ABORTED,
     OUTCOME_CANCELLED,
     OUTCOME_COMPLETED,
@@ -50,6 +53,7 @@ from .activity import (
     NewActivity,
     plural,
 )
+from . import backup
 from .hashing import HashResult
 
 # Schema history:
@@ -61,9 +65,12 @@ from .hashing import HashResult
 #      Migrated automatically to version 4 (see _migrate_3_to_4).
 #   4  adds insert-only verification history (runs, targets, results, run ends).
 #      Migrated automatically to version 5 (see _migrate_4_to_5).
-#   5  current: adds the insert-only activity log (activity_log).
-# A database with any other version is reported and never modified.
-SCHEMA_VERSION = 5
+#   5  adds the insert-only activity log (activity_log).
+#      Migrated automatically to version 6 (see _migrate_5_to_6).
+#   6  current: the activity log may also hold the categories backup, recovery and retention.
+# A database with any other version is reported and never modified. Before ANY migration step the database is copied
+# (a validated safety copy in the pre-migration-backups folder beside it); without that copy no migration runs.
+SCHEMA_VERSION = 6
 
 # Where a baseline came from (baselines.origin).
 ORIGIN_INITIAL_REGISTRATION = "initial_registration"  # created as part of the original authorized registration
@@ -106,9 +113,27 @@ _REQUIRED_OBJECTS_V5 = _REQUIRED_OBJECTS_V4 | {
     ("trigger", "activity_log_no_replace"),
 }
 # What a database of each schema version must contain (checked before a migration step and after opening).
+_REQUIRED_OBJECTS_V6 = _REQUIRED_OBJECTS_V5  # the same objects; only the categories the table permits grew
 _REQUIRED_OBJECTS = {
     2: _REQUIRED_OBJECTS_V3, 3: _REQUIRED_OBJECTS_V3, 4: _REQUIRED_OBJECTS_V4, 5: _REQUIRED_OBJECTS_V5,
+    6: _REQUIRED_OBJECTS_V6,
 }
+SUPPORTED_SCHEMA_VERSIONS = frozenset(_REQUIRED_OBJECTS)  # every schema this application can recognise (and migrate from)
+
+
+def schema_problems(conn: sqlite3.Connection, version: int) -> list[str]:
+    """What is missing from the database on ``conn`` for it to be a sound Hash-Helper database OF SCHEMA ``version``.
+
+    Used both when opening a database and to validate a backup against ITS OWN schema (an older backup is checked against
+    the older structure and its protections, never the current one). Read-only. An empty list means it matches.
+    """
+    found = {(kind, name) for kind, name in conn.execute("SELECT type, name FROM sqlite_master")}
+    problems = sorted(name for kind, name in _REQUIRED_OBJECTS[version] - found)
+    if version >= 6 and ("table", "activity_log") in found:
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'activity_log'").fetchone()[0] or ""
+        if "'backup'" not in sql:
+            problems.append("activity_log (the permitted categories)")
+    return problems
 DATA_DIR_ENV_VAR = "HASH_HELPER_DATA_DIR"
 DATABASE_FILE_NAME = "hash_helper.db"
 
@@ -341,11 +366,12 @@ _VERIFICATION_SCHEMA = (
     *_VERIFICATION_PROTECTIONS,
 )
 
-_ACTIVITY_TABLE = f"""
-CREATE TABLE activity_log (
+def _activity_table(name: str, categories) -> str:
+    return f"""
+CREATE TABLE {name} (
     id          INTEGER PRIMARY KEY,
     occurred_at TEXT NOT NULL,
-    category    TEXT NOT NULL CHECK (category IN ({", ".join(repr(c) for c in CATEGORIES)})),
+    category    TEXT NOT NULL CHECK (category IN ({", ".join(repr(c) for c in categories)})),
     event       TEXT NOT NULL CHECK (length(event) > 0),
     outcome     TEXT NOT NULL CHECK (outcome IN ({", ".join(repr(o) for o in OUTCOMES)})),
     message     TEXT NOT NULL CHECK (length(message) > 0),
@@ -356,10 +382,13 @@ CREATE TABLE activity_log (
 )
 """
 
+
+_ACTIVITY_TABLE = _activity_table("activity_log", CATEGORIES)  # schema 6 (a new database)
+_ACTIVITY_TABLE_V5 = _activity_table("activity_log", CATEGORIES_V5)  # exactly what schema 5 had
+
 # Insert-only, like the verification history: no update, no delete, and no REPLACE (which deletes a conflicting row without
 # firing the delete trigger). No retention or cleanup exists; adding one would be its own approved migration.
-_ACTIVITY_SCHEMA = (
-    _ACTIVITY_TABLE,
+_ACTIVITY_PROTECTIONS = (
     """
 CREATE TRIGGER activity_log_no_update BEFORE UPDATE ON activity_log
 BEGIN SELECT RAISE(ABORT, 'the activity log cannot be changed'); END
@@ -374,6 +403,8 @@ WHEN EXISTS (SELECT 1 FROM activity_log WHERE id = NEW.id)
 BEGIN SELECT RAISE(ABORT, 'the activity log cannot be replaced'); END
 """,
 )
+_ACTIVITY_SCHEMA = (_ACTIVITY_TABLE, *_ACTIVITY_PROTECTIONS)  # a new database
+_ACTIVITY_SCHEMA_V5 = (_ACTIVITY_TABLE_V5, *_ACTIVITY_PROTECTIONS)  # what the 4 -> 5 migration creates
 
 _SCHEMA = (
     _REGISTERED_FILES_TABLE,
@@ -438,12 +469,44 @@ def _migrate_4_to_5(conn: sqlite3.Connection) -> None:
     (no registration, baseline or history record, and nothing is written to the new table). The caller runs this inside
     one transaction, so any failure leaves the database exactly as it was.
     """
-    for statement in _ACTIVITY_SCHEMA:
+    for statement in _ACTIVITY_SCHEMA_V5:
+        conn.execute(statement)
+
+
+_ACTIVITY_COLUMNS = "id, occurred_at, category, event, outcome, message, file_id, run_id, path, detail"
+
+
+def _migrate_5_to_6(conn: sqlite3.Connection) -> None:
+    """Schema 5 -> 6: let the activity log hold the categories backup, recovery and retention.
+
+    SQLite cannot change a CHECK constraint in place, so the one table is rebuilt (as in the 2 -> 3 step): every entry is
+    copied unchanged (same id, time, text and links) into a table with the wider constraint, the copy is verified, the old
+    table is dropped (its triggers go with it) and the insert-only protections are recreated. The caller runs this inside
+    one transaction, so any failure leaves the database exactly as it was.
+    """
+    conn.execute(_activity_table("activity_log_v6", CATEGORIES))
+    conn.execute(
+        f"INSERT INTO activity_log_v6 ({_ACTIVITY_COLUMNS}) SELECT {_ACTIVITY_COLUMNS} FROM activity_log ORDER BY id"
+    )
+    old_rows = conn.execute("SELECT count(*) FROM activity_log").fetchone()[0]
+    new_rows = conn.execute("SELECT count(*) FROM activity_log_v6").fetchone()[0]
+    differing = conn.execute(
+        f"SELECT count(*) FROM (SELECT {_ACTIVITY_COLUMNS} FROM activity_log "
+        f"EXCEPT SELECT {_ACTIVITY_COLUMNS} FROM activity_log_v6)"
+    ).fetchone()[0]
+    if old_rows != new_rows or differing:
+        raise StorageError(
+            "The database upgrade was cancelled because the copied activity entries did not match the originals. "
+            "The database has not been modified."
+        )
+    conn.execute("DROP TABLE activity_log")  # also drops its triggers
+    conn.execute("ALTER TABLE activity_log_v6 RENAME TO activity_log")
+    for statement in _ACTIVITY_PROTECTIONS:
         conn.execute(statement)
 
 
 # Supported upgrades: old schema version -> the function that upgrades it by one version.
-_MIGRATIONS = {2: _migrate_2_to_3, 3: _migrate_3_to_4, 4: _migrate_4_to_5}
+_MIGRATIONS = {2: _migrate_2_to_3, 3: _migrate_3_to_4, 4: _migrate_4_to_5, 5: _migrate_5_to_6}
 
 
 class StorageError(Exception):
@@ -660,6 +723,7 @@ class Store:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._conn = connection
         self.migrated_from: int | None = None  # set when this open upgraded an older schema
+        self.safety_copy = None  # the BackupResult of the safety copy made before that upgrade, if there was one
         self._require_foreign_keys()  # every construction path: no handle exists without enforcement
 
     def _require_foreign_keys(self) -> None:
@@ -724,8 +788,44 @@ class Store:
                     f"this version of Hash-Helper needs {SCHEMA_VERSION}). It has not been modified, "
                     "and no automatic migration is available."
                 )
+            # The mandatory safety copy comes first. Without a validated copy no migration step runs, and the database is
+            # left exactly as it is (this is the one write startup is allowed to make before an upgrade: new files only).
+            copy = self._make_safety_copy(path, version)
             self._migrate(path, version)
+            self.safety_copy = copy
+            self._verify_schema(path)
+            self._record_safety_copy(copy, version)  # after the upgrade, best effort; it can never change the outcome
+            return
         self._verify_schema(path)
+
+    def _make_safety_copy(self, path: Path, version: int):
+        """Copy the database (still at its OLD schema) into ``pre-migration-backups`` beside it and validate the copy against
+        that schema. Raises StorageError, before anything is migrated, if that cannot be done."""
+        self._verify_schema(path, version)  # a database that is not the expected old schema is refused as before, uncopied
+        result = backup.make_safety_copy(self._conn, path.parent / backup.SAFETY_FOLDER_NAME)
+        if result.state != backup.STATE_CREATED:
+            raise StorageError(
+                f"The database at {path} was not upgraded and has not been modified, because the mandatory safety copy "
+                f"could not be created and validated: {result.reason}"
+            )
+        return result
+
+    def _record_safety_copy(self, copy, from_version: int) -> None:
+        """Record that the safety copy was made. The copy is already complete and the upgrade already committed: a failure
+        here is swallowed and changes nothing. (It describes the copy only, not the upgrade's outcome.)"""
+        try:
+            self.record_activity(NewActivity(
+                CATEGORY_BACKUP, EV_SAFETY_COPY_CREATED, OUTCOME_COMPLETED,
+                f"Created and validated a safety copy of the database (schema version {from_version}) before a schema "
+                f"upgrade: {Path(copy.path).name}.",
+                path=copy.path, detail=Path(copy.path).name,
+            ))
+        except Exception:  # noqa: BLE001
+            try:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+            except Exception:  # noqa: BLE001
+                pass
 
     def _migrate(self, path: Path, version: int) -> None:
         """Upgrade a supported older schema, one step at a time.
@@ -755,11 +855,7 @@ class Store:
 
     def _verify_schema(self, path: Path, version: int = SCHEMA_VERSION) -> None:
         """Refuse a database whose structure or protections differ from the expected schema."""
-        found = {
-            (kind, name)
-            for kind, name in self._conn.execute("SELECT type, name FROM sqlite_master")
-        }
-        missing = sorted(name for kind, name in _REQUIRED_OBJECTS[version] - found)
+        missing = schema_problems(self._conn, version)
         if missing:
             raise StorageError(
                 f"The database at {path} does not match the expected Hash-Helper schema "

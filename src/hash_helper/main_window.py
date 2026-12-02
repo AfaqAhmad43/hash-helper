@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import os
 import stat
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -63,10 +64,17 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
+from . import backup
 from .activity import (
+    CATEGORY_BACKUP,
     CATEGORY_BASELINE,
     CATEGORY_ERROR,
     CATEGORY_REGISTRATION,
+    EV_BACKUP_CANCELLED,
+    EV_BACKUP_CREATED,
+    EV_BACKUP_FAILED,
+    EV_BACKUP_INVALID,
+    EV_BACKUP_VALIDATED,
     EV_BASELINE_FAILED,
     EV_BATCH_FINISHED,
     EV_FILE_UNREADABLE,
@@ -78,6 +86,7 @@ from .activity import (
     NewActivity,
 )
 from .activity_view import ActivityView
+from .backup_view import BackupView
 from .batch import FAILED_OUTCOMES, BatchRegistrar, BatchSummary, FileOutcome
 from .dbcommands import (
     AddInitialBaseline,
@@ -85,6 +94,7 @@ from .dbcommands import (
     AddRegistrationWithoutBaseline,
     BeginMultiVerification,
     BeginVerification,
+    CreateBackup,
     EndVerification,
     ErrorKind,
     GetByPath,
@@ -160,6 +170,7 @@ _INFO_ROWS = (
 
 _MODE_HASH, _MODE_REGISTER, _MODE_VERIFY, _MODE_BASELINE = "hash", "register", "verify", "baseline"
 _MODE_SCAN = "scan"
+_MODE_BACKUP = "backup"
 _MODE_BATCH = "batch"
 
 
@@ -229,7 +240,7 @@ class PageStack(QStackedWidget):
 
 
 # What each page says about itself in the page header (the breadcrumb is always "Library").
-PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY, PAGE_ACTIVITY, PAGE_SETTINGS = range(6)  # the position of each page, in the rail and the stack
+PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY, PAGE_ACTIVITY, PAGE_BACKUP, PAGE_SETTINGS = range(7)  # the position of each page, in the rail and the stack
 _PAGES = (
     ("Dashboard", "layout-dashboard",
      "What is recorded about your registered files. A summary of the past, not a check made now."),
@@ -241,6 +252,8 @@ _PAGES = (
      "A read-only record of every verification run, as it was recorded at the time."),
     ("Activity", "activity",
      "A record of significant operations and how they ended. Viewing it changes nothing."),
+    ("Backup", "archive",
+     "Copies of the Hash-Helper database, and the safety copies made before upgrades. Backups never touch your files."),
     ("Settings", "settings",
      "Everyday preferences. Changes apply immediately and never touch your files or what is recorded about them."),
 )
@@ -286,6 +299,8 @@ class HashWorker(QObject):
 
 
 class MainWindow(QMainWindow):
+    _backupProgress = Signal(int, int)  # (done, total) pages; emitted from the database thread, delivered on the UI thread
+
     def __init__(
         self,
         store=None,
@@ -622,6 +637,19 @@ class MainWindow(QMainWindow):
         self._activity_view.openRunRequested.connect(self._open_run_in_history)
         self._activity_unrecorded = 0  # best-effort entries of this session that could not be written
         self._tabs.addTab(self._activity_view, _PAGES[PAGE_ACTIVITY][0])
+        database_path = self._settings_store.database_path
+        self._backup_cancel: threading.Event | None = None  # set to cancel a running backup (also on shutdown)
+        self._backup_view = BackupView(
+            self._settings_store, Path(database_path).parent / backup.SAFETY_FOLDER_NAME if database_path else None
+        )  # discovery and validation only read; making a backup goes through the database thread
+        self._backup_view.backUpRequested.connect(self.back_up_now)
+        self._backup_view.validated.connect(self._on_backup_validated)
+        self._backup_view.busyChanged.connect(self._update_buttons)
+        self._backup_view.validationCancelled.connect(
+            lambda: self._status.setText("Validation cancelled. The backup was not changed.")
+        )
+        self._backupProgress.connect(self._on_backup_progress)
+        self._tabs.addTab(self._backup_view, _PAGES[PAGE_BACKUP][0])
         self._settings_view = SettingsView(self._settings_store)  # never issues a database command
         self._settings_view.changed.connect(self._on_settings_changed)
         self._tabs.addTab(self._settings_view, _PAGES[PAGE_SETTINGS][0])
@@ -820,8 +848,10 @@ class MainWindow(QMainWindow):
 
     def _busy(self) -> bool:
         """True while any operation (hashing, a scan, or a batch) is running."""
+        view = getattr(self, "_backup_view", None)
         return (
             self._thread is not None or self._batch is not None or self._verifier is not None or self._db_ops > 0
+            or (view is not None and view.is_busy())
         )
 
     @property
@@ -1449,6 +1479,8 @@ class MainWindow(QMainWindow):
         self._list_verify_all_button.setVisible(index in (PAGE_DASHBOARD, PAGE_FILES))  # the existing primary action
         self._refresh_history_if_visible()
         self._refresh_activity_if_visible()
+        if index == PAGE_BACKUP and getattr(self, "_backup_view", None) is not None and not self._closing:
+            self._backup_view.refresh()  # looks at the two folders (read-only, in the background)
         if index == PAGE_DASHBOARD:
             self._refresh_latest_run()  # a read of the newest run; opening the page starts nothing else
 
@@ -1488,6 +1520,7 @@ class MainWindow(QMainWindow):
         self._list.refresh_ages()
         self._history_view.refresh_ages()
         self._activity_view.refresh_ages()
+        self._backup_view.refresh_ages()
         self._refresh_details()
 
     def changeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
@@ -1537,6 +1570,100 @@ class MainWindow(QMainWindow):
         view = getattr(self, "_history_view", None)
         if view is not None and self._tabs.currentWidget() is view:
             view.refresh()
+
+    # -- backups ---------------------------------------------------------------------------------------------------
+
+    def back_up_now(self) -> None:
+        """Back the database up into the configured destination: one operation, through the database thread."""
+        if self._busy() or not self._has_db:
+            return
+        destination = self._backup_view.destination()
+        if not destination:
+            self._status.setText("Choose a backup destination first.")
+            return
+        cancel = self._backup_cancel = threading.Event()
+        self._mode = _MODE_BACKUP
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._status.setText(
+            "Backing up the database. The copy is validated before it is published; Cancel stops it and keeps nothing."
+        )
+        emit = self._backupProgress.emit  # thread-safe: the database thread only emits a signal
+        self._db_call(
+            CreateBackup(destination, cancel, lambda done, total: emit(done, total)),
+            self._backup_done,
+            when_closing=self._backup_done_closing,
+        )
+        self._update_buttons()
+
+    @Slot(int, int)
+    def _on_backup_progress(self, done: int, total: int) -> None:
+        if self._backup_cancel is None or self._closing:
+            return
+        self._progress.setMaximum(max(total, 1))
+        self._progress.setValue(done)
+
+    def _backup_result(self, reply: Reply):
+        if reply.ok:
+            return reply.value
+        return backup.BackupResult(backup.STATE_FAILED, reason=reply.error.message)
+
+    def _backup_entry(self, result) -> NewActivity:
+        if result.state == backup.STATE_CREATED:
+            name = Path(result.path).name
+            return NewActivity(
+                CATEGORY_BACKUP, EV_BACKUP_CREATED, OUTCOME_COMPLETED,
+                f"Created a backup, validated it and published it: {name} ({result.size:,} bytes, schema version "
+                f"{result.schema_version}).", path=result.path, detail=name)
+        if result.state == backup.STATE_CANCELLED:
+            return NewActivity(
+                CATEGORY_BACKUP, EV_BACKUP_CANCELLED, OUTCOME_CANCELLED,
+                "A backup was cancelled before it was published; no backup file was kept.")
+        return NewActivity(
+            CATEGORY_BACKUP, EV_BACKUP_FAILED, OUTCOME_FAILED,
+            f"A backup could not be created: {_sentence(result.reason or 'unknown problem')} Nothing was published.")
+
+    def _backup_done(self, reply: Reply) -> None:
+        self._backup_cancel = None
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        result = self._backup_result(reply)
+        entry = self._backup_entry(result)
+        if result.state == backup.STATE_CREATED:
+            self._status.setText(
+                f"Backup created: {Path(result.path).name}. It was validated, and its manifest was published last."
+            )
+        elif result.state == backup.STATE_CANCELLED:
+            self._status.setText("Backup cancelled. Nothing was published.")
+        else:
+            self._status.setText(f"The backup could not be created: {_sentence(result.reason or 'unknown problem')} Nothing was published.")
+        self._record_activity(
+            entry.category, entry.event, entry.outcome, entry.message, path=entry.path, detail=entry.detail
+        )
+        self._update_buttons()
+        if not self._backup_view.is_busy():
+            self._backup_view.refresh()
+
+    def _backup_done_closing(self, reply: Reply) -> None:
+        """The backup ended because the application is closing. Its entry is still written, best effort, as ending a run
+        is: the shutdown path runs it before the database thread stops, and a failure to write it changes nothing."""
+        self._backup_cancel = None
+        entry = self._backup_entry(self._backup_result(reply))
+        if self._db is not None:
+            self._db.submit(RecordActivity(entry), None, must_run=True)
+
+    def _on_backup_validated(self, entry, result, location: str) -> None:
+        name = entry.name
+        if result.valid:
+            self._record_activity(
+                CATEGORY_BACKUP, EV_BACKUP_VALIDATED, OUTCOME_COMPLETED,
+                f"Validated {name}: intact and consistent (schema version {result.schema_version}).", detail=name)
+            self._status.setText(f"{name} is intact and consistent.")
+        else:
+            self._record_activity(
+                CATEGORY_BACKUP, EV_BACKUP_INVALID, OUTCOME_FAILED,
+                f"Validation of {name} found a problem: {_sentence(result.reason or 'unknown problem')}", detail=name)
+            self._status.setText(f"Validation of {name} found a problem: {_sentence(result.reason or 'unknown problem')}")
 
     def _refresh_activity_if_visible(self) -> None:
         """The Activity page reads the log when it is shown and when something was recorded while it is."""
@@ -1735,6 +1862,16 @@ class MainWindow(QMainWindow):
             self._status.setText("SHA-256 hash copied to the clipboard.")
 
     def _cancel_hashing(self) -> None:
+        if self._backup_cancel is not None:
+            self._backup_cancel.set()  # the backup stops at its next step; nothing is queued behind it
+            self._cancel_button.setEnabled(False)
+            self._status.setText("Cancelling the backup: it stops at its next step and nothing is published.")
+            return
+        if self._backup_view.is_validating():
+            self._backup_view.request_cancel()
+            self._cancel_button.setEnabled(False)
+            self._status.setText("Cancelling the validation. The backup is not changed.")
+            return
         if self._verifier is not None:
             self._verifier.request_cancel()
             self._cancel_button.setEnabled(False)
@@ -2169,7 +2306,12 @@ class MainWindow(QMainWindow):
         self._register_button.setEnabled(has_file and not busy and self._has_db)
         self._register_nobaseline_button.setEnabled(has_file and not busy and self._has_db)
         self._verify_button.setEnabled(has_file and not busy and self._has_db)
-        self._cancel_button.setEnabled(busy)
+        self._cancel_button.setEnabled(
+            busy and not (getattr(self, "_backup_cancel", None) is not None and self._backup_cancel.is_set())
+        )
+        backup_page = getattr(self, "_backup_view", None)
+        if backup_page is not None:
+            backup_page.set_window_state(busy=busy, has_db=self._has_db, backup_running=self._backup_cancel is not None)
         self._copy_button.setEnabled(bool(self._digest.text()) and not busy)
         self._opbar.set_busy(busy)  # progress and Cancel appear with the operation, on every page
         self._panel.set_review_available(has_file)
@@ -2205,6 +2347,9 @@ class MainWindow(QMainWindow):
         if not self._closing:
             self._closing = True  # results that arrive after this are discarded, never recorded
             self._age_timer.stop()
+            if self._backup_cancel is not None:
+                self._backup_cancel.set()  # a running backup is cancelled directly (never queued behind itself); it stops at its next step
+            self._backup_view.shutdown()  # cancels a validation; the page ignores anything that arrives later
             if self._batch is not None:
                 self._batch.abort()  # cancel, wait for the hashing thread, and emit nothing more
                 self._batch = None
