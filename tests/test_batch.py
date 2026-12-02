@@ -400,6 +400,14 @@ def test_aborting_emits_nothing_and_leaves_no_thread_behind(app, store, tmp_path
 
 
 def test_the_event_loop_keeps_running_while_files_are_hashed(app, store, tmp_path, monkeypatch):
+    """HASHING responsiveness: reading and hashing a file must never block the event loop.
+
+    The database is made instantaneous BY CONSTRUCTION (no journal file and no disk sync, on this test's own connection
+    only), so what is measured is hashing alone. Whether the loop also survives a slow database commit is a separate
+    requirement with its own tests: tests/test_ui_responsiveness.py (the commits currently run on the UI thread).
+    """
+    store._conn.execute("PRAGMA journal_mode = MEMORY")
+    store._conn.execute("PRAGMA synchronous = OFF")
     paths = make_files(tmp_path, 3)
     monkeypatch.setattr(main_window, "hash_file", slow_hash_factory(seconds=0.25))
     ticks = []

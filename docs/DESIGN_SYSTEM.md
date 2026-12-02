@@ -54,8 +54,15 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
 * Left rail: brand mark and name, a LIBRARY group (Registered files, Folder discovery, Verification history), and a foot card with
   the database state. 224 px wide; below 980 px of window width it becomes a 56 px icon rail (labels move to tooltips).
 * The page area: breadcrumb (`Library`), the page title (25 px, semibold, Display face), a one-line subtitle, and the page's actions
-  at the right. Content sits in cards on the page colour; one card per job (single-file check, the list, the selection bar).
-* Operation feedback (status line and progress) is a card of its own below the content: title, bar, current item, Cancel.
+  at the right (**Select File…**, **Discover Folder…**, and on the Registered files page its one primary action). Content sits in
+  cards on the page colour; one card per job.
+* **Operation bar** under the header on every page: the status line and, while something runs, a card with the progress bar and
+  Cancel. It is global, so an operation can always be cancelled.
+* **Registered files page:** toolbar (search, status filter, count, refresh) over a table card, with the **file panel** beside it
+  (340 px) or, when the page is narrower than 1000 px, below it as a dock that starts folded to one line. The panel is a card with
+  two pages chosen by a segmented control at its top: *Selected file* (stored facts about the selected row, chips, whole path and
+  baseline, Verify This File) and *Review a file* (the single-file workflow). Switching pages never discards content. An
+  accent-tinted **selection bar** appears above the table while rows are selected and holds the count and the bulk actions.
 
 ## 4. Controls
 
@@ -79,7 +86,7 @@ selection tints it with `selected` and puts a 3 px accent bar on its left edge. 
 rectangle (8 px) in the status tint, a Lucide icon and the status word in the status colour, followed by the rest of the sentence
 in muted text. The icon shape and the word are the cues besides colour: Changed (warning triangle), Missing (file with
 question mark), Inaccessible (lock), Matched (circle-check, neutral), Never verified (dashed circle), No baseline
-(slashed circle), Attempt not finished (clock), Warning (circle-x). Numbers and hashes are monospaced.
+(slashed circle), Attempt not finished (clock), Warning (circle-x). Numbers and hashes are monospaced. Times are relative ages ("3 days ago"); the chip's word comes first, then the qualifiers that say a record is old (*historical*, *older than the latest attempt*), then the age, so a narrow column cuts the age and never a qualifier. Exact times are in the tooltip (local time with its UTC offset, then UTC) and, in full, in the file panel and the History details.
 
 ## 6. Icons, radius, spacing, depth
 
@@ -94,9 +101,10 @@ accent bar. Focus: always visible, never colour-only on its own surface. Busy: c
 
 ## 8. Compact windows
 
-Below 980 px the rail collapses to icons, the single-file card drops to a two-column grid that wraps, and tables scroll
-horizontally rather than squeezing columns below a readable width. Cards keep their 16 px gaps. Layout reorganisation of the
-single-file workbench into a details panel is a separate slice (U3).
+Below 980 px of window width the rail collapses to icons. Below 1000 px of page width the file panel becomes a dock under the
+table (folded until a file is reviewed). The Registered files table leaves out the registration time first and then the path when
+it is too narrow for every column; both stay available in the file panel, and the name's tooltip carries the path while the path
+column is hidden. Action rows wrap instead of clipping, and wrapped text (paths, hashes) breaks anywhere so nothing is cut off.
 
 ## 9. Themes
 

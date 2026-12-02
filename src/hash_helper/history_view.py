@@ -28,7 +28,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .file_list import HISTORICAL_TOOLTIP, format_utc
+from . import timefmt
+from .file_list import HISTORICAL_TOOLTIP
 from .ui import status as ui_status
 from .ui import tokens as tk
 from .ui.delegates import MONO, MUTED, ROW_PROBLEM_ROLE, STATUS, STATUS_KEY_ROLE, install_table_style
@@ -72,12 +73,12 @@ NO_COMPLETION_TIP = (
     "unexpectedly or whether another instance of Hash-Helper is still working on it."
 )
 
-RUN_HEADERS = ("Started (UTC)", "Scope", "State", "Files", "Saved results", "Breakdown", "Without result", "Ended (UTC)")
+RUN_HEADERS = ("Started", "Scope", "State", "Files", "Saved results", "Breakdown", "Without result", "Ended")
 DETAIL_HEADERS = (
     "File name",
     "Registered path",
     "Recorded outcome",
-    "Checked (UTC)",
+    "Checked",
     "Baseline checked",
     "Recorded current hash",
     "Standing",
@@ -138,7 +139,11 @@ def breakdown_text(counts: dict) -> str:
 
 def run_summary(run: RunOverview, active_run_id: int | None = None) -> str:
     """One honest paragraph about the selected run."""
-    head = f"Run #{run.run_id}: {scope_text(run.scope).lower()}, started {format_utc(run.started_at)} UTC. "
+    if timefmt.try_parse(run.started_at) is None:
+        started = "at an unknown time"
+    else:
+        started = f"{timefmt.exact_local(run.started_at)}, {timefmt.age_text(run.started_at)}"
+    head = f"Run #{run.run_id}: {scope_text(run.scope).lower()}, started {started}. "
     files = f"{run.targets} file{'s' if run.targets != 1 else ''} targeted, {run.saved} with a saved result"
     if run.without_result:
         files += f", {run.without_result} without a result"
@@ -249,6 +254,7 @@ class VerificationHistoryView(QGroupBox):
         super().__init__("Verification history", parent)
         self._store = store
         self._runs: list[RunOverview] = []
+        self._detail_cache: tuple | None = None  # (run, detail rows, histories) of the selected run
         self._active_run_id: int | None = None
         self._more_available = False
 
@@ -391,14 +397,15 @@ class VerificationHistoryView(QGroupBox):
                 tip = f"Aborted because {reason_text(run.end_reason)}."
             key = _STATE_STATUS.get(state)
             values = (
-                (format_utc(run.started_at), None, None),
+                (timefmt.age_text(run.started_at), None, timefmt.exact_tooltip(run.started_at)),
                 (scope_text(run.scope), None, None),
                 (state, key, tip),
                 (str(run.targets), None, None),
                 (str(run.saved), None, None),
                 (breakdown_text(run.counts), None, None),
                 (str(run.without_result), tk.WARNING if run.without_result else None, None),
-                (format_utc(run.ended_at) if run.ended_at else "—", None, None),
+                (timefmt.age_text(run.ended_at) if run.ended_at else "—", None,
+                 timefmt.exact_tooltip(run.ended_at) if run.ended_at else None),
             )
             for column, (text, col, tooltip) in enumerate(values):
                 table.setItem(row, column, _item(text, col, tooltip))
@@ -426,14 +433,28 @@ class VerificationHistoryView(QGroupBox):
             table.setRowCount(0)
             self._summary.setText("Select a run to see its files and their recorded results.")
             return
-        self._summary.setText(run_summary(run, self._active_run_id))
+        self._set_summary(run)
         try:
             rows = self._store.verification_run_detail(run.run_id) if self._store else []
             histories = self._store.verification_overview([r.file_id for r in rows]) if self._store else {}
         except StorageError as exc:
             table.setRowCount(0)
+            self._detail_cache = None
             self._summary.setText(f"The details of run #{run.run_id} could not be loaded: {exc}")
             return
+        self._detail_cache = (run, rows, histories)  # kept so the ages can be re-read without asking the database again
+        self._fill_detail()
+
+    def _set_summary(self, run: RunOverview) -> None:
+        self._summary.setText(run_summary(run, self._active_run_id))
+        self._summary.setToolTip(timefmt.exact_tooltip(run.started_at))  # the exact local time, and UTC
+
+    def _fill_detail(self) -> None:
+        """Build the detail rows from what was read (the database is not touched here)."""
+        if self._detail_cache is None:
+            return
+        run, rows, histories = self._detail_cache
+        table = self._detail_table
         table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             result = row.result
@@ -445,14 +466,19 @@ class VerificationHistoryView(QGroupBox):
             standing = standing_text(row, run.run_id, histories.get(row.file_id))
             baseline = (
                 f"{short_hash(row.baseline_sha256)} ({_ORIGIN_WORDS.get(row.baseline_origin, row.baseline_origin)}, "
-                f"{format_utc(row.baseline_created_at)} UTC)"
+                f"{timefmt.age_text(row.baseline_created_at)})"
+            )
+            baseline_tip = (
+                f"Baseline recorded for this run: {row.baseline_sha256} ({row.baseline_size:,} bytes)\n"
+                f"Created {timefmt.exact_tooltip(row.baseline_created_at)}"
             )
             cells = (
                 _item(row.file_name, problem=problem),
                 _item(row.path, tip=f"{row.path}\nThe file's current registered path; the history stores only which file it was."),
                 _item(outcome_text(row, run, self._active_run_id), outcome_key, HISTORICAL_TOOLTIP if result else None),
-                _item(format_utc(result.checked_at) if result else "—"),
-                _item(baseline, tip=f"Baseline recorded for this run: {row.baseline_sha256} ({row.baseline_size:,} bytes)"),
+                _item(timefmt.age_text(result.checked_at) if result else "—",
+                      tip=timefmt.exact_tooltip(result.checked_at) if result else None),
+                _item(baseline, tip=baseline_tip),
                 _item(short_hash(result.current_sha256) if result else "—",
                       tip=result.current_sha256 if result and result.current_sha256 else None),
                 _item(standing, tip=standing),
@@ -460,6 +486,19 @@ class VerificationHistoryView(QGroupBox):
             )
             for column, item in enumerate(cells):
                 table.setItem(index, column, item)
+
+    def refresh_ages(self) -> None:
+        """Re-read the relative ages from the clock (the history tables are small, and nothing is fetched again)."""
+        table = self._runs_table
+        for row, run in enumerate(self._runs[: table.rowCount()]):
+            for column, iso in ((0, run.started_at), (7, run.ended_at)):
+                item = table.item(row, column)
+                if item is not None and iso:
+                    item.setText(timefmt.age_text(iso))
+        run = self.selected_run()
+        if run is not None and self._detail_cache is not None:
+            self._set_summary(run)
+            self._fill_detail()
 
     def _update_buttons(self) -> None:
         self._refresh_button.setEnabled(self._store is not None)

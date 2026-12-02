@@ -44,7 +44,7 @@ import stat
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -75,15 +75,19 @@ from .ui.icons import bind_icon
 from .ui.icons import pixmap as icon_pixmap
 from .ui.theme import ThemeManager, ThemeMode
 from .ui import tokens as ui_tokens
+from .details_panel import MODE_REVIEW, MODE_SELECTED, FileFacts, FilePanel
 from .ui.widgets import (
+    AdaptiveRow,
     Card,
-    CardHeading,
+    DigestBox,
     EmptyState,
     FlowLayout,
     InfoBar,
     NavRail,
+    OperationBar,
     PageHeader,
     SelectionBar,
+    WrapText,
     repolish,
 )
 from .storage import (
@@ -105,6 +109,10 @@ from .storage import (
     path_key,
 )
 from .verification import CHANGED, can_verify, compare_with_baseline, failure_result
+
+AGE_REFRESH_MS = 60_000  # relative ages ("3 minutes ago") are re-read from the clock this often
+_DOCK_BELOW = 1000  # page width (px) under which the file panel moves from beside the list to below it
+_PANEL_WIDTH = 340
 
 _INFO_ROWS = (
     "File name",
@@ -275,29 +283,25 @@ class MainWindow(QMainWindow):
         self._cancel_button = QPushButton("Cancel")
         self._cancel_button.clicked.connect(self._cancel_hashing)
 
-        buttons = FlowLayout()
-        for button in (self._hash_button, self._verify_button, self._cancel_button, self._register_button,
-                       self._register_nobaseline_button):
+        buttons = FlowLayout()  # the review actions; Cancel is in the operation bar, which every page shows
+        for button in (self._hash_button, self._verify_button, self._register_button, self._register_nobaseline_button):
             buttons.addWidget(button)
 
-        self._values: dict[str, QLabel] = {}
+        self._values: dict[str, WrapText] = {}
         info = QGridLayout()
+        info.setContentsMargins(0, 0, 0, 0)
         info.setHorizontalSpacing(12)
         info.setVerticalSpacing(5)
-        half = (len(_INFO_ROWS) + 1) // 2
-        for position, name in enumerate(_INFO_ROWS):
-            column, row = divmod(position, half)
+        for row, name in enumerate(_INFO_ROWS):
             caption = QLabel(f"{name}:")
             caption.setProperty("role", "hint")
-            value = QLabel("—")
-            value.setWordWrap(True)
-            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            info.addWidget(caption, row, column * 3, Qt.AlignmentFlag.AlignTop)
-            info.addWidget(value, row, column * 3 + 1)
+            value = WrapText("—")  # wraps anywhere: a path or a hash has no spaces to break at
+            value.setProperty("plain", True)
+            value.setAccessibleName(name)
+            info.addWidget(caption, row, 0, Qt.AlignmentFlag.AlignTop)
+            info.addWidget(value, row, 1)
             self._values[name] = value
         info.setColumnStretch(1, 1)
-        info.setColumnStretch(4, 1)
-        info.setColumnMinimumWidth(2, 16)
 
         self._progress = QProgressBar()
         self._progress.setRange(0, 100)
@@ -308,18 +312,11 @@ class MainWindow(QMainWindow):
         self._status.setWordWrap(True)
         self._status.setProperty("role", "secondary")
 
-        self._digest = QLineEdit()
-        self._digest.setReadOnly(True)
+        self._digest = DigestBox()  # monospaced, and wrapped so all 64 characters are readable
         self._digest.setPlaceholderText("SHA-256 digest will appear here")
         self._digest.setAccessibleName("SHA-256 digest")
-        self._digest.setProperty("mono", True)  # hashes are monospaced
-        repolish(self._digest)
         self._copy_button = QPushButton("Copy Hash")
         self._copy_button.clicked.connect(self.copy_hash)
-
-        digest_row = QHBoxLayout()
-        digest_row.addWidget(self._digest, 1)
-        digest_row.addWidget(self._copy_button)
 
         note = QLabel(
             "Files are only ever read, never modified. Calculating a hash stores nothing. "
@@ -332,7 +329,7 @@ class MainWindow(QMainWindow):
 
         self._list = RegisteredFileTable()
         self._list.setMinimumHeight(150)
-        self._list.itemSelectionChanged.connect(self._update_buttons)
+        self._list.itemSelectionChanged.connect(self._on_list_selection_changed)
         self._list_note = EmptyState(compact=True, icon="folder-plus")  # empty library, no match, history problem
         self._list_history_problem = False
         self._list_search = QLineEdit()
@@ -394,13 +391,22 @@ class MainWindow(QMainWindow):
         )
         self._list_baseline_button.clicked.connect(self.create_baseline_selected)
         self._list_refresh_button = QPushButton("Refresh List")
+        self._list_refresh_button.setProperty("role", "ghost")
         self._list_refresh_button.clicked.connect(self.refresh_list)
-        list_buttons = FlowLayout()
-        list_buttons.addWidget(self._list_verify_button)
-        list_buttons.addWidget(self._list_verify_selected_button)
-        list_buttons.addWidget(self._list_verify_all_button)
-        list_buttons.addWidget(self._list_baseline_button)
-        list_buttons.addWidget(self._list_refresh_button)
+        filter_row.addWidget(self._list_refresh_button)
+        # The selection bar: it appears while rows are selected and holds the actions on the selection.
+        self._list_selection_label = QLabel()
+        self._list_clear_button = QPushButton("Clear")
+        self._list_clear_button.setProperty("role", "ghost")
+        self._list_clear_button.setToolTip("Unselects every row.")
+        self._list_clear_button.clicked.connect(self._list.clearSelection)
+        self._list_selection_bar = SelectionBar()
+        self._list_selection_bar.row.addWidget(self._list_selection_label)
+        self._list_selection_bar.row.addWidget(self._list_verify_selected_button)
+        self._list_selection_bar.row.addWidget(self._list_baseline_button)
+        self._list_selection_bar.row.addStretch(1)
+        self._list_selection_bar.row.addWidget(self._list_clear_button)
+        self._list_selection_bar.setVisible(False)
         list_hint = QLabel(
             "Every verification attempt is saved to the history. A stored result is a historical record of "
             "that moment, not proof of the file's current state: verify again to check it now."
@@ -408,38 +414,50 @@ class MainWindow(QMainWindow):
         list_hint.setWordWrap(True)
         list_hint.setProperty("role", "hint")
         repolish(list_hint)
-        # The single-file card: its details fold away, its progress and status line stay (they also report multi-file runs).
-        self._single_card = Card()
-        heading = CardHeading("Single file", "Calculate a SHA-256, verify one file, or register it.")
-        self._single_toggle = QPushButton("Hide details")
-        self._single_toggle.setProperty("role", "ghost")
-        self._single_toggle.setCheckable(True)
-        self._single_toggle.setToolTip("Fold the file details and the digest away to give the list more room.")
-        self._single_toggle.toggled.connect(self._fold_single_file)
-        heading.add_action(self._single_toggle)
-        self._single_body = QWidget()
-        single_body = QVBoxLayout(self._single_body)
-        single_body.setContentsMargins(0, 0, 0, 0)
-        single_body.setSpacing(8)
-        single_body.addLayout(info)
-        single_body.addLayout(digest_row)
-        self._single_card.body.addWidget(heading)
-        self._single_card.body.addLayout(buttons)
-        self._single_card.body.addWidget(self._single_body)
-
         list_card = Card(padding=(0, 0, 0, 6))
         list_card.body.setSpacing(0)
         list_card.body.addWidget(self._list_note)
         list_card.body.addWidget(self._list, 1)
-        list_box = QWidget()
-        list_layout = QVBoxLayout(list_box)
+        main_column = QWidget()
+        list_layout = QVBoxLayout(main_column)
         list_layout.setContentsMargins(0, 0, 0, 0)
         list_layout.setSpacing(10)
-        list_layout.addWidget(self._single_card)
         list_layout.addWidget(self._list_filter_bar)
+        list_layout.addWidget(self._list_selection_bar)
         list_layout.addWidget(list_card, 1)
-        list_layout.addLayout(list_buttons)
         list_layout.addWidget(list_hint)
+
+        # What is stored about the selected file, or the single-file review, beside the list (below it in a narrow window).
+        review = QWidget()
+        review_layout = QVBoxLayout(review)
+        review_layout.setContentsMargins(0, 0, 0, 0)
+        review_layout.setSpacing(10)
+        review_layout.addLayout(info)
+        review_layout.addWidget(self._digest)
+        copy_row = QHBoxLayout()
+        copy_row.setContentsMargins(0, 0, 0, 0)
+        copy_row.addWidget(self._copy_button)
+        copy_row.addStretch(1)
+        review_layout.addLayout(copy_row)
+        review_layout.addLayout(buttons)
+        review_layout.addStretch(1)
+        self._panel = FilePanel(review)
+        self._panel.selected_view.actions.addWidget(self._list_verify_button)
+        self._panel.modeChanged.connect(lambda _mode: self._refresh_details())
+        list_box = AdaptiveRow(main_column, self._panel, threshold=_DOCK_BELOW, side_width=_PANEL_WIDTH)
+        list_box.compactChanged.connect(self._on_dock_changed)
+        self._list_row = list_box
+        self._details_timer = QTimer(self)
+        self._details_timer.setSingleShot(True)
+        self._details_timer.setInterval(40)  # a run saves a result per file: refresh the panel once per burst
+        self._details_timer.timeout.connect(self._refresh_details)
+        self._last_selected_ids: tuple[int, ...] = ()
+        self._age_timer = QTimer(self)
+        self._age_timer.setInterval(AGE_REFRESH_MS)
+        self._age_timer.timeout.connect(self.refresh_ages)
+        self._age_timer.start()
+        for signal in (self._list.model().dataChanged, self._list.model().modelReset, self._list.model().layoutChanged):
+            signal.connect(lambda *_a: self._details_timer.start())
 
         self._discovery_table = DiscoveredFileTable()
         self._discovery_table.setMinimumHeight(150)
@@ -519,14 +537,15 @@ class MainWindow(QMainWindow):
         self._header = PageHeader()
         self._header.add_action(self._select_button)
         self._header.add_action(self._discover_button)
+        self._header.add_action(self._list_verify_all_button)  # the Registered files page's one primary action
+        self._opbar = OperationBar(self._status, self._progress, self._cancel_button)
 
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setContentsMargins(24, 16, 19, 12)
         layout.setSpacing(10)
         layout.addWidget(self._header)
-        layout.addWidget(self._progress)
-        layout.addWidget(self._status)
+        layout.addWidget(self._opbar)
         if storage_problem:
             layout.addWidget(InfoBar(f"Registration is unavailable: {storage_problem}", "error"))
         layout.addWidget(self._tabs, 1)
@@ -571,7 +590,6 @@ class MainWindow(QMainWindow):
         for button, name in icons:
             bind_icon(button, name, "accent_text" if button in primary else "text", 16)
             button.setIconSize(QSize(16, 16))
-        bind_icon(self._single_toggle, "chevron-down", "text_secondary", 14)
         if self._theme is not None:
             self._build_menus()
 
@@ -831,6 +849,10 @@ class MainWindow(QMainWindow):
         ok = self._show_file_info(path)
         if ok or allow_unavailable:
             self._selected_path = path
+            self._panel.set_review_available(True)
+            self._panel.set_mode(MODE_REVIEW)  # the file is shown in the panel's review page
+            if self._panel.is_compact():
+                self._panel.set_folded(False)
         if ok:
             self._status.setText("Review the file, then calculate its hash, register it, or verify it.")
         self._update_buttons()
@@ -1154,11 +1176,56 @@ class MainWindow(QMainWindow):
         self._rail.set_current(index)
         title, _icon, subtitle = _PAGES[index]
         self._header.set_page("Library", title, subtitle)
+        self._list_verify_all_button.setVisible(index == 0)
         self._refresh_history_if_visible()
 
-    def _fold_single_file(self, folded: bool) -> None:
-        self._single_body.setVisible(not folded)
-        self._single_toggle.setText("Show details" if folded else "Hide details")
+    def refresh_ages(self) -> None:
+        """Let the relative ages move on with the clock. Only what is on screen is updated: the list re-reads the rows it
+        shows (nothing is reloaded, re-sorted or re-filtered), the History re-reads its small tables from the rows it
+        already holds, and the file panel re-reads its one file."""
+        if self._closing or self.isMinimized():
+            return
+        self._list.refresh_ages()
+        self._history_view.refresh_ages()
+        self._refresh_details()
+
+    def changeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self.refresh_ages()  # the window may have been hidden for a long while: bring the ages up to date
+
+    def _on_list_selection_changed(self) -> None:
+        """A different set of rows was selected: show it in the panel (unless this is only the same selection restored)."""
+        ids = tuple(self._list.selected_ids())
+        changed = ids != self._last_selected_ids
+        self._last_selected_ids = ids
+        if changed and ids:
+            self._panel.set_mode(MODE_SELECTED)
+        self._update_buttons()
+
+    def _refresh_details(self, records: list[RegisteredFile] | None = None) -> None:
+        """Bring the 'Selected file' page and the dock's one-line summary up to date with the list's selection."""
+        self._details_timer.stop()
+        if records is None:
+            records = self._list.selected_records()
+        record = records[0] if len(records) == 1 else None
+        facts = None
+        if record is not None:
+            known = self._list.facts_for(record.id)
+            facts = FileFacts(*known) if known is not None else None
+        self._panel.selected_view.show_selection(len(records), record, facts, library_empty=self._list.total_count() == 0)
+        if self._panel.mode() == MODE_REVIEW and self._selected_path is not None:
+            self._panel.set_summary(f"Reviewing {Path(self._selected_path).name}")
+        elif record is not None:
+            self._panel.set_summary(record.file_name)
+        else:
+            self._panel.set_summary(f"{len(records):,} selected" if records else "Nothing selected")
+
+    def _on_dock_changed(self, compact: bool) -> None:
+        """The panel moved below the list (or back beside it). Below it, it starts folded unless a review is open."""
+        self._panel.set_compact(compact)
+        if compact:
+            self._panel.set_folded(self._panel.mode() != MODE_REVIEW)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         super().resizeEvent(event)
@@ -1653,8 +1720,6 @@ class MainWindow(QMainWindow):
             view.set_active_run(self._active_run_id())
         busy = self._busy()
         has_file = self._selected_path is not None
-        # Nothing to show (and nothing enabled) until a file is selected or an operation can be cancelled.
-        self._single_card.setVisible(has_file or busy)
         self._select_button.setEnabled(not busy)
         self._discover_button.setEnabled(not busy)
         self._hidden_checkbox.setEnabled(not busy)
@@ -1684,20 +1749,25 @@ class MainWindow(QMainWindow):
         self._verify_button.setEnabled(has_file and not busy and self._store is not None)
         self._cancel_button.setEnabled(busy)
         self._copy_button.setEnabled(bool(self._digest.text()) and not busy)
-        self._progress.setVisible(busy)
+        self._opbar.set_busy(busy)  # progress and Cancel appear with the operation, on every page
+        self._panel.set_review_available(has_file)
         has_store = self._store is not None
         self._list.setEnabled(not busy)  # no conflicting operations while one is running
         self._list_filter_bar.setEnabled(not busy)  # rows stay where they are while a run is saving results
-        self._list_verify_button.setEnabled(
-            has_store and not busy and self._list.selected_record() is not None
-        )
-        self._list_verify_selected_button.setEnabled(has_store and not busy and self._list.selected_count() > 0)
+        selected = self._list.selected_records()
+        count = len(selected)
+        self._list_selection_bar.setVisible(count > 0)
+        self._list_selection_label.setText(f"{count:,} selected")
+        self._list_verify_button.setEnabled(has_store and not busy and count == 1)
+        self._list_verify_button.setVisible(count == 1)
+        self._list_verify_selected_button.setEnabled(has_store and not busy and count > 0)
         self._list_verify_all_button.setEnabled(has_store and not busy and self._list.total_count() > 0)
-        selected = self._list.selected_record()
-        self._list_baseline_button.setEnabled(
-            has_store and not busy and selected is not None and selected.baseline_sha256 is None
-        )
+        # Create Baseline is offered only for exactly one selected file that was registered without a baseline.
+        can_baseline = has_store and not busy and count == 1 and selected[0].baseline_sha256 is None
+        self._list_baseline_button.setEnabled(can_baseline)
+        self._list_baseline_button.setVisible(can_baseline)
         self._list_refresh_button.setEnabled(has_store and not busy)
+        self._refresh_details(selected)
 
     def _finish_worker(self) -> None:
         thread, self._thread = self._thread, None
@@ -1711,6 +1781,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         self._closing = True  # results that arrive after this are discarded, never recorded
+        self._age_timer.stop()
         if self._batch is not None:
             self._batch.abort()  # cancel, wait for the hashing thread, and emit nothing more
             self._batch = None

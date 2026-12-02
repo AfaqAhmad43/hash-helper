@@ -165,6 +165,22 @@ QPushButton[nav="true"][compact="true"]:checked { padding-left: 0; }
 #SelectionBar QLabel { background: transparent; color: @text; }
 #IconBadge { background: @accent_tint; border-radius: 22px; }
 
+QPushButton[seg="true"] { min-height: 26px; padding: 0 12px; border: 1px solid @border_strong; border-radius: @radius_sm;
+  background: @surface; color: @text_secondary; font-weight: 500; }
+QPushButton[seg="true"]:hover { background: @hover; color: @text; }
+QPushButton[seg="true"]:checked { background: @accent; color: @accent_text; border-color: @accent; font-weight: 600; }
+QPushButton[seg="true"]:focus { border: 2px solid @accent; padding: 0 11px; }
+QPushButton[seg="true"]:checked:focus { border: 2px solid @text; }
+QPushButton[seg="true"]:disabled { color: @disabled_text; background: @surface_subtle; border-color: @hairline; }
+
+QPlainTextEdit { background: @surface_subtle; color: @text; border: 1px solid @border_control; border-radius: @radius_sm;
+  padding: 2px 6px; selection-background-color: @selected; selection-color: @text; }
+QPlainTextEdit[plain="true"] { background: transparent; border: 0; padding: 0; }
+QPlainTextEdit[title="true"] { font-family: @font_display; font-weight: 600; font-size: 11pt; }
+QScrollArea { background: transparent; border: 0; }
+#OperationBar[busy="true"] { background: @surface; border: 1px solid @hairline; border-radius: @radius_md; }
+#OperationBar QLabel { background: transparent; }
+
 QGroupBox { border: 0; margin: 0; padding: 0; background: transparent; }
 QGroupBox::title { height: 0; width: 0; margin: 0; padding: 0; color: transparent; }
 

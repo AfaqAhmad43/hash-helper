@@ -42,6 +42,7 @@ from .storage import (
     FileHistory,
     RegisteredFile,
 )
+from . import timefmt
 from .ui import status as ui_status
 from .ui import theme, tokens as tk
 from .ui.delegates import MONO_RIGHT, MUTED, ROW_PROBLEM_ROLE, STATUS, STATUS_KEY_ROLE, install_table_style
@@ -56,11 +57,12 @@ HEADERS = (
     "File name",
     "Full path",
     "Size",
-    "Registered (UTC)",
+    "Registered",
     "Latest attempt",
     "Last definitive verification",
 )
 NAME, PATH, SIZE, REGISTERED, ATTEMPT, DEFINITIVE = range(6)
+AUTO_HIDE = (REGISTERED, PATH)  # left out, in this order, when the table is too narrow for every column
 
 HISTORICAL_TOOLTIP = (
     "A historical record of the file at that moment. It does not show the file's current state: "
@@ -97,22 +99,25 @@ def format_utc(iso_timestamp: str) -> str:
 
 
 def attempt_text(history: FileHistory) -> str:
-    """The latest attempt, always with its time."""
-    when = f"{format_utc(history.attempt_at)} UTC"
+    """The latest attempt, always with its age (the exact times are in the tooltip and the file panel)."""
+    when = timefmt.age_text(history.attempt_at)
     state = history.attempt_state
     if state == OUTCOME_INCOMPLETE:
-        return f"Could not be completed, recorded {when}"
+        return f"Could not be completed, {when}"
     if state == ATTEMPT_CANCELLED:
         return f"Cancelled, no result (started {when})"
     if state == ATTEMPT_ABORTED:
         return f"Aborted, no result (started {when})"
     if state == ATTEMPT_NO_COMPLETION:
         return f"No completion recorded (started {when})"
-    return f"{state}, recorded {when}"
+    return f"{state}, {when}"
 
 
 def definitive_text(history: FileHistory, newer_attempt_pending: bool = False) -> str:
-    """The last definitive finding: historical, timestamped, and marked when it is not the newest attempt.
+    """The last definitive finding: marked historical, flagged when it is not the newest attempt, then its age.
+
+    The qualifiers come BEFORE the age, so a narrow column that has to cut the end of the sentence cuts the age and
+    never the words that say this is an old record.
 
     ``newer_attempt_pending``: the file is part of a verification run that is still running, so whatever
     finding is stored is older than that attempt.
@@ -120,10 +125,10 @@ def definitive_text(history: FileHistory, newer_attempt_pending: bool = False) -
     result = history.definitive
     if result is None:
         return "None yet"
-    text = f"{result.outcome}, recorded {format_utc(result.checked_at)} UTC (historical)"
+    text = f"{result.outcome}, historical"
     if newer_attempt_pending or not history.definitive_is_latest_attempt:
         text += ", older than the latest attempt"
-    return text
+    return f"{text}, {timefmt.age_text(result.checked_at)}"
 
 
 def format_size_compact(size: int) -> str:
@@ -141,7 +146,8 @@ def format_size_compact(size: int) -> str:
 class _Row:
     """What one row shows. Built on demand, only for rows the view actually asks about."""
 
-    __slots__ = ("size", "size_tip", "attempt", "attempt_tip", "attempt_key", "definitive", "definitive_tip", "definitive_key", "problem")
+    __slots__ = ("size", "size_tip", "attempt", "attempt_tip", "attempt_key", "definitive", "definitive_tip", "definitive_key",
+                 "problem", "attempt_at", "definitive_at")
 
     def __init__(self, record: RegisteredFile, history_loaded: bool, history: FileHistory | None, pending: bool) -> None:
         self.size = format_size_compact(record.size_bytes)
@@ -195,9 +201,16 @@ class _Row:
             key = tk.NEVER
             attempt_tip = "No verification has been attempted for this file."
             definitive_tip = "No verification result is stored for this file."
+        result = history.definitive if history and history_loaded else None
+        # the exact times (local with its offset, and UTC) are one hover away, and in the file panel
+        self.attempt_at = history.attempt_at if history is not None and history_loaded and not pending else None
+        self.definitive_at = result.checked_at if result is not None else None
+        if self.attempt_at:
+            attempt_tip += "\n\n" + timefmt.exact_tooltip(self.attempt_at)
+        if self.definitive_at:
+            definitive_tip += "\n\n" + timefmt.exact_tooltip(self.definitive_at)
         self.attempt, self.attempt_tip, self.attempt_key = attempt, attempt_tip, key
         self.definitive, self.definitive_tip = definitive, definitive_tip
-        result = history.definitive if history and history_loaded else None
         if not history_loaded:
             self.definitive_key = None
         elif result is not None:
@@ -236,6 +249,30 @@ class RegisteredFilesModel(QAbstractTableModel):
         self._sort_order = Qt.SortOrder.AscendingOrder
         self._terms: tuple[str, ...] = ()
         self._mask = 0
+        self.path_column_hidden = False  # then the name's tooltip also gives the full path
+
+    def facts_for_id(self, record_id: int):
+        """What the list shows in the two verification columns for a registered file, plus the stored times, or None.
+
+        ``(attempt, attempt key, definitive, definitive key, attempt time, definitive time)``; the times are the stored
+        UTC timestamps (None when there is none), for the panel's exact local times.
+        """
+        index = self._index_of_id.get(record_id)
+        if index is None:
+            return None
+        row = self._row(index)
+        return row.attempt, row.attempt_key, row.definitive, row.definitive_key, row.attempt_at, row.definitive_at
+
+    def refresh_ages(self, first: int, last: int) -> None:
+        """Ages move on with the clock: forget the built row text (rows are rebuilt lazily, only when drawn) and tell the
+        view that the rows it shows, ``first`` to ``last``, may read differently. Nothing is reloaded or re-sorted."""
+        self._cache = {}
+        count = len(self._order)
+        if count == 0 or last < first:
+            return
+        first, last = max(0, first), min(count - 1, last)
+        roles = [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole]
+        self.dataChanged.emit(self.index(first, REGISTERED), self.index(last, DEFINITIVE), roles)
 
     # -- Qt model interface ----------------------------------------------------
 
@@ -270,16 +307,18 @@ class RegisteredFilesModel(QAbstractTableModel):
             if column == PATH:
                 return record.path
             if column == REGISTERED:
-                return format_utc(record.registered_at)
+                return timefmt.age_text(record.registered_at)
             row = self._row(record_index)
             if column == SIZE:
                 return row.size
             return row.attempt if column == ATTEMPT else row.definitive
         if role == Qt.ItemDataRole.ToolTipRole:
             if column == NAME:
-                return record.file_name
+                return record.file_name + ("\n" + record.path if self.path_column_hidden else "")
             if column == PATH:
                 return record.path
+            if column == REGISTERED:
+                return timefmt.exact_tooltip(record.registered_at)
             if column == SIZE:
                 return self._row(record_index).size_tip
             if column == ATTEMPT:
@@ -480,6 +519,7 @@ class RegisteredFileTable(QTableView):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self._saved_widths: dict[int, int] = {}  # widths of columns hidden for want of room (see fit_columns)
         self._model = RegisteredFilesModel(self)
         self.setModel(self._model)
         self.verticalHeader().setVisible(False)
@@ -499,7 +539,7 @@ class RegisteredFileTable(QTableView):
         # column from its contents (that cost grows with the square of the row count when rows are reloaded).
         # The path takes whatever space is left.
         char = self.fontMetrics().averageCharWidth()
-        for column, chars in ((NAME, 24), (SIZE, 10), (REGISTERED, 25), (ATTEMPT, 31), (DEFINITIVE, 33)):
+        for column, chars in ((NAME, 22), (SIZE, 10), (REGISTERED, 17), (ATTEMPT, 30), (DEFINITIVE, 37)):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             header.resizeSection(column, chars * char)
         header.setSectionResizeMode(PATH, QHeaderView.ResizeMode.Stretch)
@@ -518,6 +558,43 @@ class RegisteredFileTable(QTableView):
         self.selectionModel().selectionChanged.connect(lambda *_: self.itemSelectionChanged.emit())
 
     # -- data ----------------------------------------------------------------
+
+    # -- fitting the columns to the width -----------------------------------------------------------------------------------
+
+    def hidden_columns(self) -> set[int]:
+        """The columns left out for want of room (the registration time first, then the path). They are not lost:
+        the selected file's panel gives both, and with the path hidden the name's tooltip carries it."""
+        return {c for c in AUTO_HIDE if self.horizontalHeader().isSectionHidden(c)}
+
+    def _natural_width(self, column: int) -> int:
+        """A column's width as the user (or the default) set it: a hidden section reports 0, so its width is remembered."""
+        header = self.horizontalHeader()
+        if header.isSectionHidden(column):
+            return self._saved_widths.get(column, 0)
+        width = header.sectionSize(column)
+        self._saved_widths[column] = width
+        return width
+
+    def fit_columns(self) -> None:
+        header = self.horizontalHeader()
+        room = self.viewport().width()
+        if room <= 0:
+            return
+        fixed = sum(self._natural_width(c) for c in (NAME, SIZE, ATTEMPT, DEFINITIVE))
+        path_min = header.minimumSectionSize()
+        registered = self._natural_width(REGISTERED)
+        show_registered = fixed + registered + path_min <= room
+        show_path = fixed + (registered if show_registered else 0) + path_min <= room
+        for column, show in ((REGISTERED, show_registered), (PATH, show_path)):
+            if show == header.isSectionHidden(column):
+                if not show:
+                    self._natural_width(column)  # remember its width before it is hidden
+                header.setSectionHidden(column, not show)
+        self._model.path_column_hidden = not show_path
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().resizeEvent(event)
+        self.fit_columns()
 
     def _on_theme_changed(self, *_args) -> None:
         self.viewport().update()
@@ -539,6 +616,18 @@ class RegisteredFileTable(QTableView):
 
     def history_of(self, record_id: int) -> FileHistory | None:
         return self._model.history_of(record_id)
+
+    def refresh_ages(self) -> None:
+        """Re-read the relative ages of the rows that are on screen (see ``RegisteredFilesModel.refresh_ages``)."""
+        height = self.viewport().height()
+        first = self.rowAt(0)
+        last = self.rowAt(max(0, height - 1))
+        count = self._model.rowCount()
+        self._model.refresh_ages(max(first, 0), count - 1 if last < 0 else last)
+
+    def facts_for(self, record_id: int):
+        """What the list shows in the two verification columns for this file (see ``RegisteredFilesModel.facts_for_id``)."""
+        return self._model.facts_for_id(record_id)
 
     def set_filter(self, text: str, mask: int = 0) -> None:
         self._model.set_filter(text, mask)

@@ -207,31 +207,6 @@ def test_the_rail_and_the_page_area_stay_in_step_and_the_header_names_the_page(w
     assert window._rail.button(1).isChecked() and window._header.title() == _PAGES[1][0]
 
 
-def test_the_page_header_carries_the_two_global_entry_actions(window):
-    actions = [window._header.actions.itemAt(i).widget() for i in range(window._header.actions.count())]
-    assert actions == [window._select_button, window._discover_button]
-
-
-def test_the_single_file_card_appears_only_when_it_has_something_to_do(window, tmp_path):
-    assert window._single_card.isHidden() or not window._single_card.isVisible()  # nothing selected, nothing running
-    path = tmp_path / "a.bin"
-    path.write_bytes(b"abc")
-    window.select_path(str(path))
-    assert window._single_card.isVisibleTo(window)
-    assert window._hash_button.isEnabled()
-
-
-def test_the_details_fold_away_but_the_action_buttons_stay(window, tmp_path):
-    path = tmp_path / "a.bin"
-    path.write_bytes(b"abc")
-    window.select_path(str(path))
-    window._single_toggle.setChecked(True)
-    assert window._single_body.isHidden() and window._single_toggle.text() == "Show details"
-    assert window._hash_button.isVisibleTo(window)  # Calculate, Verify, Cancel and Register are still there
-    window._single_toggle.setChecked(False)
-    assert not window._single_body.isHidden() and window._single_toggle.text() == "Hide details"
-
-
 def test_choosing_a_file_goes_to_the_page_that_shows_it(window, monkeypatch, tmp_path):
     from PySide6.QtWidgets import QFileDialog
 
@@ -241,13 +216,6 @@ def test_choosing_a_file_goes_to_the_page_that_shows_it(window, monkeypatch, tmp
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(path), ""))
     window.choose_file()
     assert window._tabs.currentIndex() == 0 and window._selected_path is not None
-
-
-def test_the_status_and_progress_strip_is_on_every_page_not_inside_a_page(window):
-    for index in range(3):
-        window._tabs.setCurrentIndex(index)
-        assert window._status.isVisibleTo(window)
-    assert window._single_card.isAncestorOf(window._status) is False
 
 
 def test_the_navigation_collapses_in_a_narrow_window_and_returns_when_wide(window):
@@ -278,3 +246,14 @@ def test_without_storage_the_rail_foot_says_so(app, manager):
 def test_the_status_and_hint_text_is_unchanged(window):
     assert "Select a file to review it." in window._status.text()
     assert any("Files are only ever read, never modified." in label.text() for label in window.findChildren(type(window._status)))
+
+
+def test_the_page_header_carries_the_global_entry_actions_and_the_pages_primary_one(window):
+    actions = [window._header.actions.itemAt(i).widget() for i in range(window._header.actions.count())]
+    assert actions == [window._select_button, window._discover_button, window._list_verify_all_button]
+
+
+def test_the_status_line_is_in_the_operation_bar_which_every_page_shows(window):
+    for index in range(3):
+        window._tabs.setCurrentIndex(index)
+        assert window._status.isVisibleTo(window) and window._opbar.isAncestorOf(window._status)
