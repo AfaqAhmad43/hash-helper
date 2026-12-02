@@ -429,3 +429,95 @@ def test_shutdown_after_the_thread_has_failed_refuses_everything_and_still_stops
     with pytest.raises(sqlite3.ProgrammingError):
         store._conn.execute("SELECT 1")  # the connection was closed by the thread that owns it
     assert database.pending == 0
+
+
+# -- identical content written by ANOTHER instance is never claimed as this attempt's ------------------------------------------------------
+
+
+def test_an_identical_baseline_written_by_another_instance_meanwhile_is_unknown(tmp_path, db_path):
+    store, path, record = registered_without_baseline(db_path, tmp_path)
+    other = Store.open(db_path)  # "another instance": a second connection to the same file
+
+    def other_instance_wins_then_this_write_fails(command):
+        other.add_initial_baseline(record.id, hash_file(path))  # identical hash and size, same second
+        raise StorageError("The baseline could not be saved: locked")
+
+    executor = CommandExecutor(store, ExecutorHooks(before=other_instance_wins_then_this_write_fails))
+    reply = executor.execute(1, AddInitialBaseline(record.id, hash_file(path)))
+    assert reply.settled.state is Settle.UNKNOWN  # the content matches, but it cannot be shown to be this attempt's
+    other.close()
+    store.close()
+
+
+def test_an_identical_registration_written_by_another_instance_meanwhile_is_unknown(tmp_path, db_path):
+    store = Store.open(db_path)
+    other = Store.open(db_path)
+    path = make_file(tmp_path)
+
+    def other_instance_wins_then_this_write_fails(command):
+        other.add_registration(hash_file(path))
+        raise StorageError("locked")
+
+    reply = CommandExecutor(store, ExecutorHooks(before=other_instance_wins_then_this_write_fails)).execute(
+        1, AddRegistration(hash_file(path))
+    )
+    assert reply.settled.state is Settle.UNKNOWN
+    other.close()
+    store.close()
+
+
+def test_this_attempts_own_commit_is_still_saved_when_nobody_else_wrote(tmp_path, db_path):
+    store, path, record = registered_without_baseline(db_path, tmp_path)
+    hooks = ExecutorHooks(after_execute=raising(RuntimeError("after the commit")))
+    reply = CommandExecutor(store, hooks).execute(1, AddInitialBaseline(record.id, hash_file(path)))
+    assert reply.settled.state is Settle.SAVED  # an unrelated earlier commit by another connection does not matter
+    store.close()
+
+
+def test_an_unrelated_commit_by_another_instance_makes_a_match_unknown_not_saved(tmp_path, db_path):
+    """Conservative by design: any commit by another connection in the window means this attempt cannot be proven."""
+    store = Store.open(db_path)
+    other = Store.open(db_path)
+    path = make_file(tmp_path)
+    unrelated = make_file(tmp_path, "unrelated.bin", b"zzz")
+
+    def after(command, value):
+        other.add_registration(hash_file(unrelated))  # a different file, written by someone else
+        raise RuntimeError("after the commit")
+
+    reply = CommandExecutor(store, ExecutorHooks(after_execute=after)).execute(1, AddRegistration(hash_file(path)))
+    assert reply.settled.state is Settle.UNKNOWN
+    other.close()
+    store.close()
+
+
+# -- a persistent disk I/O error: the reconciliation read fails too ------------------------------------------------------------------------
+
+
+def test_a_persistent_disk_io_error_leaves_the_outcome_unknown_with_no_retry_and_a_running_thread(app, started, tmp_path):
+    database = started()
+    store = database._executor._store
+    writes, reads = [], []
+    io_error = StorageError("Could not read the Hash-Helper database: disk I/O error")
+
+    def failing_write(result):
+        writes.append(result)
+        raise StorageError("The registration could not be saved (nothing was recorded): disk I/O error")
+
+    def failing_read(path):
+        reads.append(path)
+        raise io_error
+
+    store.add_registration, store.get_by_path = failing_write, failing_read  # the disk keeps failing, for the write AND the check
+    replies = []
+    database.submit(AddRegistration(hash_file(make_file(tmp_path))), replies.append)
+    pump(app, lambda: replies)
+    assert replies[0].settled.state is Settle.UNKNOWN and replies[0].settle_state() == (Settle.UNKNOWN, None)
+    assert len(writes) == 1 and len(reads) == 1  # one write attempt, one check, no retry of either
+    assert database.state is DbState.RUNNING  # a bare I/O error is not a broken connection
+
+    del store.add_registration, store.get_by_path  # the disk recovers: the thread carries on
+    after = []
+    database.submit(ListRegistered(), after.append)
+    pump(app, lambda: after)
+    assert after[0].ok and after[0].value == []  # and nothing was recorded behind anyone's back

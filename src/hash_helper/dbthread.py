@@ -124,6 +124,10 @@ class CommandExecutor:
 
     def execute(self, request_id: int, command: Command) -> Reply:
         started = _utc_now()  # when this attempt began: evidence for telling its baseline from one that was already there
+        # For writes whose "saved" is decided by matching content: what the database file's change counter was when this
+        # attempt began. SQLite does not change it for this connection's own commits, so an unchanged counter afterwards
+        # means no OTHER connection (another instance) committed anything in between.
+        version = self._data_version() if isinstance(command, _CONTENT_MATCHED) else None
         try:
             if self.hooks.before is not None:
                 self.hooks.before(command)
@@ -137,7 +141,7 @@ class CommandExecutor:
                 self.fatal = True
                 settled = Settled(Settle.UNKNOWN) if _settleable(command, error) else None  # a broken connection is not asked
             else:
-                settled = self._settle(command, error, started)
+                settled = self._settle(command, error, started, version)
             return Reply(request_id, error=error, settled=settled)
 
     # -- the store calls (unchanged methods) --------------------------------------------------------------------------------------
@@ -193,7 +197,7 @@ class CommandExecutor:
 
     # -- reconciliation: ask the database what it holds, on this thread, before anything else runs -------------------------------
 
-    def _settle(self, command: Command, error: DbError, started: str) -> Settled | None:
+    def _settle(self, command: Command, error: DbError, started: str, version: int | None) -> Settled | None:
         if not _settleable(command, error):
             return None
         try:
@@ -203,7 +207,7 @@ class CommandExecutor:
                 held = self._store.find_result(command.run)
                 return Settled(Settle.SAVED, held) if held is not None else Settled(Settle.NOT_SAVED)
             if isinstance(command, AddInitialBaseline):
-                return self._settle_baseline(command, started)
+                return self._settle_baseline(command, started, version)
             if isinstance(command, AddRegistration):
                 path, expected = command.result.path, command.result.sha256
             else:  # AddRegistrationWithoutBaseline
@@ -212,30 +216,48 @@ class CommandExecutor:
             if record is None:
                 return Settled(Settle.NOT_SAVED)
             mine = record.baseline_sha256 is None if expected is None else record.baseline_sha256 == expected
-            return Settled(Settle.SAVED if mine else Settle.DIFFERENT, record)
+            if not mine:
+                return Settled(Settle.DIFFERENT, record)
+            # The same content is there, but another instance may have written it: SAVED only if nobody else committed.
+            return Settled(Settle.SAVED, record) if self._unchanged_since(version) else Settled(Settle.UNKNOWN)
         except Exception:  # noqa: BLE001 - any failure to ask means we cannot confirm
             return Settled(Settle.UNKNOWN)
 
-    def _settle_baseline(self, command: AddInitialBaseline, started: str) -> Settled:
+    def _data_version(self) -> int | None:
+        try:
+            return self._store._conn.execute("PRAGMA data_version").fetchone()[0]
+        except Exception:  # noqa: BLE001 - without it, a match can never be claimed as this attempt's
+            return None
+
+    def _unchanged_since(self, version: int | None) -> bool:
+        """True only when it is certain that no other connection committed since ``version`` was read."""
+        return version is not None and self._data_version() == version
+
+    def _settle_baseline(self, command: AddInitialBaseline, started: str, version: int | None) -> Settled:
         """A baseline is SAVED only when the evidence says THIS attempt wrote it.
 
-        The operation only succeeds when the registration had no baseline, so a baseline that is there afterwards was
-        created after this attempt began (same hash, same size, stamped no earlier than ``started``) or by someone else.
-        Anything that cannot be shown to be this attempt's is DIFFERENT and is never claimed. The one thing the database
-        cannot tell apart is another instance writing the identical baseline in the same second: the stored baseline is
-        then exactly the one asked for, but this attempt is still not claimed to be its author.
+        The operation only succeeds when the registration had no baseline, so a baseline that is there afterwards has this
+        attempt's hash and size and was stamped no earlier than ``started``, or it is not this attempt's (DIFFERENT).
+        Matching content is still not proof: another instance could have written the identical baseline in the same
+        second. So SAVED also needs the database to show that nobody else committed since the attempt began; otherwise the
+        answer is UNKNOWN, never a claim.
         """
         record = self._store.get_by_path(command.result.path)
         if record is None or record.baseline_sha256 is None:
             return Settled(Settle.NOT_SAVED)
-        ours = (
+        matches = (
             record.id == command.file_id
             and record.baseline_sha256 == command.result.sha256
             and record.baseline_size_bytes == command.result.size
             and record.baseline_created_at is not None
             and record.baseline_created_at >= started
         )
-        return Settled(Settle.SAVED if ours else Settle.DIFFERENT, record)
+        if not matches:
+            return Settled(Settle.DIFFERENT, record)
+        return Settled(Settle.SAVED, record) if self._unchanged_since(version) else Settled(Settle.UNKNOWN)
+
+
+_CONTENT_MATCHED = (AddRegistration, AddRegistrationWithoutBaseline, AddInitialBaseline)
 
 
 def _settleable(command: Command, error: DbError) -> bool:
