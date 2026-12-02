@@ -67,6 +67,7 @@ from .dbcommands import (
     GetByPath,
     Reply,
     Settle,
+    without_nothing_recorded,
 )
 from .dbthread import as_database
 from .storage import RegisteredFile
@@ -257,6 +258,8 @@ class BatchRegistrar(QObject):
             state = Settle.NOT_SAVED if never_ran else Settle.UNKNOWN
         else:
             state = settled.state
+        if state is not Settle.NOT_SAVED:
+            message = without_nothing_recorded(message)  # only a confirmed "not saved" may say nothing was recorded
         if state is Settle.UNKNOWN:
             self._record(FileOutcome(
                 path, STORAGE_FAILED,

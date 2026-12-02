@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import itertools
 import os
+from collections import deque
 import queue
 import sqlite3
 import threading
@@ -62,10 +63,12 @@ from .dbcommands import (
     Settle,
     Settled,
 )
-from .storage import StorageError, Store
+from .storage import StorageError, Store, _utc_now
 
 SHUTDOWN_WARNING_SECONDS = 10.0
 START_TIMEOUT_SECONDS = 60.0
+START_ABANDON_GRACE_SECONDS = 5.0  # how long a timed-out start waits for its thread to notice and leave
+_ABANDONED_THREADS: list = []  # keeps a still-running timed-out thread alive until it leaves by itself
 
 _FATAL_MARKERS = (
     "database disk image is malformed",
@@ -120,6 +123,7 @@ class CommandExecutor:
         self.fatal = False  # set when a fatal connection error was seen
 
     def execute(self, request_id: int, command: Command) -> Reply:
+        started = _utc_now()  # when this attempt began: evidence for telling its baseline from one that was already there
         try:
             if self.hooks.before is not None:
                 self.hooks.before(command)
@@ -133,7 +137,7 @@ class CommandExecutor:
                 self.fatal = True
                 settled = Settled(Settle.UNKNOWN) if _settleable(command, error) else None  # a broken connection is not asked
             else:
-                settled = self._settle(command, error)
+                settled = self._settle(command, error, started)
             return Reply(request_id, error=error, settled=settled)
 
     # -- the store calls (unchanged methods) --------------------------------------------------------------------------------------
@@ -189,7 +193,7 @@ class CommandExecutor:
 
     # -- reconciliation: ask the database what it holds, on this thread, before anything else runs -------------------------------
 
-    def _settle(self, command: Command, error: DbError) -> Settled | None:
+    def _settle(self, command: Command, error: DbError, started: str) -> Settled | None:
         if not _settleable(command, error):
             return None
         try:
@@ -198,6 +202,8 @@ class CommandExecutor:
             if isinstance(command, RecordResult):
                 held = self._store.find_result(command.run)
                 return Settled(Settle.SAVED, held) if held is not None else Settled(Settle.NOT_SAVED)
+            if isinstance(command, AddInitialBaseline):
+                return self._settle_baseline(command, started)
             if isinstance(command, AddRegistration):
                 path, expected = command.result.path, command.result.sha256
             else:  # AddRegistrationWithoutBaseline
@@ -210,12 +216,33 @@ class CommandExecutor:
         except Exception:  # noqa: BLE001 - any failure to ask means we cannot confirm
             return Settled(Settle.UNKNOWN)
 
+    def _settle_baseline(self, command: AddInitialBaseline, started: str) -> Settled:
+        """A baseline is SAVED only when the evidence says THIS attempt wrote it.
+
+        The operation only succeeds when the registration had no baseline, so a baseline that is there afterwards was
+        created after this attempt began (same hash, same size, stamped no earlier than ``started``) or by someone else.
+        Anything that cannot be shown to be this attempt's is DIFFERENT and is never claimed. The one thing the database
+        cannot tell apart is another instance writing the identical baseline in the same second: the stored baseline is
+        then exactly the one asked for, but this attempt is still not claimed to be its author.
+        """
+        record = self._store.get_by_path(command.result.path)
+        if record is None or record.baseline_sha256 is None:
+            return Settled(Settle.NOT_SAVED)
+        ours = (
+            record.id == command.file_id
+            and record.baseline_sha256 == command.result.sha256
+            and record.baseline_size_bytes == command.result.size
+            and record.baseline_created_at is not None
+            and record.baseline_created_at >= started
+        )
+        return Settled(Settle.SAVED if ours else Settle.DIFFERENT, record)
+
 
 def _settleable(command: Command, error: DbError) -> bool:
     """Writes whose outcome the controllers report from what the database holds. A plain "already registered" is final."""
     if error.kind in (ErrorKind.ALREADY_REGISTERED, ErrorKind.BASELINE_EXISTS, ErrorKind.NOT_REGISTERED, ErrorKind.NO_BASELINE):
         return False
-    return isinstance(command, (RecordResult, AddRegistration, AddRegistrationWithoutBaseline))
+    return isinstance(command, (RecordResult, AddRegistration, AddRegistrationWithoutBaseline, AddInitialBaseline))
 
 
 # -- the facade the UI uses --------------------------------------------------------------------------------------------------------
@@ -249,6 +276,8 @@ class _DatabaseBase(QObject):
         self._state = DbState.NEW
         self._ids = itertools.count(1)
         self._callbacks: dict[int, Callable[[Reply], None]] = {}
+        self._order: deque[int] = deque()  # submitted, not yet delivered: replies are handed out strictly in this order
+        self._arrived: dict[int, Reply] = {}  # replies that came before an earlier request's reply
         self._pending = 0
         self._fatal_message: str | None = None
         self._warned = False
@@ -285,6 +314,7 @@ class _DatabaseBase(QObject):
         """Queue a command and return at once. ``on_done(reply)`` is called on the UI thread, exactly once, in FIFO order."""
         request_id = next(self._ids)
         self._pending += 1
+        self._order.append(request_id)
         if on_done is not None:
             self._callbacks[request_id] = on_done
         refusal = self._refusal(must_run)
@@ -310,7 +340,17 @@ class _DatabaseBase(QObject):
         raise NotImplementedError
 
     def _handle_reply(self, reply: Reply) -> None:
-        """On the UI thread: call the callback, THEN count the command as finished, so that a follow-up submitted from
+        """On the UI thread: hand replies out in SUBMISSION order. A reply that arrives early (a refusal is produced on the
+        UI thread and can arrive before the database thread has answered an earlier command) waits for the ones before it."""
+        if reply.request_id not in self._order:  # not one of ours to order (defensive); never lose a reply
+            self._dispatch(reply)
+            return
+        self._arrived[reply.request_id] = reply
+        while self._order and self._order[0] in self._arrived:
+            self._dispatch(self._arrived.pop(self._order.popleft()))
+
+    def _dispatch(self, reply: Reply) -> None:
+        """Call the callback, THEN count the command as finished, so that a follow-up submitted from
         the callback keeps the database from looking idle in between."""
         callback = self._callbacks.pop(reply.request_id, None)
         try:
@@ -421,6 +461,8 @@ class Database(_DatabaseBase):
         self._queue: queue.Queue = queue.Queue()
         self._thread = _DbThread(self)
         self._ready = threading.Event()
+        self._abandoned = threading.Event()  # set when start() timed out: the thread must not keep (or open) a connection
+        self._start_lock = threading.Lock()
         self._open_error: StorageError | None = None
         self._executor: CommandExecutor | None = None
         self._shutting_down = False  # read by the database thread: queued reads are answered "shutdown" without running
@@ -441,7 +483,16 @@ class Database(_DatabaseBase):
         self._set_state(DbState.STARTING)
         self._thread.start()
         if not self._ready.wait(timeout):
-            raise StorageError("The database did not open in time.")
+            with self._start_lock:
+                timed_out = not self._ready.is_set()  # it may have become ready just now: then it is simply started
+                if timed_out:
+                    self._abandoned.set()  # the thread must never go on to use a connection nobody is waiting for
+            if timed_out:
+                self._set_state(DbState.FAILED)
+                self._fatal_message = "The database did not open in time."
+                if not self._thread.wait(int(START_ABANDON_GRACE_SECONDS * 1000)):
+                    _ABANDONED_THREADS.append(self._thread)  # a QThread must not be destroyed while it still runs
+                raise StorageError(self._fatal_message)
         if self._open_error is not None:
             self._thread.wait()
             self._set_state(DbState.FAILED)
@@ -452,6 +503,8 @@ class Database(_DatabaseBase):
     # -- the database thread ---------------------------------------------------------------------------------------------------
 
     def _run_loop(self) -> None:
+        if self._abandoned.is_set():
+            return
         try:
             store = Store.open(self._path)
         except StorageError as exc:
@@ -462,8 +515,12 @@ class Database(_DatabaseBase):
             self._open_error = StorageError(f"The database could not be opened: {exc}")
             self._ready.set()
             return
-        self._executor = CommandExecutor(store, self._hooks)
-        self._ready.set()
+        with self._start_lock:
+            if self._abandoned.is_set():  # start() gave up while this was opening: close it, serve nothing
+                store.close()
+                return
+            self._executor = CommandExecutor(store, self._hooks)
+            self._ready.set()
         failed = False
         try:
             while True:

@@ -79,6 +79,7 @@ from .dbcommands import (
     RecordResult,
     Reply,
     Settle,
+    without_nothing_recorded,
 )
 from .dbthread import DbState, as_database
 from .discovery import DiscoveryResult
@@ -1374,12 +1375,21 @@ class MainWindow(QMainWindow):
         self._db_call(AddRegistrationWithoutBaseline(path, info.st_size), self._without_baseline_saved)
 
     def _without_baseline_saved(self, reply: Reply) -> None:
+        late = ""
         if not reply.ok:
             if reply.error.kind is ErrorKind.ALREADY_REGISTERED:
                 self._status.setText(reply.error.message)
-            else:
-                self._status.setText(f"Registration failed: {reply.error.message}")
-            return
+                return
+            state, held, text = self._failed_write_text(
+                reply, "Registration", "the registration",
+                "The file already has a different registration, which was not changed by this action.",
+            )
+            if state is not Settle.SAVED or held is None:
+                if state is not Settle.NOT_SAVED:
+                    self.refresh_list()
+                self._status.setText(text)
+                return
+            reply, late = Reply(reply.request_id, value=held), text
         record = reply.value
         self._digest.clear()
         self.refresh_list()  # the new file appears in the list as UNVERIFIED
@@ -1391,7 +1401,7 @@ class MainWindow(QMainWindow):
         self._status.setText(
             "Registered without a baseline. The file's contents were not read and no baseline "
             "was created. Its status is UNVERIFIED: meaningful integrity verification requires "
-            "an explicitly authorized trusted baseline."
+            "an explicitly authorized trusted baseline." + late
         )
         self._update_buttons()
 
@@ -1659,15 +1669,44 @@ class MainWindow(QMainWindow):
             return
         self._db_call(AddInitialBaseline(record.id, result), self._baseline_saved)
 
+    def _failed_write_text(self, reply: Reply, action: str, what: str, different: str) -> tuple[Settle, object | None, str]:
+        """What to tell the user after a write that raised, from what the database says it holds (never from the error alone).
+
+        ``what`` names the thing in "whether <what> was saved". Only a CONFIRMED "not saved" says nothing was recorded.
+        """
+        state, held = reply.settle_state()
+        message = reply.error.message
+        if state is Settle.NOT_SAVED:
+            return state, held, f"{action} failed: {_sentence(message)} Nothing was recorded."
+        problem = _sentence(without_nothing_recorded(message))  # the store's own "nothing was recorded" is not confirmed here
+        if state is Settle.SAVED:
+            return state, held, f" An error was reported after it was saved ({problem.rstrip('.')}), but the database holds it."
+        if state is Settle.DIFFERENT:
+            return state, held, f"{action} reported an error: {problem} {different}"
+        return state, held, (
+            f"{action} failed: {problem} The database could not be read afterwards to check, so it is not known "
+            f"whether {what} was saved. Refresh the list to see what it holds."
+        )
+
     def _baseline_saved(self, reply: Reply) -> None:
+        late = ""
         if not reply.ok:
             self._digest.clear()
             if reply.error.kind is ErrorKind.BASELINE_EXISTS:
                 self.refresh_list()
                 self._status.setText(reply.error.message)
-            else:
-                self._status.setText(f"Baseline creation failed: {_sentence(reply.error.message)} Nothing was recorded.")
-            return
+                return
+            state, held, text = self._failed_write_text(
+                reply, "Baseline creation", "the baseline",
+                "The file's baseline there cannot be shown to come from this action, so it is not reported as created "
+                "and was not changed by it.",
+            )
+            if state is not Settle.SAVED or held is None:
+                if state is not Settle.NOT_SAVED:
+                    self.refresh_list()  # show what the database holds now
+                self._status.setText(text)
+                return
+            reply, late = Reply(reply.request_id, value=held), text  # saved: show it as created, with the note
         updated = reply.value
         self.refresh_list()
         self._list.select_id(updated.id)
@@ -1679,7 +1718,7 @@ class MainWindow(QMainWindow):
         )
         self._status.setText(
             "Baseline created. The file's current SHA-256 is now its trusted baseline. "
-            "It has not been verified yet, so its status is UNVERIFIED; you can verify it now."
+            "It has not been verified yet, so its status is UNVERIFIED; you can verify it now." + late
         )
 
     def _persist_registration(self, result: HashResult) -> None:
@@ -1689,13 +1728,22 @@ class MainWindow(QMainWindow):
         self._db_call(AddRegistration(result), self._registration_saved)
 
     def _registration_saved(self, reply: Reply) -> None:
+        late = ""
         if not reply.ok:
             self._digest.clear()
             if reply.error.kind is ErrorKind.ALREADY_REGISTERED:
                 self._status.setText(reply.error.message)
-            else:
-                self._status.setText(f"Registration failed: {reply.error.message}")
-            return
+                return
+            state, held, text = self._failed_write_text(
+                reply, "Registration", "the registration",
+                "The file already has a different registration, which was not changed by this action.",
+            )
+            if state is not Settle.SAVED or held is None:
+                if state is not Settle.NOT_SAVED:
+                    self.refresh_list()
+                self._status.setText(text)
+                return
+            reply, late = Reply(reply.request_id, value=held), text
         record = reply.value
         self.refresh_list()  # show the new registration in the list
         self._list.select_id(record.id)
@@ -1707,7 +1755,7 @@ class MainWindow(QMainWindow):
         )
         self._status.setText(
             "Registered. The initial SHA-256 baseline was created and saved. "
-            "The file has not been verified yet, so its status is UNVERIFIED."
+            "The file has not been verified yet, so its status is UNVERIFIED." + late
         )
 
     @Slot(str, str)

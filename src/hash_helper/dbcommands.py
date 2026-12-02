@@ -10,6 +10,7 @@ interrupted by the database thread, because a transaction cannot be interrupted 
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 
@@ -228,3 +229,23 @@ class Reply:
     @property
     def ok(self) -> bool:
         return self.error is None
+
+    def settle_state(self) -> tuple[Settle, object | None]:
+        """What a FAILED write left behind, as far as it is known: ``(state, stored row or None)``.
+
+        A command that never ran (the application is closing, or the database thread has failed) saved nothing. A write
+        that ran and was not (or could not be) asked about is UNKNOWN: no claim either way.
+        """
+        if self.settled is not None:
+            return self.settled.state, self.settled.value
+        if self.error is not None and self.error.kind in (ErrorKind.SHUTDOWN, ErrorKind.UNAVAILABLE):
+            return Settle.NOT_SAVED, None
+        return Settle.UNKNOWN, None
+
+
+_NOTHING_RECORDED = re.compile(r"\s*\(nothing was recorded\)|\s*Nothing was recorded\.", re.IGNORECASE)
+
+
+def without_nothing_recorded(message: str) -> str:
+    """A store message minus its "nothing was recorded" claim, for when the database has not confirmed that."""
+    return _NOTHING_RECORDED.sub("", message)

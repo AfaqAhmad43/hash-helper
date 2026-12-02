@@ -366,12 +366,15 @@ def test_shutdown_lets_the_write_in_flight_and_queued_writes_finish_and_answers_
     database.submit(ListRegistered(), lambda r: replies.setdefault("new read", r))  # no longer accepted
     database.submit(EndVerification(None, "cancelled"), lambda r: replies.setdefault("must run", r), must_run=True)
     database.finish_when_idle()
-    pump(app, lambda: "new read" in replies)
-    assert replies["new read"].error.kind is ErrorKind.SHUTDOWN
+    for _ in range(50):
+        app.processEvents()
+        time.sleep(0.002)
+    assert "new read" not in replies  # the refusal waits its turn behind the earlier write that is still running
     assert database.state is DbState.SHUTTING_DOWN and not stopped  # never stops while a write may be running
 
     gate.release.set()
     pump(app, lambda: database.state is DbState.STOPPED)
+    assert replies["new read"].error.kind is ErrorKind.SHUTDOWN
     assert stopped == [True]
     assert replies["first"].ok and replies["queued write"].ok  # writes always run to their end
     assert replies["queued read"].error.kind is ErrorKind.SHUTDOWN  # a read that had not started is not run
