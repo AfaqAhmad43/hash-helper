@@ -295,12 +295,41 @@ def table_counts(conn: sqlite3.Connection) -> dict:
     return {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in COUNTED_TABLES if t in present}
 
 
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_HEADER_BYTES = 100  # the size of a SQLite database file header
+
+
+def check_header(path: Path) -> None:
+    """Read the SQLite header straight from the file, BEFORE SQLite is allowed to open it. Raises BackupFailed.
+
+    Bytes 18 and 19 are the file's write and read format versions: 1, 1 is rollback-journal mode (what every Hash-Helper
+    database and backup uses) and 2, 2 is WAL mode. SQLite creates ``-wal`` and ``-shm`` files beside a WAL-mode database even
+    when it is opened read-only, which would modify the folder the candidate is in; so a WAL-mode (or any other unexpected)
+    candidate is refused here, without a connection ever being made. Nothing is written.
+    """
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(_HEADER_BYTES)
+    except OSError:
+        raise BackupFailed("the file could not be read") from None
+    if len(header) < _HEADER_BYTES:
+        raise BackupFailed("it is too short to have a SQLite database header")
+    if header[:16] != _SQLITE_MAGIC:
+        raise BackupFailed("it is not a SQLite database (its header is not one)")
+    if header[18] == 2 and header[19] == 2:
+        raise BackupFailed("it is a WAL-mode database; Hash-Helper backups are not, and opening it could create extra files")
+    if header[18] != 1 or header[19] != 1:
+        raise BackupFailed("its journal format is not the rollback-journal format Hash-Helper backups use")
+
+
 def inspect_database(path: Path, cancel: threading.Event | None = None) -> DatabaseFacts:
     """Open ``path`` READ-ONLY and check it against its OWN schema version. Raises BackupFailed or BackupCancelled.
 
     Checks the schema version (supported, not newer), the objects and protections that version requires, SQLite's own
-    integrity check and the foreign keys, and counts the records. Nothing is written, not even a journal.
+    integrity check and the foreign keys, and counts the records. Nothing is written, not even a journal. The file's header
+    is checked first (``check_header``), so a WAL-mode candidate is never opened.
     """
+    check_header(path)
     try:
         conn = _connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     except sqlite3.Error:

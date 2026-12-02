@@ -487,6 +487,160 @@ def test_a_hard_stop_between_the_two_renames_leaves_an_incomplete_backup_never_a
     assert snapshot(dest) == before  # looking at it changed nothing
 
 
+# -- the header is checked BEFORE SQLite opens a candidate (WAL-mode files) -------------------------------------------------------------
+
+
+def header_of(path):
+    with open(path, "rb") as handle:
+        return handle.read(100)
+
+
+def refresh_manifest(path):
+    """Rewrite the manifest beside ``path`` so that it agrees with the file as it now is (size and digest)."""
+    manifest = path.with_name(path.name + ".manifest.json")
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    digest, size = backup.file_sha256(path)
+    document.update(sha256=digest, size=size)
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+
+
+def set_journal_bytes(path, write_version, read_version):
+    data = bytearray(path.read_bytes())
+    data[18], data[19] = write_version, read_version
+    path.write_bytes(bytes(data))
+    refresh_manifest(path)
+
+
+def wal_candidate(store, dest):
+    """A real backup turned into a WAL-mode database (the mode is persistent in the file header), with a manifest that matches."""
+    path = __import__("pathlib").Path(make_backup(store, dest).path)
+    conn = sqlite3.connect(path, isolation_level=None)
+    assert conn.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    conn.close()  # a clean close removes -wal and -shm, leaving the WAL flag in the header
+    assert header_of(path)[18:20] == bytes([2, 2])
+    assert not any(n.endswith(("-wal", "-shm")) for n in listing(dest))
+    refresh_manifest(path)
+    return path
+
+
+class OpenedByMistake(AssertionError):
+    pass
+
+
+def forbid_sqlite_connections(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise OpenedByMistake("SQLite must not be allowed to open this candidate")
+
+    monkeypatch.setattr(backup, "_connect", refuse)
+
+
+def test_the_control_opening_a_wal_candidate_read_only_really_does_create_sidecars(store, dest, tmp_path):
+    """Why the fix matters: this is what SQLite does to a WAL-mode candidate's folder if it is allowed to open it."""
+    path = wal_candidate(store, dest)
+    scratch = tmp_path / "scratch-copy"
+    scratch.mkdir()
+    copy = scratch / path.name
+    copy.write_bytes(path.read_bytes())
+    conn = sqlite3.connect(copy.resolve().as_uri() + "?mode=ro", uri=True)
+    conn.execute("SELECT count(*) FROM sqlite_master").fetchall()
+    assert sorted(n for n in listing(scratch) if n.endswith(("-wal", "-shm"))) == [copy.name + "-shm", copy.name + "-wal"]
+    conn.close()
+
+
+def test_a_wal_mode_candidate_with_a_matching_manifest_is_rejected_before_sqlite_opens_it(store, dest, monkeypatch):
+    path = wal_candidate(store, dest)
+    forbid_sqlite_connections(monkeypatch)  # any connection attempt would raise OpenedByMistake and fail this test
+    before = snapshot(dest)
+    result = backup.validate_backup(path, backup.KIND_MANUAL)
+    assert not result.valid and "WAL" in result.reason
+    assert snapshot(dest) == before  # same names, same bytes, same modification times: nothing was created or changed
+    assert [n for n in listing(dest) if n.endswith(("-wal", "-shm", "-journal"))] == []
+    scan = backup.scan_folder(dest, backup.KIND_MANUAL)  # discovery never opens a database at all
+    assert [e.name for e in scan.backups] == [path.name] and snapshot(dest) == before
+
+
+def test_inspecting_a_wal_mode_candidate_directly_is_refused_without_a_connection(store, dest, monkeypatch):
+    path = wal_candidate(store, dest)
+    forbid_sqlite_connections(monkeypatch)
+    before = snapshot(dest)
+    with pytest.raises(backup.BackupFailed, match="WAL-mode"):
+        backup.inspect_database(path)
+    assert snapshot(dest) == before
+
+
+def test_a_backup_being_made_is_checked_the_same_way(store, dest, monkeypatch):
+    """Creation validates its own copy through the same path, so a copy would be refused the same way (and removed)."""
+    seen = []
+    real = backup.check_header
+    monkeypatch.setattr(backup, "check_header", lambda path: (seen.append(path.name), real(path))[1])
+    assert make_backup(store, dest).state == backup.STATE_CREATED
+    assert seen and seen[0].endswith(".partial")  # the header is read before the copy is opened
+
+
+@pytest.mark.parametrize("content, reason", [
+    (b"", "too short"),
+    (b"SQLite format 3\x00" + b"\x00" * 20, "too short"),  # truncated inside the header
+    (b"SQLite format 3\x00" + b"\x01" * 83, "too short"),  # one byte short of a full header
+    (b"this is not a database " * 20, "not a SQLite database"),
+    (b"SQLite format 4\x00" + b"\x01" * 100, "not a SQLite database"),
+])
+def test_truncated_and_malformed_headers_are_rejected_safely(dest, monkeypatch, content, reason):
+    name = backup.backup_name("2026-01-01T00:00:00+00:00", backup.KIND_MANUAL)
+    path = dest / name
+    path.write_bytes(content)
+    digest, size = backup.file_sha256(path)
+    manifest = backup.Manifest(name, size, digest, "2026-01-01T00:00:00+00:00", "t", 6, backup.KIND_MANUAL, {}, False)
+    (dest / (name + ".manifest.json")).write_bytes(manifest.to_json_bytes())
+    forbid_sqlite_connections(monkeypatch)
+    before = snapshot(dest)
+    result = backup.validate_backup(path, backup.KIND_MANUAL)
+    assert not result.valid and reason in result.reason
+    assert snapshot(dest) == before
+
+
+@pytest.mark.parametrize("write_version, read_version", [(1, 2), (2, 1), (3, 3), (0, 0), (255, 255)])
+def test_any_header_that_is_not_the_rollback_journal_format_is_rejected(store, dest, monkeypatch, write_version, read_version):
+    path = __import__("pathlib").Path(make_backup(store, dest).path)
+    set_journal_bytes(path, write_version, read_version)
+    forbid_sqlite_connections(monkeypatch)
+    before = snapshot(dest)
+    result = backup.validate_backup(path, backup.KIND_MANUAL)
+    assert not result.valid and "journal format" in result.reason
+    assert snapshot(dest) == before
+
+
+def test_a_file_that_cannot_be_read_is_rejected_safely(tmp_path):
+    with pytest.raises(backup.BackupFailed, match="could not be read"):
+        backup.check_header(tmp_path)  # a folder: opening it for reading fails
+    with pytest.raises(backup.BackupFailed, match="could not be read"):
+        backup.check_header(tmp_path / "missing.sqlite")
+
+
+def test_a_valid_rollback_journal_candidate_still_goes_through_normal_validation(store, db_path, dest, tmp_path, monkeypatch):
+    build_every_kind(store, tmp_path)
+    path = __import__("pathlib").Path(make_backup(store, dest).path)
+    assert header_of(path)[18:20] == bytes([1, 1])
+    opened = []
+    real = backup._connect
+    monkeypatch.setattr(backup, "_connect", lambda *a, **k: (opened.append(1), real(*a, **k))[1])
+    before = snapshot(dest)
+    result = backup.validate_backup(path, backup.KIND_MANUAL)
+    assert result == backup.ValidationResult(True, None, SCHEMA_VERSION, backup.COMPAT_CURRENT)
+    assert opened  # it was opened (read-only) and fully checked, as before
+    assert snapshot(dest) == before and not any(n.endswith(("-wal", "-shm", "-journal")) for n in listing(dest))
+
+
+def test_an_older_supported_schema_safety_copy_still_validates(db_path, tmp_path):
+    populated(db_path, tmp_path)
+    make_v4(db_path)
+    s = Store.open(db_path)
+    copy = __import__("pathlib").Path(s.safety_copy.path)
+    s.close()
+    assert header_of(copy)[18:20] == bytes([1, 1])
+    result = backup.validate_backup(copy, backup.KIND_PRE_MIGRATION)
+    assert result.valid and result.schema_version == 4 and result.compatibility == backup.COMPAT_OLDER
+
+
 def test_a_sqlite_error_from_the_copy_is_contained_not_raised(store, dest, monkeypatch):
     def refuse(path, cancel=None):
         raise sqlite3.DatabaseError("database disk image is malformed")
