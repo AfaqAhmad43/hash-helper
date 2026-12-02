@@ -456,6 +456,37 @@ def test_a_manifest_that_cannot_be_published_removes_only_this_operations_files(
     assert [n for n in listing(dest) if n.endswith(".sqlite")] == []  # an unpublished backup is not left lying around
 
 
+def test_a_hard_stop_between_the_two_renames_leaves_an_incomplete_backup_never_a_valid_one(store, dest, monkeypatch):
+    """The backup file is renamed into place first and the manifest last. If the process dies between the two (nothing gets to
+    clean up: a BaseException is not caught), what is left must never be mistaken for a valid backup."""
+
+    class HardStop(BaseException):
+        pass
+
+    real = os.rename
+
+    def rename(src, dst):
+        real(src, dst)
+        if not str(dst).endswith(".manifest.json"):
+            raise HardStop()  # the backup file is in its final place; the manifest has not been published
+
+    monkeypatch.setattr(backup.os, "rename", rename)
+    with pytest.raises(HardStop):
+        make_backup(store, dest)
+    monkeypatch.undo()
+    names = listing(dest)
+    (sqlite_name,) = [n for n in names if n.endswith(".sqlite")]
+    assert [n for n in names if n.endswith(".manifest.json")] == []  # no published manifest
+    assert any(n.endswith(".manifest.json.partial") for n in names)  # only the unpublished one
+    before = snapshot(dest)
+    scan = backup.scan_folder(dest, backup.KIND_MANUAL)
+    assert scan.backups == []  # not recognised as a backup
+    assert {e.name: e.state for e in scan.entries}[sqlite_name] == backup.STATE_INCOMPLETE
+    result = backup.validate_backup(dest / sqlite_name, backup.KIND_MANUAL)
+    assert not result.valid and "manifest" in result.reason
+    assert snapshot(dest) == before  # looking at it changed nothing
+
+
 def test_a_sqlite_error_from_the_copy_is_contained_not_raised(store, dest, monkeypatch):
     def refuse(path, cancel=None):
         raise sqlite3.DatabaseError("database disk image is malformed")
@@ -751,7 +782,11 @@ def test_a_link_to_somewhere_else_is_not_followed(store, dest, tmp_path):
     try:
         os.symlink(secret, link)
     except (OSError, NotImplementedError):
-        pytest.skip("symbolic links are not permitted here")
+        pytest.skip(
+            "NOT VERIFIED HERE: creating a symbolic link needs Developer Mode or an elevated session on Windows. Run this "
+            "test where links are allowed before treating real-link coverage as verified; "
+            "test_a_reparse_point_is_never_treated_as_a_plain_file covers the same check by simulation only."
+        )
     (dest / (link.name + ".manifest.json")).write_bytes(encode({**good_manifest(), "file": link.name}))
     scan = backup.scan_folder(dest, backup.KIND_MANUAL)
     entry = next(e for e in scan.entries if e.name == link.name)

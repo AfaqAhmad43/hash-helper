@@ -135,6 +135,8 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pytest
 ```
 
+Three tests are skipped on a machine where Windows will not create symbolic links (it needs Developer Mode or an elevated session): one in `tests/test_discovery.py`, one in `tests/test_storage.py`, and the real-link case in `tests/test_backup.py`. Their coverage is **not verified on such a machine** and they should be run where links are allowed; for backups, `test_a_reparse_point_is_never_treated_as_a_plain_file` covers the same check by simulation only.
+
 Tests use only synthetic files and disposable databases in temporary directories, and the GUI tests run on Qt's offscreen platform.
 
 To measure the Registered files list with a large library (100,000 synthetic registered files by default, in a disposable database that is deleted afterwards; no real file or real library is touched), run:
