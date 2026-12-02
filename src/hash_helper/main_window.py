@@ -692,11 +692,13 @@ class MainWindow(QMainWindow):
         """Is there a usable database? (None when storage could not be opened; unusable once the thread has failed.)"""
         return self._db is not None and self._db.state is not DbState.FAILED
 
-    def _db_call(self, command, handler, *, must_run: bool = False) -> None:
+    def _db_call(self, command, handler, *, must_run: bool = False, when_closing=None) -> None:
         """Submit a command; ``handler(reply)`` runs on the UI thread. The window counts as busy until the reply.
 
         The count drops BEFORE the handler runs, so a handler can start the next step (or the next command) at once;
-        replies that arrive after the window began closing are discarded, except for ``must_run`` ones.
+        replies that arrive after the window began closing are discarded, except for ``must_run`` ones. A command that
+        CREATES something which must be finished (a verification run) passes ``when_closing(reply)``, which then runs
+        instead, so that it can be wound up.
         """
         self._db_ops += 1
 
@@ -705,6 +707,8 @@ class MainWindow(QMainWindow):
             try:
                 if not self._closing or must_run:
                     handler(reply)
+                elif when_closing is not None:
+                    when_closing(reply)
             finally:
                 if not self._closing:
                     self._update_buttons()
@@ -955,6 +959,7 @@ class MainWindow(QMainWindow):
         self._db_call(
             BeginVerification(record.id, record.baseline_sha256 or ""),
             lambda reply: self._verify_after_begin(record, reply),
+            when_closing=lambda reply: self._end_begun_run(reply.value if reply.ok else None),
         )
 
     def _verify_after_begin(self, record: RegisteredFile, reply: Reply) -> None:
@@ -1031,7 +1036,20 @@ class MainWindow(QMainWindow):
 
     def _start_multi_verification(self, ids: list[int]) -> None:
         """Preflight and start. Registrations and baselines are re-read inside the start transaction."""
-        self._db_call(BeginMultiVerification(tuple(ids)), lambda reply: self._multi_started(ids, reply))
+        self._db_call(
+            BeginMultiVerification(tuple(ids)),
+            lambda reply: self._multi_started(ids, reply),
+            when_closing=lambda reply: self._end_begun_run(
+                reply.value.targets[0].run if reply.ok and reply.value.run_id is not None else None
+            ),
+        )
+
+    def _end_begun_run(self, run: VerificationRun | None) -> None:
+        """The window began closing before a run's start was answered: that run exists in the database, nobody is going to
+        verify it, so it is ended as cancelled (a must-run command: accepted, and waited for, during shutdown). A start that
+        failed or created no run has nothing to end."""
+        if run is not None and self._db is not None:
+            self._db.submit(EndVerification(run, END_CANCELLED), None, must_run=True)
 
     def _multi_started(self, ids: list[int], reply: Reply) -> None:
         if not reply.ok:

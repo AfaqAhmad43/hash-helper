@@ -14,10 +14,11 @@ from PySide6.QtWidgets import QApplication
 
 from db_support import close_window, pump, start_database, stop_database
 from hash_helper import main_window
-from hash_helper.dbcommands import ListRegistered, LoadList, RecordResult
+from hash_helper.dbcommands import BeginMultiVerification, BeginVerification, EndVerification, ListRegistered, LoadList, RecordResult, RunDetail
 from hash_helper.dbthread import DbState, ExecutorHooks
+from hash_helper.history_view import VerificationHistoryView
 from hash_helper.main_window import MainWindow
-from hash_helper.storage import END_CANCELLED, END_COMPLETED, Store
+from hash_helper.storage import END_CANCELLED, END_COMPLETED, StorageError, Store
 from multi_support import make_library
 
 
@@ -203,3 +204,134 @@ def test_a_process_killed_in_the_middle_of_a_transaction_leaves_nothing_half_sav
     assert check._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     check.close()
 
+
+
+# -- closing while a run's start is still being answered ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("multi", [False, True], ids=["single-file", "multi-file"])
+def test_a_run_started_while_the_window_closes_is_ended_as_cancelled_before_the_thread_stops(app, tmp_path, db_path, multi):
+    store = Store.open(db_path)
+    library = make_library(store, tmp_path, [("a.bin", b"abc", True)])
+    path = str(library["a.bin"][1])
+    store.close()
+    seen = []
+    gate = Gate(BeginVerification, BeginMultiVerification)
+
+    def hook(command):
+        seen.append(type(command).__name__)
+        gate(command)
+
+    database = start_database(db_path, hooks=ExecutorHooks(before=hook))
+    window = window_over(app, database)
+    if multi:
+        window.verify_all_registered()
+    else:
+        window.select_path(path)
+        window.verify_selected()
+    pump(app, lambda: gate.entered.is_set())  # the run is being created on the database thread
+    window.close()
+    assert window.isVisible() and window._close_pending  # held open
+    gate.release.set()
+    pump(app, lambda: window._db_stopped)  # the thread stopped only after the end command had been answered
+    assert database.state is DbState.STOPPED
+    assert seen[-1] == "EndVerification" and seen.count("EndVerification") == 1
+    check = Store.open(db_path)
+    runs = check.list_verification_runs(10)
+    check.close()
+    assert [r.state for r in runs] == [END_CANCELLED]  # not left as "No completion recorded"
+
+
+@pytest.mark.parametrize("multi", [False, True], ids=["single-file", "multi-file"])
+def test_a_start_that_fails_while_the_window_closes_submits_no_end_command(app, tmp_path, db_path, multi):
+    store = Store.open(db_path)
+    library = make_library(store, tmp_path, [("a.bin", b"abc", True)])
+    path = str(library["a.bin"][1])
+    store.close()
+    seen = []
+    gate = Gate(BeginVerification, BeginMultiVerification)
+
+    def hook(command):
+        seen.append(type(command).__name__)
+        if isinstance(command, (BeginVerification, BeginMultiVerification)):
+            gate(command)
+            raise StorageError("could not start")  # the run was never created
+
+    database = start_database(db_path, hooks=ExecutorHooks(before=hook))
+    window = window_over(app, database)
+    if multi:
+        window.verify_all_registered()
+    else:
+        window.select_path(path)
+        window.verify_selected()
+    pump(app, lambda: gate.entered.is_set())
+    window.close()
+    gate.release.set()
+    pump(app, lambda: window._db_stopped)
+    assert "EndVerification" not in seen  # nothing to end: no invalid completion command
+    check = Store.open(db_path)
+    assert check.list_verification_runs(10) == []
+    check.close()
+
+
+# -- the history detail never shows another run's files -------------------------------------------------------------------------------------
+
+
+def seeded_two_runs(db_path, tmp_path):
+    store = Store.open(db_path)
+    library = make_library(store, tmp_path, [("a.bin", b"aaa", True), ("b.bin", b"bbb", True), ("c.bin", b"ccc", True)])
+    ids = {name: record.id for name, (record, _) in library.items()}
+    run_a = store.begin_multi_verification([ids["a.bin"]])
+    store.end_verification(run_a.targets[0].run, END_CANCELLED)
+    run_b = store.begin_multi_verification([ids["b.bin"], ids["c.bin"]])
+    store.end_verification(run_b.targets[0].run, END_CANCELLED)
+    store.close()
+    return run_a.run_id, run_b.run_id
+
+
+def shown_files(view):
+    table = view._detail_table
+    return sorted(table.item(row, 0).text() for row in range(table.rowCount()))
+
+
+def select_run(app, view, run_id):
+    row = next(i for i, run in enumerate(view._runs) if run.run_id == run_id)
+    view._runs_table.selectRow(row)
+
+
+def test_previous_run_details_are_never_shown_under_a_newly_selected_run(app, tmp_path, db_path):
+    run_a, run_b = seeded_two_runs(db_path, tmp_path)
+    gate = Gate(RunDetail)
+    seen = []
+    state = {"armed": False}
+
+    def hook(command):
+        if isinstance(command, RunDetail) and state["armed"]:
+            seen.append(command.run_id)
+            gate(command)
+
+    database = start_database(db_path, hooks=ExecutorHooks(before=hook))
+    try:
+        view = VerificationHistoryView(database)
+        view.refresh()
+        pump(app, lambda: view._runs)
+        select_run(app, view, run_a)
+        pump(app, lambda: shown_files(view) == ["a.bin"])  # run A's files are on screen
+
+        state["armed"] = True  # from now on the first RunDetail is held on the database thread
+        select_run(app, view, run_b)
+        pump(app, lambda: gate.entered.is_set())
+        app.processEvents()
+        assert shown_files(view) == [] and view._detail_cache is None  # A's rows are gone at once, not kept until B arrives
+        assert f"#{run_b}" in view._summary.text() and "Loading" in view._summary.text()
+
+        select_run(app, view, run_a)  # changes its mind while B is still loading: B's late answer is stale
+        assert shown_files(view) == []
+        gate.release.set()
+        pump(app, lambda: shown_files(view) == ["a.bin"])
+        assert "Loading" not in view._summary.text()
+        for _ in range(20):  # B's answer was dropped, never rendered
+            app.processEvents()
+        assert shown_files(view) == ["a.bin"] and seen == [run_b, run_a]
+    finally:
+        stop_database(app, database)

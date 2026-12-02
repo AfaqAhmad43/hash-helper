@@ -467,6 +467,10 @@ class VerificationHistoryView(QGroupBox):
             self._detail_cache = (run, [], {})
             self._fill_detail()
             return
+        # Never show the previous run's files under this run: clear them now and say what is happening until they arrive.
+        self._detail_table.setRowCount(0)
+        self._detail_cache = None
+        self._summary.setText(f"{self._summary.text()} Loading the files of this run…")
         self._detail_generation += 1
         generation = self._detail_generation
         self._db.submit(RunDetail(run.run_id), lambda reply: self._on_detail_rows(generation, run, reply))
@@ -495,6 +499,7 @@ class VerificationHistoryView(QGroupBox):
             self._detail_failed(run, reply)
             return
         self._detail_cache = (run, rows, reply.value)  # kept so the ages can be re-read without asking the database again
+        self._set_summary(run)  # drops the "Loading…" note
         self._fill_detail()
 
     def _set_summary(self, run: RunOverview) -> None:
