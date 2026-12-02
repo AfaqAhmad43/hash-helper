@@ -424,7 +424,7 @@ def test_the_event_loop_keeps_running_while_files_are_hashed(app, store, tmp_pat
     assert max(b - a for a, b in zip(ticks, ticks[1:])) < 0.2  # and never stalled for long
 
 
-@pytest.mark.parametrize("with_baseline, expected", [(False, {"registered_files"}), (True, {"registered_files", "baselines"})])
+@pytest.mark.parametrize("with_baseline, expected", [(False, {"registered_files", "activity_log"}), (True, {"registered_files", "baselines", "activity_log"})])
 def test_only_the_expected_tables_are_ever_written_and_nothing_is_changed_or_deleted(app, store, tmp_path, with_baseline, expected):
     paths = make_files(tmp_path, 2)
     seen = []

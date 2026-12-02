@@ -1,4 +1,4 @@
-"""Local SQLite storage for registered files, their trusted baselines, and verification history.
+"""Local SQLite storage for registered files, their trusted baselines, verification history and the activity log.
 
 Design rules (see docs/PROJECT_FOUNDATION.md):
 
@@ -9,6 +9,8 @@ Design rules (see docs/PROJECT_FOUNDATION.md):
   database itself rejects UPDATE/DELETE on baselines and DELETE on files.
 * Verification history is insert-only too: a verification attempt adds rows and
   never edits or deletes one (see the VERIFICATION HISTORY section below).
+* The activity log is insert-only as well. Entries that state a committed fact (a registration, a baseline, a verification
+  run's start or end) are inserted in the SAME transaction as that fact; other entries are written on their own, best effort.
 * A database that cannot be opened or understood is reported, never silently
   repaired, recreated, or discarded.
 
@@ -26,6 +28,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+from .activity import (
+    CATEGORY_BASELINE,
+    CATEGORY_REGISTRATION,
+    CATEGORY_VERIFICATION,
+    CATEGORIES,
+    EV_BASELINE_CREATED,
+    EV_REGISTRATION_ADDED,
+    EV_REGISTRATION_ADDED_NO_BASELINE,
+    EV_RUN_ABORTED,
+    EV_RUN_CANCELLED,
+    EV_RUN_COMPLETED,
+    EV_RUN_STARTED,
+    OUTCOME_ABORTED,
+    OUTCOME_CANCELLED,
+    OUTCOME_COMPLETED,
+    OUTCOME_RECORDED,
+    OUTCOME_STARTED,
+    OUTCOMES,
+    ActivityEntry,
+    NewActivity,
+    plural,
+)
 from .hashing import HashResult
 
 # Schema history:
@@ -35,9 +59,11 @@ from .hashing import HashResult
 #      Migrated automatically to version 3 (see _migrate_2_to_3).
 #   3  adds the baseline origin 'explicit_later_creation'.
 #      Migrated automatically to version 4 (see _migrate_3_to_4).
-#   4  current: adds insert-only verification history (runs, targets, results, run ends).
+#   4  adds insert-only verification history (runs, targets, results, run ends).
+#      Migrated automatically to version 5 (see _migrate_4_to_5).
+#   5  current: adds the insert-only activity log (activity_log).
 # A database with any other version is reported and never modified.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Where a baseline came from (baselines.origin).
 ORIGIN_INITIAL_REGISTRATION = "initial_registration"  # created as part of the original authorized registration
@@ -73,8 +99,16 @@ _REQUIRED_OBJECTS_V4 = _REQUIRED_OBJECTS_V3 | {
     ("trigger", "baselines_no_replace"),
     ("trigger", "registered_files_no_replace"),
 }
+_REQUIRED_OBJECTS_V5 = _REQUIRED_OBJECTS_V4 | {
+    ("table", "activity_log"),
+    ("trigger", "activity_log_no_update"),
+    ("trigger", "activity_log_no_delete"),
+    ("trigger", "activity_log_no_replace"),
+}
 # What a database of each schema version must contain (checked before a migration step and after opening).
-_REQUIRED_OBJECTS = {2: _REQUIRED_OBJECTS_V3, 3: _REQUIRED_OBJECTS_V3, 4: _REQUIRED_OBJECTS_V4}
+_REQUIRED_OBJECTS = {
+    2: _REQUIRED_OBJECTS_V3, 3: _REQUIRED_OBJECTS_V3, 4: _REQUIRED_OBJECTS_V4, 5: _REQUIRED_OBJECTS_V5,
+}
 DATA_DIR_ENV_VAR = "HASH_HELPER_DATA_DIR"
 DATABASE_FILE_NAME = "hash_helper.db"
 
@@ -307,12 +341,47 @@ _VERIFICATION_SCHEMA = (
     *_VERIFICATION_PROTECTIONS,
 )
 
+_ACTIVITY_TABLE = f"""
+CREATE TABLE activity_log (
+    id          INTEGER PRIMARY KEY,
+    occurred_at TEXT NOT NULL,
+    category    TEXT NOT NULL CHECK (category IN ({", ".join(repr(c) for c in CATEGORIES)})),
+    event       TEXT NOT NULL CHECK (length(event) > 0),
+    outcome     TEXT NOT NULL CHECK (outcome IN ({", ".join(repr(o) for o in OUTCOMES)})),
+    message     TEXT NOT NULL CHECK (length(message) > 0),
+    file_id     INTEGER REFERENCES registered_files(id),
+    run_id      INTEGER REFERENCES verification_runs(id),
+    path        TEXT,
+    detail      TEXT
+)
+"""
+
+# Insert-only, like the verification history: no update, no delete, and no REPLACE (which deletes a conflicting row without
+# firing the delete trigger). No retention or cleanup exists; adding one would be its own approved migration.
+_ACTIVITY_SCHEMA = (
+    _ACTIVITY_TABLE,
+    """
+CREATE TRIGGER activity_log_no_update BEFORE UPDATE ON activity_log
+BEGIN SELECT RAISE(ABORT, 'the activity log cannot be changed'); END
+""",
+    """
+CREATE TRIGGER activity_log_no_delete BEFORE DELETE ON activity_log
+BEGIN SELECT RAISE(ABORT, 'the activity log cannot be deleted'); END
+""",
+    """
+CREATE TRIGGER activity_log_no_replace BEFORE INSERT ON activity_log
+WHEN EXISTS (SELECT 1 FROM activity_log WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'the activity log cannot be replaced'); END
+""",
+)
+
 _SCHEMA = (
     _REGISTERED_FILES_TABLE,
     _BASELINES_TABLE.format(name="baselines"),
     *_BASELINE_PROTECTIONS,
     *_FILE_PROTECTIONS,
     *_VERIFICATION_SCHEMA,
+    *_ACTIVITY_SCHEMA,
 )
 
 _BASELINE_COLUMNS = "id, file_id, algorithm, sha256, size_bytes, created_at, origin"
@@ -362,8 +431,19 @@ def _migrate_3_to_4(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migrate_4_to_5(conn: sqlite3.Connection) -> None:
+    """Schema 4 -> 5: add the insert-only activity log.
+
+    Purely additive: one new table with its protections. No existing table is rebuilt and no existing row is touched
+    (no registration, baseline or history record, and nothing is written to the new table). The caller runs this inside
+    one transaction, so any failure leaves the database exactly as it was.
+    """
+    for statement in _ACTIVITY_SCHEMA:
+        conn.execute(statement)
+
+
 # Supported upgrades: old schema version -> the function that upgrades it by one version.
-_MIGRATIONS = {2: _migrate_2_to_3, 3: _migrate_3_to_4}
+_MIGRATIONS = {2: _migrate_2_to_3, 3: _migrate_3_to_4, 4: _migrate_4_to_5}
 
 
 class StorageError(Exception):
@@ -764,6 +844,10 @@ class Store:
                 # Built BEFORE the commit, so that nothing which could fail is left to run after it:
                 # a failure here rolls everything back, and once COMMIT has succeeded only `return` remains.
                 record = RegisteredFile(file_id, absolute, file_name, size_bytes, now, None, None, None)
+                self._log(
+                    now, CATEGORY_REGISTRATION, EV_REGISTRATION_ADDED_NO_BASELINE, OUTCOME_RECORDED,
+                    f"Registered {file_name} without a baseline.", file_id=file_id, path=absolute,
+                )
         except sqlite3.IntegrityError as exc:
             if self.get_by_path(path) is not None:
                 raise AlreadyRegisteredError(
@@ -813,6 +897,10 @@ class Store:
                     "VALUES (?, 'SHA-256', ?, ?, ?, ?)",
                     (file_id, result.sha256, result.size, now, ORIGIN_EXPLICIT_LATER_CREATION),
                 )
+                self._log(
+                    now, CATEGORY_BASELINE, EV_BASELINE_CREATED, OUTCOME_RECORDED,
+                    f"Created the baseline for {file_name}.", file_id=file_id, path=path,
+                )
         except StorageError:
             raise
         except sqlite3.IntegrityError as exc:
@@ -853,6 +941,10 @@ class Store:
                 # Built BEFORE the commit (see add_registration_without_baseline): nothing that can
                 # fail is left to run once the transaction has committed.
                 record = RegisteredFile(file_id, absolute, file_name, result.size, now, result.sha256, now, result.size)
+                self._log(
+                    now, CATEGORY_REGISTRATION, EV_REGISTRATION_ADDED, OUTCOME_RECORDED,
+                    f"Registered {file_name} and created its initial baseline.", file_id=file_id, path=absolute,
+                )
         except sqlite3.IntegrityError as exc:
             if self.get_by_path(result.path) is not None:
                 raise AlreadyRegisteredError(
@@ -899,6 +991,13 @@ class Store:
                     (run_id, file_id, baseline_id),
                 )
                 run = VerificationRun(run_id, file_id, baseline_id, now)  # built before the commit
+                name, location = self._conn.execute(
+                    "SELECT file_name, path FROM registered_files WHERE id = ?", (file_id,)
+                ).fetchone()
+                self._log(
+                    now, CATEGORY_VERIFICATION, EV_RUN_STARTED, OUTCOME_STARTED,
+                    f"Verification of {name} started (run #{run_id}).", file_id=file_id, run_id=run_id, path=location,
+                )
         except StorageError:
             raise
         except sqlite3.Error as exc:
@@ -948,6 +1047,7 @@ class Store:
                         "INSERT INTO verification_run_ends (run_id, state, ended_at, reason) VALUES (?, ?, ?, NULL)",
                         (run.run_id, END_COMPLETED, now),
                     )
+                    self._log_run_end(now, run.run_id, END_COMPLETED, None)
                 saved = StoredResult(
                     result_id, run.run_id, run.file_id, run.baseline_id, outcome,
                     current_sha256, current_size, reason, detail, now,
@@ -995,6 +1095,11 @@ class Store:
                     )
                     targets.append(RunTarget(VerificationRun(run_id, record.id, baseline_id, now), record))
                 started = MultiRunStart(run_id, tuple(targets), tuple(skipped))  # built before the commit
+                left_out = f"; {plural(len(skipped), 'file')} left out (not registered or no trusted baseline)" if skipped else ""
+                self._log(
+                    now, CATEGORY_VERIFICATION, EV_RUN_STARTED, OUTCOME_STARTED,
+                    f"Verification run #{run_id} started for {plural(len(targets), 'file')}{left_out}.", run_id=run_id,
+                )
         except StorageError:
             raise
         except sqlite3.Error as exc:
@@ -1014,14 +1119,83 @@ class Store:
         """Record that a run ended WITHOUT completing: cancelled, or aborted (this application knew)."""
         if state not in (END_CANCELLED, END_ABORTED):
             raise ValueError("only a cancelled or aborted end can be recorded without a result")
+        now = _utc_now()
         try:
             with self._transaction():
                 self._conn.execute(
                     "INSERT INTO verification_run_ends (run_id, state, ended_at, reason) VALUES (?, ?, ?, ?)",
-                    (run.run_id, state, _utc_now(), reason),
+                    (run.run_id, state, now, reason),
                 )
+                self._log_run_end(now, run.run_id, state, reason)
         except sqlite3.Error as exc:
             raise StorageError(f"The end of the verification run could not be recorded: {exc}") from exc
+
+    # -- the activity log -----------------------------------------------------
+
+    def _log(
+        self, now: str, category: str, event: str, outcome: str, message: str, *,
+        file_id: int | None = None, run_id: int | None = None, path: str | None = None, detail: str | None = None,
+    ) -> None:
+        """Insert an entry INSIDE the caller's transaction: it commits or rolls back together with the fact it describes."""
+        self._conn.execute(
+            "INSERT INTO activity_log (occurred_at, category, event, outcome, message, file_id, run_id, path, detail) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (now, category, event, outcome, message, file_id, run_id, path, detail),
+        )
+
+    def _log_run_end(self, now: str, run_id: int, state: str, reason: str | None) -> None:
+        """The entry for a run's end, written in the same transaction as the end record (so it is never ahead of it).
+
+        It summarises what the history holds for the run (counts by outcome); the per-file results stay in the history.
+        """
+        targets = self._conn.execute(
+            "SELECT count(*) FROM verification_run_targets WHERE run_id = ?", (run_id,)
+        ).fetchone()[0]
+        counts = dict(self._conn.execute(
+            "SELECT outcome, count(*) FROM verification_results WHERE run_id = ? GROUP BY outcome", (run_id,)
+        ).fetchall())
+        saved = sum(counts.values())
+        words = (("MATCH", "matched"), ("CHANGED", "changed"), ("MISSING", "missing"), ("INACCESSIBLE", "inaccessible"),
+                 ("INCOMPLETE", "incomplete"))
+        parts = ", ".join(f"{counts[key]} {word}" for key, word in words if counts.get(key))
+        tail = f" ({parts})" if parts else ""
+        if state == END_COMPLETED:
+            event, outcome = EV_RUN_COMPLETED, OUTCOME_COMPLETED
+            message = f"Verification run #{run_id} completed: {plural(saved, 'result')} recorded{tail}."
+        else:
+            event, outcome = (EV_RUN_CANCELLED, OUTCOME_CANCELLED) if state == END_CANCELLED else (EV_RUN_ABORTED, OUTCOME_ABORTED)
+            word = "cancelled" if state == END_CANCELLED else "aborted"
+            message = f"Verification run #{run_id} was {word} after {saved} of {plural(targets, 'result')} had been saved{tail}."
+        self._log(now, CATEGORY_VERIFICATION, event, outcome, message, run_id=run_id, detail=reason)
+
+    def record_activity(self, entry: NewActivity) -> int:
+        """Record an entry that has no committed fact behind it (best effort). Returns its id.
+
+        It writes only the activity log: no registration, baseline or history row is read or changed. A failure raises
+        StorageError and leaves nothing behind.
+        """
+        try:
+            with self._transaction():
+                self._log(
+                    _utc_now(), entry.category, entry.event, entry.outcome, entry.message,
+                    file_id=entry.file_id, run_id=entry.run_id, path=entry.path, detail=entry.detail,
+                )
+                return self._conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        except sqlite3.Error as exc:
+            raise StorageError(f"The activity could not be recorded: {exc}") from exc
+
+    def list_activity(self, limit: int = 200, before_id: int | None = None) -> list[ActivityEntry]:
+        """Newest first, ``limit`` entries, optionally only those older than ``before_id``. Read-only."""
+        sql = "SELECT id, occurred_at, category, event, outcome, message, file_id, run_id, path, detail FROM activity_log"
+        params: tuple = ()
+        if before_id is not None:
+            sql += " WHERE id < ?"
+            params = (before_id,)
+        try:
+            rows = self._conn.execute(sql + " ORDER BY id DESC LIMIT ?", (*params, limit)).fetchall()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not read the activity log: {exc}") from exc
+        return [ActivityEntry(*row) for row in rows]
 
     def find_result(self, run: VerificationRun) -> StoredResult | None:
         """The result the database holds for this run's file, or None. Read-only.

@@ -63,7 +63,22 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from .batch import BatchRegistrar, BatchSummary, FileOutcome
+from .activity import (
+    CATEGORY_BASELINE,
+    CATEGORY_ERROR,
+    CATEGORY_REGISTRATION,
+    EV_BASELINE_FAILED,
+    EV_BATCH_FINISHED,
+    EV_FILE_UNREADABLE,
+    EV_REGISTRATION_FAILED,
+    OUTCOME_CANCELLED,
+    OUTCOME_COMPLETED,
+    OUTCOME_FAILED,
+    OUTCOME_NOT_CONFIRMED,
+    NewActivity,
+)
+from .activity_view import ActivityView
+from .batch import FAILED_OUTCOMES, BatchRegistrar, BatchSummary, FileOutcome
 from .dbcommands import (
     AddInitialBaseline,
     AddRegistration,
@@ -76,6 +91,7 @@ from .dbcommands import (
     ListRegistered,
     ListRuns,
     LoadList,
+    RecordActivity,
     RecordResult,
     Reply,
     Settle,
@@ -213,7 +229,7 @@ class PageStack(QStackedWidget):
 
 
 # What each page says about itself in the page header (the breadcrumb is always "Library").
-PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY, PAGE_SETTINGS = range(5)  # the position of each page, in the rail and the stack
+PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY, PAGE_ACTIVITY, PAGE_SETTINGS = range(6)  # the position of each page, in the rail and the stack
 _PAGES = (
     ("Dashboard", "layout-dashboard",
      "What is recorded about your registered files. A summary of the past, not a check made now."),
@@ -223,6 +239,8 @@ _PAGES = (
      "List the files in a folder, then choose which to register. Nothing is read or stored until you authorize it."),
     ("Verification history", "rotate-ccw-clock",
      "A read-only record of every verification run, as it was recorded at the time."),
+    ("Activity", "activity",
+     "A record of significant operations and how they ended. Viewing it changes nothing."),
     ("Settings", "settings",
      "Everyday preferences. Changes apply immediately and never touch your files or what is recorded about them."),
 )
@@ -600,6 +618,10 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(list_box, _PAGES[PAGE_FILES][0])
         self._tabs.addTab(discovery_box, _PAGES[PAGE_DISCOVERY][0])
         self._tabs.addTab(self._history_view, _PAGES[PAGE_HISTORY][0])
+        self._activity_view = ActivityView(self._db)  # read-only: it only reads the activity log
+        self._activity_view.openRunRequested.connect(self._open_run_in_history)
+        self._activity_unrecorded = 0  # best-effort entries of this session that could not be written
+        self._tabs.addTab(self._activity_view, _PAGES[PAGE_ACTIVITY][0])
         self._settings_view = SettingsView(self._settings_store)  # never issues a database command
         self._settings_view.changed.connect(self._on_settings_changed)
         self._tabs.addTab(self._settings_view, _PAGES[PAGE_SETTINGS][0])
@@ -979,6 +1001,12 @@ class MainWindow(QMainWindow):
         self._discovery_table.set_batch_outcome(outcome.path, outcome.outcome, outcome.detail)
         if outcome.record is not None:
             self._discovery_table.mark_registered(outcome.path, outcome.record)
+        if outcome.outcome in FAILED_OUTCOMES:  # a registration that did not happen (successes are logged with their save)
+            unconfirmed = "could not be confirmed" in outcome.detail
+            self._record_activity(
+                CATEGORY_REGISTRATION, EV_REGISTRATION_FAILED, OUTCOME_NOT_CONFIRMED if unconfirmed else OUTCOME_FAILED,
+                f"{os.path.basename(outcome.path)}: {outcome.outcome}. {outcome.detail}".strip(), path=outcome.path,
+            )
 
     @Slot(object)
     def _on_batch_done(self, summary: BatchSummary) -> None:
@@ -993,6 +1021,9 @@ class MainWindow(QMainWindow):
             self._discovery_table.set_batch_outcome(outcome.path, outcome.outcome, outcome.detail)
         self.refresh_list()
         text = summary.text()
+        self._record_activity(
+            CATEGORY_REGISTRATION, EV_BATCH_FINISHED, OUTCOME_CANCELLED if summary.cancelled else OUTCOME_COMPLETED, text,
+        )
         if summary.cancelled:
             text += " Files already registered stay registered; the rest were left untouched."
         self._discovery_summary.setText(text)
@@ -1370,6 +1401,7 @@ class MainWindow(QMainWindow):
         self._update_list_feedback()
         self._update_buttons()
         self._refresh_history_if_visible()
+        self._refresh_activity_if_visible()
 
     def _apply_list_filter(self) -> None:
         """Apply the search and status choice. This only changes what the list shows, never what is verified."""
@@ -1416,6 +1448,7 @@ class MainWindow(QMainWindow):
         self._header.set_page("Library", title, subtitle)
         self._list_verify_all_button.setVisible(index in (PAGE_DASHBOARD, PAGE_FILES))  # the existing primary action
         self._refresh_history_if_visible()
+        self._refresh_activity_if_visible()
         if index == PAGE_DASHBOARD:
             self._refresh_latest_run()  # a read of the newest run; opening the page starts nothing else
 
@@ -1454,6 +1487,7 @@ class MainWindow(QMainWindow):
             return
         self._list.refresh_ages()
         self._history_view.refresh_ages()
+        self._activity_view.refresh_ages()
         self._refresh_details()
 
     def changeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
@@ -1503,6 +1537,46 @@ class MainWindow(QMainWindow):
         view = getattr(self, "_history_view", None)
         if view is not None and self._tabs.currentWidget() is view:
             view.refresh()
+
+    def _refresh_activity_if_visible(self) -> None:
+        """The Activity page reads the log when it is shown and when something was recorded while it is."""
+        view = getattr(self, "_activity_view", None)
+        if view is not None and not self._closing and self._tabs.currentWidget() is view:
+            view.refresh()
+
+    def _open_run_in_history(self, run_id: int) -> None:
+        """Show this run in the Verification history (the Activity page's "Open run"). It only reads."""
+        self._tabs.setCurrentIndex(PAGE_HISTORY)
+        self._history_view.show_run(run_id)
+
+    def _record_activity(
+        self, category: str, event: str, outcome: str, message: str, *,
+        file_id: int | None = None, run_id: int | None = None, path: str | None = None, detail: str | None = None,
+    ) -> None:
+        """Record an event that has no committed fact behind it (best effort).
+
+        It never makes the window busy and never changes what is reported about the operation. If the entry cannot be
+        written, the Activity page says how many events of this session are missing from the log.
+        """
+        if self._db is None or self._closing:
+            return
+        entry = NewActivity(category, event, outcome, message, file_id=file_id, run_id=run_id, path=path, detail=detail)
+
+        def done(reply: Reply) -> None:
+            if self._closing:
+                return
+            if reply.ok:
+                self._refresh_activity_if_visible()
+            else:
+                self._activity_unrecorded += 1
+                self._activity_view.set_unrecorded(self._activity_unrecorded)
+
+        self._db.submit(RecordActivity(entry), done)
+
+    def _log_failed_write(self, event: str, category: str, state: Settle, text: str, path: str | None) -> None:
+        """A registration or baseline that is not confirmed saved: failed when the database confirms it, else not confirmed."""
+        outcome = OUTCOME_FAILED if state in (Settle.NOT_SAVED, Settle.DIFFERENT) else OUTCOME_NOT_CONFIRMED
+        self._record_activity(category, event, outcome, text.strip(), path=path)
 
     def _active_run_id(self) -> int | None:
         """The verification run THIS window is running right now, if any."""
@@ -1555,9 +1629,11 @@ class MainWindow(QMainWindow):
         if not stat.S_ISREG(info.st_mode):
             self._status.setText("Registration failed: this is not a regular file. Nothing was recorded.")
             return
-        self._db_call(AddRegistrationWithoutBaseline(path, info.st_size), self._without_baseline_saved)
+        self._db_call(
+            AddRegistrationWithoutBaseline(path, info.st_size), lambda reply: self._without_baseline_saved(reply, path)
+        )
 
-    def _without_baseline_saved(self, reply: Reply) -> None:
+    def _without_baseline_saved(self, reply: Reply, path: str | None = None) -> None:
         late = ""
         if not reply.ok:
             if reply.error.kind is ErrorKind.ALREADY_REGISTERED:
@@ -1571,6 +1647,7 @@ class MainWindow(QMainWindow):
                 if state is not Settle.NOT_SAVED:
                     self.refresh_list()
                 self._status.setText(text)
+                self._log_failed_write(EV_REGISTRATION_FAILED, CATEGORY_REGISTRATION, state, text, path)
                 return
             reply, late = Reply(reply.request_id, value=held), text
         record = reply.value
@@ -1850,7 +1927,7 @@ class MainWindow(QMainWindow):
             self._digest.clear()
             self._status.setText("Baseline creation failed. Nothing was recorded.")
             return
-        self._db_call(AddInitialBaseline(record.id, result), self._baseline_saved)
+        self._db_call(AddInitialBaseline(record.id, result), lambda reply: self._baseline_saved(reply, result.path))
 
     def _failed_write_text(self, reply: Reply, action: str, what: str, different: str) -> tuple[Settle, object | None, str]:
         """What to tell the user after a write that raised, from what the database says it holds (never from the error alone).
@@ -1871,7 +1948,7 @@ class MainWindow(QMainWindow):
             f"whether {what} was saved. Refresh the list to see what it holds."
         )
 
-    def _baseline_saved(self, reply: Reply) -> None:
+    def _baseline_saved(self, reply: Reply, path: str | None = None) -> None:
         late = ""
         if not reply.ok:
             self._digest.clear()
@@ -1888,6 +1965,7 @@ class MainWindow(QMainWindow):
                 if state is not Settle.NOT_SAVED:
                     self.refresh_list()  # show what the database holds now
                 self._status.setText(text)
+                self._log_failed_write(EV_BASELINE_FAILED, CATEGORY_BASELINE, state, text, path)
                 return
             reply, late = Reply(reply.request_id, value=held), text  # saved: show it as created, with the note
         updated = reply.value
@@ -1908,9 +1986,9 @@ class MainWindow(QMainWindow):
         if self._db is None:  # cannot happen: registration requires storage
             self._status.setText("Registration failed: local storage is unavailable. Nothing was recorded.")
             return
-        self._db_call(AddRegistration(result), self._registration_saved)
+        self._db_call(AddRegistration(result), lambda reply: self._registration_saved(reply, result.path))
 
-    def _registration_saved(self, reply: Reply) -> None:
+    def _registration_saved(self, reply: Reply, path: str | None = None) -> None:
         late = ""
         if not reply.ok:
             self._digest.clear()
@@ -1925,6 +2003,7 @@ class MainWindow(QMainWindow):
                 if state is not Settle.NOT_SAVED:
                     self.refresh_list()
                 self._status.setText(text)
+                self._log_failed_write(EV_REGISTRATION_FAILED, CATEGORY_REGISTRATION, state, text, path)
                 return
             reply, late = Reply(reply.request_id, value=held), text
         record = reply.value
@@ -1956,10 +2035,19 @@ class MainWindow(QMainWindow):
         self._baseline_record = None
         if mode == _MODE_REGISTER:
             self._status.setText(f"Registration failed: {_sentence(message)} Nothing was recorded.")
+            self._record_activity(
+                CATEGORY_ERROR, EV_FILE_UNREADABLE, OUTCOME_FAILED,
+                f"Registration failed: {_sentence(message)} Nothing was recorded.", path=self._selected_path,
+            )
         elif mode == _MODE_BASELINE:
             self._status.setText(
                 f"Baseline creation failed: {_sentence(message)} No baseline was created, and the "
                 "registration is unchanged."
+            )
+            self._record_activity(
+                CATEGORY_ERROR, EV_FILE_UNREADABLE, OUTCOME_FAILED,
+                f"Baseline creation failed: {_sentence(message)} No baseline was created, and the registration is unchanged.",
+                path=self._selected_path,
             )
         elif mode == _MODE_VERIFY:
             if run is None:  # cannot happen: verification always has its run

@@ -396,6 +396,7 @@ class VerificationHistoryView(QGroupBox):
         self._detail_cache: tuple | None = None  # (run, detail rows, histories) of the selected run
         self._active_run_id: int | None = None
         self._more_available = False
+        self._wanted_run: int | None = None  # a run to select when the next read arrives (see show_run)
 
         self._banner = InfoBar(BANNER, "neutral")  # what this view is: history, not a current status
         self._notice = InfoBar("", "warning")  # a problem that does not make the history empty (older runs not loaded)
@@ -533,12 +534,20 @@ class VerificationHistoryView(QGroupBox):
             return False
         return reply.ok or reply.error.kind is not ErrorKind.SHUTDOWN
 
+    def show_run(self, run_id: int) -> None:
+        """Read the history again and select this run (the Activity page's "Open run"). Nothing is changed.
+
+        A run older than the runs already loaded is not found; the page then says so and Load Older Runs gets it.
+        """
+        self._wanted_run = run_id
+        self.refresh()
+
     def refresh(self) -> None:
         """Read the history again (the first page, or as many runs as are already shown), keeping the selection."""
         if self._db is None:
             self._show_empty(NO_STORAGE, "storage")
             return
-        selected = self.selected_run_id()
+        selected = self._wanted_run if self._wanted_run is not None else self.selected_run_id()
         wanted = max(PAGE_SIZE, len(self._runs))
         self._refresh_generation += 1
         generation = self._refresh_generation
@@ -554,6 +563,12 @@ class VerificationHistoryView(QGroupBox):
         self._runs = reply.value
         self._more_available = len(self._runs) == wanted  # a full page: there may be older runs
         self._render_runs(select=selected)
+        if self._wanted_run is not None and self.selected_run_id() != self._wanted_run:
+            self._notice.setText(
+                f"Run #{self._wanted_run} is older than the runs loaded. Use Load Older Runs to find it."
+            )
+            self._notice.setVisible(True)
+        self._wanted_run = None
 
     def load_older(self) -> None:
         if self._db is None or not self._runs:

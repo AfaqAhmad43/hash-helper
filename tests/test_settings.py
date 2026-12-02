@@ -19,6 +19,7 @@ from hash_helper.main_window import (
     PAGE_DASHBOARD,
     PAGE_DISCOVERY,
     PAGE_FILES,
+    PAGE_ACTIVITY,
     PAGE_HISTORY,
     PAGE_SETTINGS,
     MainWindow,
@@ -219,11 +220,11 @@ def test_the_storage_section_shows_the_two_locations_and_nothing_to_click(app, t
 
 
 def test_navigation_order_and_page_constants(app):
-    assert (PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY, PAGE_SETTINGS) == (0, 1, 2, 3, 4)
+    assert (PAGE_DASHBOARD, PAGE_FILES, PAGE_DISCOVERY, PAGE_HISTORY, PAGE_ACTIVITY, PAGE_SETTINGS) == (0, 1, 2, 3, 4, 5)
     window = MainWindow()
     try:
-        assert [window._tabs.tabText(i) for i in range(5)] == [
-            "Dashboard", "Registered files", "Folder discovery", "Verification history", "Settings"]
+        assert [window._tabs.tabText(i) for i in range(6)] == [
+            "Dashboard", "Registered files", "Folder discovery", "Verification history", "Activity", "Settings"]
         assert window._tabs.widget(PAGE_SETTINGS) is window._settings_view
         assert window._rail.button(PAGE_SETTINGS).text() == "Settings"
     finally:

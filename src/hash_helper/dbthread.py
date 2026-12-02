@@ -52,6 +52,7 @@ from .dbcommands import (
     FindResult,
     GetByPath,
     ListRegistered,
+    ListActivity,
     ListRuns,
     LoadedList,
     LoadList,
@@ -59,6 +60,7 @@ from .dbcommands import (
     Recorded,
     RecordResult,
     Reply,
+    RecordActivity,
     RunDetail,
     Settle,
     Settled,
@@ -160,6 +162,10 @@ class CommandExecutor:
             return store.verification_overview(None if command.file_ids is None else list(command.file_ids))
         if isinstance(command, ListRuns):
             return store.list_verification_runs(command.limit, before_id=command.before_id)
+        if isinstance(command, ListActivity):
+            return store.list_activity(command.limit, before_id=command.before_id)
+        if isinstance(command, RecordActivity):
+            return store.record_activity(command.entry)
         if isinstance(command, RunDetail):
             return store.verification_run_detail(command.run_id)
         if isinstance(command, FindResult):

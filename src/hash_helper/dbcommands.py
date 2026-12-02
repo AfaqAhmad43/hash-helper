@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 
+from .activity import NewActivity
 from .hashing import HashResult
 from .storage import (
     AlreadyRegisteredError,
@@ -58,6 +59,15 @@ class Overview:
 
 @dataclass(frozen=True)
 class ListRuns:
+    limit: int = 200
+    before_id: int | None = None
+    READ = True
+
+
+@dataclass(frozen=True)
+class ListActivity:
+    """The activity log, newest first (read-only)."""
+
     limit: int = 200
     before_id: int | None = None
     READ = True
@@ -112,6 +122,14 @@ class EndVerification:
 
 
 @dataclass(frozen=True)
+class RecordActivity:
+    """Record an activity entry that has no committed fact behind it (best effort; writes only the activity log)."""
+
+    entry: NewActivity
+    READ = False
+
+
+@dataclass(frozen=True)
 class AddRegistration:
     result: HashResult
     READ = False
@@ -132,8 +150,8 @@ class AddInitialBaseline:
 
 
 Command = (
-    ListRegistered | LoadList | GetByPath | Overview | ListRuns | RunDetail | FindResult
-    | BeginVerification | BeginMultiVerification | RecordResult | EndVerification
+    ListRegistered | LoadList | GetByPath | Overview | ListRuns | ListActivity | RunDetail | FindResult
+    | BeginVerification | BeginMultiVerification | RecordResult | EndVerification | RecordActivity
     | AddRegistration | AddRegistrationWithoutBaseline | AddInitialBaseline
 )
 

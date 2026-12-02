@@ -735,9 +735,9 @@ def test_already_registered_message_does_not_overwrite_a_verification_result(app
 
 
 def test_verification_writes_only_to_the_history_tables(app, window, abc_file, store, monkeypatch):
-    """At the SQLite level: a verification may insert history rows, and may never write anything else."""
+    """At the SQLite level: a verification may insert history rows (and its activity entries), and may never write anything else."""
     register(app, window, abc_file, monkeypatch)
-    history = {"verification_runs", "verification_run_targets", "verification_results", "verification_run_ends"}
+    history = {"verification_runs", "verification_run_targets", "verification_results", "verification_run_ends", "activity_log"}
     inserted, denied = [], []
 
     def authorizer(action, arg1, *rest):
@@ -1306,7 +1306,7 @@ def test_registration_without_baseline_inserts_no_baseline_row_at_the_sql_level(
         window.verify_selected()  # and verifying afterwards still creates none
     finally:
         store._conn.set_authorizer(None)
-    assert inserted == ["registered_files"]
+    assert inserted == ["registered_files", "activity_log"]  # the registration and its activity entry; never a baseline
 
 
 # -- Slice 6: create a baseline for an existing registration --------------------------------------------
@@ -1776,7 +1776,7 @@ def test_window_opens_a_migrated_database_and_everything_still_works(app, tmp_pa
     w = MainWindow(store=store)
     try:
         w.show()
-        assert "upgraded from schema version 2 to 4" in w._status.text()
+        assert "upgraded from schema version 2 to 5" in w._status.text()
         assert "No registrations or baselines were changed" in w._status.text()
         assert {r[0]: state(r[ATTEMPT]) for r in table_rows(w)} == {"old_a.bin": "UNVERIFIED", "old_b.bin": "No baseline"}
         list_verify(app, w, "old_a.bin")  # the migrated baseline verifies normally

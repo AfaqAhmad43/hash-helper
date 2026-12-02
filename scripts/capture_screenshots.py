@@ -56,7 +56,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from hash_helper import main_window, storage, timefmt  # noqa: E402
 from hash_helper.hashing import HashingCancelled, HashingError, hash_file  # noqa: E402
-from hash_helper.main_window import PAGE_DASHBOARD, PAGE_DISCOVERY, PAGE_FILES, PAGE_HISTORY, PAGE_SETTINGS, MainWindow  # noqa: E402
+from hash_helper.main_window import PAGE_DASHBOARD, PAGE_DISCOVERY, PAGE_FILES, PAGE_ACTIVITY, PAGE_HISTORY, PAGE_SETTINGS, MainWindow  # noqa: E402
 from hash_helper.storage import END_CANCELLED, Store  # noqa: E402
 from hash_helper.ui.theme import ThemeManager, ThemeMode  # noqa: E402
 
@@ -473,6 +473,53 @@ def main() -> None:
             save(w, "dashboard_history_unreadable", mode, (1280, 820))
             w.close()
             broken.close()
+    if want("activity"):  # populated (with problems), empty, could not be read, unavailable, and events missing from the log
+        from hash_helper import activity as act
+
+        for text, event, outcome, category in (
+            ("Registration failed: the database was busy. Nothing was recorded.", act.EV_REGISTRATION_FAILED, act.OUTCOME_FAILED, act.CATEGORY_REGISTRATION),
+            ("Baseline creation failed: it could not be confirmed whether the baseline was saved.", act.EV_BASELINE_FAILED, act.OUTCOME_NOT_CONFIRMED, act.CATEGORY_BASELINE),
+            ("Batch cancelled. 42 registered, 3 skipped, 1 failed, 54 not processed (of 100).", act.EV_BATCH_FINISHED, act.OUTCOME_CANCELLED, act.CATEGORY_REGISTRATION),
+            ("Registration failed: The file could not be read. Nothing was recorded.", act.EV_FILE_UNREADABLE, act.OUTCOME_FAILED, act.CATEGORY_ERROR),
+        ):
+            CLOCK.advance(minutes=7)
+            store.record_activity(act.NewActivity(category, event, outcome, text, path=str(Path(WORK) / "Music" / "Harbor Lights.flac")))
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            for size in sizes:
+                w = make_window(store, size)
+                w._tabs.setCurrentIndex(PAGE_ACTIVITY)
+                pump(250)
+                w._activity_view._table.selectRow(2)
+                save(w, "activity_populated", mode, size)
+                w.close()
+            w = make_window(store, (1040, 820))
+            w._activity_view.set_unrecorded(2)
+            w._tabs.setCurrentIndex(PAGE_ACTIVITY)
+            pump(250)
+            run_row = next(i for i, e in enumerate(w._activity_view.entries()) if e.event == act.EV_RUN_COMPLETED)
+            w._activity_view._table.selectRow(run_row)  # a run's end: the detail offers its history
+            save(w, "activity_run_selected_unrecorded", mode, (1040, 820))
+            w.close()
+            empty = Store.open(os.path.join(WORK, f"activity_empty_{mode}.db"))
+            w = make_window(empty, (1040, 820))
+            w._tabs.setCurrentIndex(PAGE_ACTIVITY)
+            pump(250)
+            save(w, "activity_empty", mode, (1040, 820))
+            w.close()
+            empty.close()
+            w = make_window(None, (1040, 820))
+            w._tabs.setCurrentIndex(PAGE_ACTIVITY)
+            save(w, "activity_unavailable", mode, (1040, 820))
+            w.close()
+            bad = Store.open(os.path.join(WORK, f"activity_bad_{mode}.db"))
+            bad.list_activity = lambda *a, **k: (_ for _ in ()).throw(storage.StorageError("The database is locked."))
+            w = make_window(bad, (1040, 820))
+            w._tabs.setCurrentIndex(PAGE_ACTIVITY)
+            pump(250)
+            save(w, "activity_failed", mode, (1040, 820))
+            w.close()
+            bad.close()
     if want("settings"):  # the Settings page: normal, with a damaged file, and with a change that could not be saved
         from hash_helper.settings import SettingsStore
 

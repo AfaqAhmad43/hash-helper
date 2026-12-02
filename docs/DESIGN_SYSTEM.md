@@ -56,7 +56,16 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
 * The page area: breadcrumb (`Library`), the page title (25 px, semibold, Display face), a one-line subtitle, and the page's actions
   at the right (**Select File…**, **Discover Folder…**, and on the Registered files page its one primary action). Content sits in
   cards on the page colour; one card per job.
-* **Settings (the fifth page, gear icon):** a scrolling column of cards, one per job: *Discovery* (a check box), *Startup* and
+* **Activity (the fifth page, pulse icon, between Verification history and Settings):** the neutral banner, an optional warning
+  bar (events of the session that could not be recorded; older entries that could not be loaded), a toolbar (the count, Refresh
+  Activity, Load Older Entries), one card holding the entries table (When as a relative age with the exact time in its tooltip, Event,
+  Description, File with the full path in its tooltip, Outcome as a status chip) and, below it, a detail card (event title and
+  outcome chip, when, the full message, the path in the selectable wrapping text box, any detail, and **Open run in Verification
+  History** only for run entries). Outcomes use the existing chips: recorded and completed are the neutral outlined chip (a record,
+  never green), started the plain neutral one, cancelled the muted "unfinished" chip, and aborted, failed and not confirmed the
+  warning chip. Loading, nothing recorded yet, unavailable and could-not-be-read each have their own centred state. Read-only: the
+  only buttons are Refresh, Load Older and Open run.
+* **Settings (the sixth page, gear icon):** a scrolling column of cards, one per job: *Discovery* (a check box), *Startup* and
   *Appearance* (a drop-down each, with a one-line hint underneath), and a read-only *Storage* card showing the database and settings-file
   paths in the selectable wrapping text box, so a long path never clips. A damaged settings file and a failed save are shown as a
   warning bar at the top of the page; "Saved." appears only when a change really was written. No destructive or reset controls.

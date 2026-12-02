@@ -69,9 +69,9 @@ def raw(store):
 
 def test_fresh_database_has_exactly_four_new_history_tables(db_path, store):
     tables = {r[0] for r in rows(db_path, "SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert tables == {"registered_files", "baselines", *HISTORY_TABLES}
+    assert tables == {"registered_files", "baselines", *HISTORY_TABLES, "activity_log"}  # the activity log arrived in schema 5
     assert len(HISTORY_TABLES) == 4
-    assert rows(db_path, "PRAGMA user_version") == [(4,)]
+    assert rows(db_path, "PRAGMA user_version") == [(5,)]
 
 
 def test_foreign_keys_are_enforced_on_the_application_connection(store):
@@ -452,7 +452,7 @@ def test_v3_database_migrates_to_v4_preserving_every_record(v3_path):
     finally:
         s.close()
     after = full_dump(v3_path)
-    assert after["version"] == 4
+    assert after["version"] == 5  # 3 -> 4 -> 5
     assert after["rows"]["registered_files"] == before["rows"]["registered_files"]  # registrations
     assert after["rows"]["baselines"] == before["rows"]["baselines"]  # hashes, timestamps, ids and provenance
     assert [b[6] for b in after["rows"]["baselines"]] == ["initial_registration", "initial_registration", "explicit_later_creation"]
@@ -690,7 +690,7 @@ def test_these_tests_would_notice_if_the_replace_protection_were_missing(store, 
     conn = sqlite3.connect(db_path)  # foreign keys off, like any careless external tool
     try:
         names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE name LIKE '%_no_replace'")]
-        assert len(names) == 6  # the four history tables, baselines and registered_files
+        assert len(names) == 7  # the four history tables, baselines, registered_files and the activity log
         for name in names:
             conn.execute(f"DROP TRIGGER {name}")
         before = conn.execute("SELECT state, reason FROM verification_run_ends WHERE state = 'cancelled'").fetchall()
@@ -949,7 +949,7 @@ def test_migrating_a_v3_database_adds_the_registration_protection_without_touchi
     Store.open(v3_path).close()
     assert full_dump(v3_path, ["registered_files", "baselines"])["rows"] == before["rows"]
     assert ("trigger", "registered_files_no_replace") in {(t, n) for t, n, _ in full_dump(v3_path)["objects"]}
-    assert rows(v3_path, "PRAGMA user_version") == [(4,)]  # no extra schema version
+    assert rows(v3_path, "PRAGMA user_version") == [(5,)]  # 3 -> 4 -> 5, no other schema version
     conn = sqlite3.connect(v3_path)
     conn.execute("PRAGMA foreign_keys = ON")
     try:
