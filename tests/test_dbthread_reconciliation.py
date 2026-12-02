@@ -356,51 +356,117 @@ def test_replies_still_arrive_in_submission_order_when_refusals_are_mixed_in(app
 # -- a start that times out ---------------------------------------------------------------------------------------------------------------
 
 
-def test_a_start_that_times_out_leaves_no_thread_that_later_opens_a_connection(app, tmp_path, db_path, monkeypatch):
-    Store.open(db_path).close()
-    real_open = Store.open
-    release = threading.Event()
-    opened = []
+class ScriptedReady:
+    """Stands in for the start's ready event: the FIRST bounded wait expires on cue (no real waiting, no sleeps)."""
 
-    def slow_open(cls_or_path, *args):
-        path = args[0] if args else cls_or_path
-        if threading.current_thread() is not threading.main_thread():
-            assert release.wait(30)  # the database thread is stuck opening
+    def __init__(self, real, before_expiry=lambda: None, on_unbounded=lambda: None):
+        self._real, self._before_expiry, self._on_unbounded = real, before_expiry, on_unbounded
+        self.expired = False
+        self.unbounded_waits = 0
+
+    def wait(self, timeout=None):
+        if timeout is not None and not self.expired:
+            self.expired = True
+            self._before_expiry()  # e.g. wait until the thread is inside Store.open
+            return False
+        self.unbounded_waits += 1
+        self._on_unbounded()  # e.g. let the open finish now that start() has committed to waiting for it
+        return self._real.wait(timeout)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def patch_open(monkeypatch, db_path, *, fail=None, entered=None, release=None):
+    """Replace Store.open for the database thread only; counts calls and records every store it opened."""
+    real_open = Store.open
+    calls, stores = [], []
+
+    def fake(path):
+        calls.append(path)
+        if entered is not None:
+            entered.set()
+        if release is not None:
+            assert release.wait(30), "the test never released the open"
+        if fail is not None:
+            raise fail
         store = real_open(path)
-        opened.append(store)
+        stores.append(store)
         return store
 
-    monkeypatch.setattr(dbthread.Store, "open", classmethod(slow_open))
-    monkeypatch.setattr(dbthread, "START_ABANDON_GRACE_SECONDS", 0.05)
-    monkeypatch.setattr(dbthread, "_ABANDONED_THREADS", [])
+    monkeypatch.setattr(dbthread.Store, "open", staticmethod(fake))
+    return calls, stores
+
+
+def test_a_timeout_before_the_open_begins_never_opens_a_connection_and_leaves_nothing_behind(app, db_path, monkeypatch):
+    Store.open(db_path).close()
+    calls, stores = patch_open(monkeypatch, db_path)
     database = Database(db_path, allow_blocking=True)
-    with pytest.raises(StorageError, match="in time"):
-        database.start(timeout=0.2)
+    database._before_open = lambda: database._abandoned.wait(30)  # the thread is held until start() has given up
+    database._ready = ScriptedReady(database._ready)  # the bounded wait expires while the thread is still held
+    with pytest.raises(StorageError, match="did not open in time"):
+        database.start(timeout=1)
     assert database.state is DbState.FAILED
-    assert database._thread.isRunning()  # still stuck inside the open ...
-    assert database._thread in dbthread._ABANDONED_THREADS  # ... and kept alive, not destroyed while running
-
-    release.set()  # the open now finishes
-    assert database._thread.wait(10000)  # and the thread leaves by itself
-    assert database._executor is None  # it never served anything
-    assert len(opened) == 1
-    with pytest.raises(sqlite3.ProgrammingError):
-        opened[0]._conn.execute("SELECT 1")  # the connection it opened was closed again, not kept
-
+    assert not database._thread.isRunning()  # it left by itself, without being forced
+    assert calls == [] and stores == [] and database._executor is None  # not one connection was ever opened
     refused = []
     database.submit(ListRegistered(), refused.append)
     pump(app, lambda: refused)
-    assert refused[0].error.kind is ErrorKind.UNAVAILABLE  # a failed start accepts nothing
+    assert refused[0].error.kind is ErrorKind.UNAVAILABLE  # and a failed start accepts nothing
 
 
-def test_a_start_that_is_ready_just_in_time_is_not_treated_as_a_timeout(app, db_path):
+def test_a_timeout_after_the_open_began_waits_for_the_open_and_the_database_is_then_usable(app, db_path, monkeypatch):
     Store.open(db_path).close()
+    entered, release = threading.Event(), threading.Event()
+    calls, stores = patch_open(monkeypatch, db_path, entered=entered, release=release)
     database = Database(db_path, allow_blocking=True)
+    database._ready = ScriptedReady(
+        database._ready, before_expiry=lambda: entered.wait(10), on_unbounded=release.set
+    )
     try:
-        database.start(timeout=30)
+        database.start(timeout=1)  # expires while the thread is INSIDE Store.open: that open is neither cut short nor abandoned
+        assert database._ready.unbounded_waits == 1  # it waited for the open, with no second deadline
         assert database.state is DbState.RUNNING and not database._abandoned.is_set()
+        assert len(calls) == 1 and len(stores) == 1 and database._executor._store is stores[0]  # the one connection it opened
+        assert database.submit_and_wait(ListRegistered()).ok
     finally:
         stop_database(app, database)
+    assert database.state is DbState.STOPPED and not database._thread.isRunning()
+    with pytest.raises(sqlite3.ProgrammingError):
+        stores[0]._conn.execute("SELECT 1")  # closed by the thread that owns it
+
+
+def test_a_timeout_after_the_open_began_reports_the_opens_own_error(app, db_path, monkeypatch):
+    Store.open(db_path).close()
+    entered, release = threading.Event(), threading.Event()
+    calls, stores = patch_open(monkeypatch, db_path, fail=StorageError("the file is locked"), entered=entered, release=release)
+    database = Database(db_path, allow_blocking=True)
+    database._ready = ScriptedReady(database._ready, before_expiry=lambda: entered.wait(10), on_unbounded=release.set)
+    with pytest.raises(StorageError, match="the file is locked"):  # the actual error, not "did not open in time"
+        database.start(timeout=1)
+    assert database.state is DbState.FAILED and not database._thread.isRunning()
+    assert len(calls) == 1 and stores == [] and database._executor is None
+
+
+def test_an_open_that_fails_is_reported_as_it_is_and_leaves_no_thread(app, db_path, monkeypatch):
+    Store.open(db_path).close()
+    calls, stores = patch_open(monkeypatch, db_path, fail=RuntimeError("boom"))
+    database = Database(db_path, allow_blocking=True)
+    with pytest.raises(StorageError, match="could not be opened: boom"):
+        database.start(timeout=30)
+    assert database.state is DbState.FAILED and not database._thread.isRunning() and database._executor is None
+
+
+def test_a_start_that_succeeds_in_time_opens_once_and_stops_cleanly(app, db_path, monkeypatch):
+    Store.open(db_path).close()
+    calls, stores = patch_open(monkeypatch, db_path)
+    database = Database(db_path, allow_blocking=True)
+    database.start(timeout=30)
+    assert database.state is DbState.RUNNING and len(calls) == 1 and not database._abandoned.is_set()
+    stop_database(app, database)
+    assert database.state is DbState.STOPPED and not database._thread.isRunning()
+    with pytest.raises(sqlite3.ProgrammingError):
+        stores[0]._conn.execute("SELECT 1")
 
 
 # -- shutdown after the thread has failed --------------------------------------------------------------------------------------------------

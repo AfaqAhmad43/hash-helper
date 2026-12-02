@@ -67,8 +67,6 @@ from .storage import StorageError, Store, _utc_now
 
 SHUTDOWN_WARNING_SECONDS = 10.0
 START_TIMEOUT_SECONDS = 60.0
-START_ABANDON_GRACE_SECONDS = 5.0  # how long a timed-out start waits for its thread to notice and leave
-_ABANDONED_THREADS: list = []  # keeps a still-running timed-out thread alive until it leaves by itself
 
 _FATAL_MARKERS = (
     "database disk image is malformed",
@@ -483,8 +481,10 @@ class Database(_DatabaseBase):
         self._queue: queue.Queue = queue.Queue()
         self._thread = _DbThread(self)
         self._ready = threading.Event()
-        self._abandoned = threading.Event()  # set when start() timed out: the thread must not keep (or open) a connection
+        self._abandoned = threading.Event()  # set (under the lock) when start() timed out BEFORE the open began
+        self._open_begun = False  # set by the thread (under the lock) just before it calls Store.open
         self._start_lock = threading.Lock()
+        self._before_open: Callable[[], None] | None = None  # test seam
         self._open_error: StorageError | None = None
         self._executor: CommandExecutor | None = None
         self._shutting_down = False  # read by the database thread: queued reads are answered "shutdown" without running
@@ -497,8 +497,14 @@ class Database(_DatabaseBase):
         """Open the connection INSIDE the database thread and wait for it (before any window exists, like the startup open).
 
         The thread opens with ``Store.open``: the same structure and protection checks and the same foreign-key proof; the
-        schema was already brought up to date by the startup open, so no migration work happens here. Raises
-        ``StorageError`` if the open fails.
+        schema was already brought up to date by the startup open, so no migration work happens here.
+
+        ``timeout`` bounds only how long the thread may take to BEGIN the open. The thread and this method decide that
+        under one lock (the thread marks "open begun" or sees "abandoned", this method abandons only if the open has not
+        begun), so a timeout can never race with the open starting: if it fires first, the thread leaves without ever
+        opening a connection; if the open has begun, it is never interrupted, and this waits for its real result, however
+        long it takes (as the startup open on the UI thread always did). Raises ``StorageError``: the open's own error, or
+        "did not open in time" when the open never began. The state is FAILED then, with no thread and no connection left.
         """
         if self._state is not DbState.NEW:
             raise RuntimeError("the database thread has already been started")
@@ -506,15 +512,15 @@ class Database(_DatabaseBase):
         self._thread.start()
         if not self._ready.wait(timeout):
             with self._start_lock:
-                timed_out = not self._ready.is_set()  # it may have become ready just now: then it is simply started
-                if timed_out:
-                    self._abandoned.set()  # the thread must never go on to use a connection nobody is waiting for
-            if timed_out:
+                abandon = not self._open_begun
+                if abandon:
+                    self._abandoned.set()
+            if abandon:
+                self._thread.wait()  # it sees "abandoned" and leaves without opening anything (or never started its loop)
                 self._set_state(DbState.FAILED)
                 self._fatal_message = "The database did not open in time."
-                if not self._thread.wait(int(START_ABANDON_GRACE_SECONDS * 1000)):
-                    _ABANDONED_THREADS.append(self._thread)  # a QThread must not be destroyed while it still runs
                 raise StorageError(self._fatal_message)
+            self._ready.wait()  # the open is under way: never interrupted, never given a second deadline
         if self._open_error is not None:
             self._thread.wait()
             self._set_state(DbState.FAILED)
@@ -525,8 +531,12 @@ class Database(_DatabaseBase):
     # -- the database thread ---------------------------------------------------------------------------------------------------
 
     def _run_loop(self) -> None:
-        if self._abandoned.is_set():
-            return
+        if self._before_open is not None:  # test seam: runs on this thread before the open is decided
+            self._before_open()
+        with self._start_lock:
+            if self._abandoned.is_set():  # start() gave up before the open began: open nothing, serve nothing
+                return
+            self._open_begun = True
         try:
             store = Store.open(self._path)
         except StorageError as exc:
@@ -537,12 +547,8 @@ class Database(_DatabaseBase):
             self._open_error = StorageError(f"The database could not be opened: {exc}")
             self._ready.set()
             return
-        with self._start_lock:
-            if self._abandoned.is_set():  # start() gave up while this was opening: close it, serve nothing
-                store.close()
-                return
-            self._executor = CommandExecutor(store, self._hooks)
-            self._ready.set()
+        self._executor = CommandExecutor(store, self._hooks)
+        self._ready.set()
         failed = False
         try:
             while True:
