@@ -187,6 +187,76 @@ def hover_row(window, row: int) -> None:
     pump(80)
 
 
+def capture_discovery_states(window: MainWindow, mode: str, size: tuple[int, int]) -> None:
+    """The Folder discovery page in each of its states (the scan itself is real, or replaced by a controllable one)."""
+    from hash_helper import discovery_view
+    from hash_helper.discovery import DiscoveredFile, DiscoveryResult
+
+    music = str(Path(WORK) / "Music")
+    window._discovery_table.clearSelection()
+    window.discover_folder(music)  # a real scan of the synthetic library, then ONE row selected
+    end = time.monotonic() + 20
+    while window._worker is not None and time.monotonic() < end:
+        app.processEvents()
+    pump(200)
+    table = window._discovery_table
+    table.selectRow(next(r for r in range(table.rowCount()) if table.cell_text(r, 5) == "Not registered"))
+    save(window, "discovery_one_selected", mode, size)
+    table.clearSelection()
+
+    real = discovery_view.discover
+
+    def slow(partial: bool):
+        def run(root, include_hidden=False, cancel_check=None, progress_callback=None):
+            result = DiscoveryResult(root=root, folders_scanned=3)
+            if partial:
+                result.files = [DiscoveredFile(f"track {i}.flac", os.path.join(root, f"track {i}.flac"), 1000 + i, "No restrictions reported")
+                                for i in range(1, 6)]
+            if progress_callback:
+                progress_callback(len(result.files) or 42, 3, os.path.join(root, "Aurora Lane - Night Signals (2019)"))
+            while not cancel_check():
+                time.sleep(0.003)
+            result.cancelled = True
+            return result
+        return run
+
+    for name, partial in (("discovery_scanning", True),):
+        discovery_view.discover = slow(partial)
+        window.discover_folder(music)
+        pump(250)
+        save(window, name, mode, size)
+        window._cancel_hashing()
+        end = time.monotonic() + 10
+        while window._worker is not None and time.monotonic() < end:
+            app.processEvents()
+        pump(150)
+        save(window, "discovery_cancelled_partial", mode, size)
+    discovery_view.discover = slow(False)
+    window.discover_folder(music)
+    pump(250)
+    window._cancel_hashing()
+    end = time.monotonic() + 10
+    while window._worker is not None and time.monotonic() < end:
+        app.processEvents()
+    pump(150)
+    save(window, "discovery_cancelled_empty", mode, size)
+    discovery_view.discover = real
+    empty = Path(WORK) / "EmptyFolder"
+    empty.mkdir(exist_ok=True)
+    window.discover_folder(str(empty))
+    end = time.monotonic() + 10
+    while window._worker is not None and time.monotonic() < end:
+        app.processEvents()
+    pump(150)
+    save(window, "discovery_no_files", mode, size)
+    window.discover_folder(str(Path(WORK) / "no such folder"))
+    end = time.monotonic() + 10
+    while window._worker is not None and time.monotonic() < end:
+        app.processEvents()
+    pump(150)
+    save(window, "discovery_failed", mode, size)
+
+
 def main() -> None:
     store, files = library()  # registered 4 days and 7 hours ago
     gate = Gate()
@@ -284,6 +354,8 @@ def main() -> None:
                                       (files["07 - Interlude.flac"], "Changed during hashing"), (files["08 - Reprise.flac"], "Cancelled")):
                     t.set_batch_outcome(str(path), outcome)
                 save(w, "discovery_batch_result", mode, size)
+                if want("discovery_states"):
+                    capture_discovery_states(w, mode, size)  # (new.txt is still there: one file is not registered yet)
                 (Path(WORK) / "Music" / "new.txt").unlink(missing_ok=True)  # so the next theme or size scans the same files
             if want("history"):
                 w._tabs.setCurrentIndex(2)

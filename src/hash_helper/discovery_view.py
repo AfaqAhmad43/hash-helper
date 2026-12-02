@@ -23,8 +23,13 @@ HEADERS = ("File name", "Full path", "Size", "Outcome", "Accessibility / details
 _NAME, _PATH, _SIZE, _OUTCOME, _DETAILS, _REGISTRATION, _BATCH = range(7)
 NOT_REGISTERED = "Not registered"
 
-# How a batch result is drawn (a dot); a successful registration has no dot, because nothing about it needs attention.
+# How a batch result is drawn (a chip). The icon's shape and the word, not only the colour, say what happened. A registration is
+# never drawn as a verification: a registered file is "never verified" here (or "no baseline"), whatever its history.
 _BATCH_STATUS = {
+    "Queued": tk.UNFINISHED,
+    batch.REGISTERED_WITH_BASELINE: tk.NEVER,
+    batch.REGISTERED_WITHOUT_BASELINE: tk.NO_BASELINE,
+    batch.ALREADY_REGISTERED: tk.NEVER,
     batch.MISSING: tk.MISSING,
     batch.INACCESSIBLE: tk.INACCESSIBLE,
     batch.CHANGED_DURING_HASHING: tk.WARNING,
@@ -33,6 +38,11 @@ _BATCH_STATUS = {
     batch.NOT_ELIGIBLE: tk.WARNING,
     batch.CANCELLED: tk.UNFINISHED,
     batch.NOT_PROCESSED: tk.UNFINISHED,
+}
+_REGISTRATION_STATUS = {
+    NOT_REGISTERED: tk.UNFINISHED,  # nothing has been done yet: it can still be registered
+    "Registered, with baseline": tk.NEVER,
+    "Registered, no baseline": tk.NO_BASELINE,
 }
 
 
@@ -88,7 +98,9 @@ class DiscoveredFileTable(QTableWidget):
         # not eligible (skipped entries, already-registered files) can be looked at, but
         # are never part of what a registration acts on.
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        install_table_style(self, {_PATH: MUTED, _SIZE: MONO_RIGHT, _OUTCOME: STATUS, _DETAILS: MUTED, _BATCH: STATUS})
+        install_table_style(
+            self, {_PATH: MUTED, _SIZE: MONO_RIGHT, _OUTCOME: STATUS, _DETAILS: MUTED, _REGISTRATION: STATUS, _BATCH: STATUS}
+        )
         self.setWordWrap(False)
         header = self.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -141,7 +153,7 @@ class DiscoveredFileTable(QTableWidget):
                 self._set_cell(row, _BATCH, outcome)
                 item = self.item(row, _BATCH)
                 if item is not None:
-                    item.setData(STATUS_KEY_ROLE, _BATCH_STATUS.get(outcome))
+                    item.setData(STATUS_KEY_ROLE, _BATCH_STATUS.get(outcome))  # the chip
                     if detail:
                         item.setToolTip(detail)
 
@@ -212,9 +224,13 @@ class DiscoveredFileTable(QTableWidget):
         item = QTableWidgetItem(text)
         if column == _PATH:
             item.setToolTip(text)
+        if column == _OUTCOME and not skipped:
+            item.setData(STATUS_KEY_ROLE, tk.NEVER)  # Found: neutral (a listing says nothing about the file's state)
+        elif column == _REGISTRATION:
+            item.setData(STATUS_KEY_ROLE, _REGISTRATION_STATUS.get(text))
         if skipped:
             if column == _OUTCOME:
-                item.setData(STATUS_KEY_ROLE, tk.WARNING)  # a skipped entry is marked with the warning dot
+                item.setData(STATUS_KEY_ROLE, tk.WARNING)  # a skipped entry is marked with the warning chip
             font = QFont(item.font())
             font.setItalic(True)
             item.setFont(font)

@@ -109,7 +109,7 @@ def test_the_table_follows_a_theme_change_without_a_reload(app, manager):
 # -- Discovery -------------------------------------------------------------------------------------------------------------------
 
 
-def test_discovery_marks_skipped_entries_and_batch_failures_with_dots(app, tmp_path):
+def test_discovery_draws_outcome_registration_and_batch_results_as_status_chips(app, tmp_path):
     from hash_helper.discovery import DiscoveredFile, DiscoveryResult, SkippedEntry
 
     table = DiscoveredFileTable()
@@ -119,12 +119,17 @@ def test_discovery_marks_skipped_entries_and_batch_failures_with_dots(app, tmp_p
     found = DiscoveredFile("a.txt", str(folder / "a.txt"), 1, "No restrictions reported")
     skipped = SkippedEntry(str(folder / "link"), "Skipped: link or reparse point", "A link")
     table.show_result(DiscoveryResult(root=str(folder), files=[found], skipped=[skipped], folders_scanned=1), {})
-    assert table.item(0, 3).data(STATUS_KEY_ROLE) is None  # a found file: plain
-    assert table.item(1, 3).data(STATUS_KEY_ROLE) == tk.WARNING  # a skipped entry carries the warning dot
+    assert table.item(0, 3).data(STATUS_KEY_ROLE) == tk.NEVER  # a found file: a neutral chip (a listing proves nothing)
+    assert table.item(1, 3).data(STATUS_KEY_ROLE) == tk.WARNING  # a skipped entry carries the warning chip
+    assert table.item(0, 5).data(STATUS_KEY_ROLE) == tk.UNFINISHED and table.item(0, 5).text() == "Not registered"
+    assert table.item(1, 5).data(STATUS_KEY_ROLE) is None  # a skipped entry has no registration to show
+    table.mark_registered(found.path, None)
     table.set_batch_outcome(found.path, batch.REGISTERED_WITH_BASELINE)
-    assert table.item(0, 6).data(STATUS_KEY_ROLE) is None  # success needs no attention
+    assert table.item(0, 6).data(STATUS_KEY_ROLE) == tk.NEVER  # registered is never drawn as a verification
+    table.set_batch_outcome(found.path, batch.REGISTERED_WITHOUT_BASELINE)
+    assert table.item(0, 6).data(STATUS_KEY_ROLE) == tk.NO_BASELINE
     for outcome, key in ((batch.MISSING, tk.MISSING), (batch.INACCESSIBLE, tk.INACCESSIBLE), (batch.HASHING_FAILED, tk.WARNING),
-                         (batch.CANCELLED, tk.UNFINISHED), (batch.NOT_PROCESSED, tk.UNFINISHED)):
+                         (batch.CANCELLED, tk.UNFINISHED), (batch.NOT_PROCESSED, tk.UNFINISHED), ("Queued", tk.UNFINISHED)):
         table.set_batch_outcome(found.path, outcome)
         assert table.item(0, 6).data(STATUS_KEY_ROLE) == key, outcome
     table.deleteLater()
@@ -192,7 +197,7 @@ def window(app, manager, tmp_path):
 
 def test_at_most_one_button_per_tab_is_primary(window):
     primaries = [b.text() for b in window.findChildren(QPushButton) if b.property("role") == "primary"]
-    assert sorted(primaries) == ["Register Selected with Baselines…", "Verify All Registered Files"]
+    assert sorted(primaries) == ["Register with baselines…", "Verify All Registered Files"]
 
 
 def test_the_action_buttons_have_icons_that_are_muted_when_disabled(window):
@@ -265,6 +270,6 @@ def test_every_screen_label_and_control_keeps_its_text(window):
     texts = {b.text() for b in window.findChildren(QPushButton)}
     for expected in ("Select File…", "Discover Folder…", "Calculate SHA-256", "Verify Against Baseline", "Cancel",
                      "Register and Create Baseline…", "Register Without Baseline…", "Copy Hash", "Verify This File",
-                     "Verify Selected", "Verify All Registered Files", "Create Baseline…", "Refresh List", "Select All",
-                     "Clear Selection", "Register This File with Baseline…", "Register Selected with Baselines…"):
+                     "Verify Selected", "Verify All Registered Files", "Create Baseline…", "Refresh List", "Select all eligible",
+                     "Clear", "Register without baselines…", "Register with baselines…"):
         assert expected in texts, expected

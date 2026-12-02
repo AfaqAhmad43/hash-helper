@@ -3,15 +3,16 @@
 * ``Card``: a rounded, bordered surface with a faint painted shadow (no graphics effect, so tables inside stay fast).
 * ``NavRail``: the left navigation (brand, grouped pages, a status card at the foot) that collapses to icons.
 * ``PageHeader``: breadcrumb, page title, subtitle and the page's actions.
-* ``SelectionBar``, ``InfoBar`` and ``EmptyState``.
+* ``SelectionBar``, ``InfoBar``, ``EmptyState`` and ``CheckBox``.
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QTextOption
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QTextOption
 from PySide6.QtWidgets import (
     QBoxLayout,
+    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -448,7 +449,10 @@ class EmptyState(QWidget):
     """What a screen shows when there is nothing to list: an icon, an optional title and one helpful sentence.
 
     Compact: one left-aligned line (a note above a table). Not compact: a centred block with a round icon badge.
+    A centred block can also carry one action button (``set_action``); ``actionClicked`` is emitted when it is pressed.
     """
+
+    actionClicked = Signal()
 
     def __init__(self, text: str = "", *, title: str = "", icon: str = "folder-search", compact: bool = False,
                  parent: QWidget | None = None) -> None:
@@ -469,6 +473,7 @@ class EmptyState(QWidget):
         self._layout.addWidget(self._icon)
         self._layout.addWidget(self._title)
         self._layout.addWidget(self._body, 1)
+        self._action: QPushButton | None = None  # created by the first set_action: most empty states have none
         self._layout.addItem(self._bottom)
         self._compact = None
         self._icon_size = 16
@@ -510,6 +515,10 @@ class EmptyState(QWidget):
             self._icon.set_size(22, badge=True)
         self._layout.invalidate()
         self.set_icon(self._icon_name)
+        wanted = self._action is not None and bool(self._action.text())
+        if self._action is not None:
+            self._action.setVisible(wanted and not compact)
+        self._layout.setStretchFactor(self._body, 0 if wanted and not compact else 1)
 
     def text(self) -> str:
         return self._body.text()
@@ -521,9 +530,66 @@ class EmptyState(QWidget):
         self._title.setText(title)
         self._title.setVisible(bool(title))
 
+    def set_action(self, text: str | None, icon: str | None = None) -> None:
+        """Show one action button under the text (``None`` hides it). Only a centred (not compact) block shows it."""
+        if self._action is None:
+            if not text:
+                return
+            self._action = QPushButton()
+            self._action.clicked.connect(self.actionClicked.emit)
+            self._layout.insertWidget(self._layout.indexOf(self._body) + 1, self._action, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._action.setText(text or "")
+        if text and icon:
+            bind_icon(self._action, icon, "text", 16)
+        self._action.setVisible(bool(text) and not self._compact)
+        self._layout.setStretchFactor(self._body, 0 if text and not self._compact else 1)
+
+    def action_button(self) -> QPushButton | None:
+        """The action button, or None while no action has been set."""
+        return self._action
+
     def set_icon(self, name: str) -> None:
         self._icon_name = name
         bind_icon(self._icon, name, "accent" if not self._compact else "text_muted", self._icon_size)
+
+
+class CheckBox(QCheckBox):
+    """A check box drawn from the tokens: a 16 px box with a 3:1 border (so it shows on every surface in both themes), an
+    accent fill with a tick when checked, an accent border on hover, and a 2 px focus ring."""
+
+    _BOX = 16
+    _GAP = 8
+
+    def sizeHint(self) -> QSize:  # noqa: N802 (Qt naming)
+        metrics = QFontMetrics(self.font())
+        return QSize(self._BOX + self._GAP + metrics.horizontalAdvance(self.text()) + 4, max(self._BOX + 8, metrics.height() + 6))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt naming)
+        return self.sizeHint()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        t = theme.tokens()
+        enabled = self.isEnabled()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(1.5, (self.height() - self._BOX) / 2 + 0.5, self._BOX - 1, self._BOX - 1)
+        checked = self.isChecked()
+        hovered = self.underMouse() and enabled
+        border = t.accent if (checked or hovered) and enabled else (t.border_control if enabled else t.hairline)
+        painter.setPen(QPen(QColor(border), 1.25))
+        painter.setBrush(QColor(t.accent if checked and enabled else (t.surface_subtle if not enabled else t.surface)))
+        painter.drawRoundedRect(box, 4, 4)
+        if checked:
+            pixmap = icons.pixmap("check", "accent_text" if enabled else "disabled_text", 12)
+            painter.drawPixmap(int(box.left() + (box.width() - 12) / 2), int(box.top() + (box.height() - 12) / 2), pixmap)
+        if self.hasFocus() and enabled:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(t.accent), 2))
+            painter.drawRoundedRect(box.adjusted(-2, -2, 2, 2), 5, 5)
+        painter.setPen(QColor(t.text if enabled else t.disabled_text))
+        painter.setFont(self.font())
+        text_rect = QRectF(self._BOX + self._GAP, 0, self.width() - self._BOX - self._GAP, self.height())
+        painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), self.text())
 
 
 # -- status chip, digest box, adaptive row, operation bar --------------------------------------------------------------------------

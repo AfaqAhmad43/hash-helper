@@ -204,3 +204,62 @@ def test_a_disabled_table_draws_in_the_disabled_colour_and_no_hover(app, manager
 
 def test_the_delegate_is_a_plain_styled_delegate_so_tooltips_still_work(app):
     assert isinstance(TableDelegate(), __import__("PySide6.QtWidgets", fromlist=["QStyledItemDelegate"]).QStyledItemDelegate)
+
+
+# -- EmptyState action ---------------------------------------------------------------------------------------------------------------
+
+
+def test_an_empty_state_can_carry_one_action_that_only_a_centred_block_shows(app, manager):
+    state = EmptyState("Nothing here.", title="Empty")
+    clicked = []
+    state.actionClicked.connect(lambda: clicked.append(True))
+    assert state.action_button() is None and not state.findChildren(QPushButton)  # no action unless one is set
+    state.set_action("Discover Folder…", "folder-plus")
+    assert state.action_button().text() == "Discover Folder…" and not state.action_button().isHidden()
+    state.action_button().click()
+    assert clicked == [True]
+    state.set_compact(True)  # a one-line note has no room for a button
+    assert state.action_button().isHidden()
+    state.set_compact(False)
+    assert not state.action_button().isHidden()
+    state.set_action(None)
+    assert state.action_button().isHidden()
+    EmptyState("x").set_action(None)  # clearing an action that was never set is a no-op
+
+
+# -- CheckBox ----------------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", [ThemeMode.LIGHT, ThemeMode.DARK])
+def test_a_check_box_shows_its_box_and_its_tick_in_both_themes(app, manager, mode):
+    from PySide6.QtGui import QColor
+
+    from hash_helper.ui.widgets import CheckBox
+
+    manager.set_mode(mode)
+    t = manager.tokens
+    box = CheckBox("Include hidden files")
+    box.resize(box.sizeHint())
+    box.show()
+    QApplication.processEvents()
+    assert box.sizeHint().width() > 24 and box.text() == "Include hidden files"
+    y = box.height() // 2
+
+    def sample(x, y):
+        return box.grab().toImage().pixelColor(x, y)
+
+    def distance(c, hexcolour):
+        o = QColor(hexcolour)
+        return abs(c.red() - o.red()) + abs(c.green() - o.green()) + abs(c.blue() - o.blue())
+
+    # unchecked: the box edge is drawn in the 3:1 control border, so it stands out from the surface it sits on
+    edge = max((sample(x, y) for x in (1, 2, 3)), key=lambda c: distance(c, t.surface))
+    assert distance(edge, t.surface) > 90
+    box.setChecked(True)
+    QApplication.processEvents()
+    fill = sample(4, y)  # inside the box, left of the tick: the accent fill
+    assert distance(fill, t.accent) < 30
+    box.setEnabled(False)
+    QApplication.processEvents()
+    assert not box.isEnabled()
+    box.close()

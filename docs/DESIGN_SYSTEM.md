@@ -58,6 +58,13 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
   cards on the page colour; one card per job.
 * **Operation bar** under the header on every page: the status line and, while something runs, a card with the progress bar and
   Cancel. It is global, so an operation can always be cancelled.
+* **Folder discovery page:** a scan card (folder path, one status line, *Include hidden files*), a one-line info note, then either a
+  centred state card (before the first scan, scanning, nothing found, cancelled with nothing found, failed; one optional action) or
+  the results: a **registration bar** (a selection bar: the selected count, *Select all eligible*, *Clear*, then the secondary
+  *Register without baselines…* and the primary *Register with baselines…*, both disabled until an eligible row is selected) above
+  the table card. One eligible row selected uses the single-file review and authorization; two or more use the batch authorization.
+  Its *Outcome*, *Registration* and *Batch result* cells are status chips with the neutral *never verified* / *no baseline* styles:
+  a registration is never drawn as a match.
 * **Registered files page:** toolbar (search, status filter, count, refresh) over a table card, with the **file panel** beside it
   (340 px) or, when the page is narrower than 1000 px, below it as a dock that starts folded to one line. The panel is a card with
   two pages chosen by a segmented control at its top: *Selected file* (stored facts about the selected row, chips, whole path and
@@ -73,7 +80,8 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
 | Ghost button | Transparent, secondary text; hover tint |
 | Input / combo | 34 px, 8 px radius, 1 px control border, 2 px accent border on focus |
 | Tabs | Not used for page navigation; the sidebar is |
-| Selection bar | Accent-tint fill with a 1 px accent border, 10 px radius; holds the counts and bulk actions |
+| Selection bar | Accent-tint fill with a 1 px accent border, 10 px radius; holds the counts and bulk actions (on Folder discovery it is the registration bar and stays visible, with its actions disabled, while nothing eligible is selected) |
+| Check box | 16 px box, 4 px radius, 3:1 control border, accent fill with a tick when checked, accent border on hover, 2 px focus ring (drawn from the tokens, so it shows in both themes) |
 | Info bar | Card surface with an indigo info icon (neutral/info); tinted for warning and error |
 | Empty state | A 44 px circular accent-tint badge with an icon, a title, one sentence |
 | Progress | 6 px bar, accent fill on a hairline track; text lives beside it, never inside |

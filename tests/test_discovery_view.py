@@ -159,3 +159,24 @@ def test_batch_results_are_shown_per_file(table):
     assert table.cell_text(0, 6) == "—"
     table.set_batch_outcome(r"C:\elsewhere\z", "Missing")  # not listed: ignored
     assert table.rowCount() == 6
+
+
+# -- status chips and row height -------------------------------------------------------------------------------------------------------
+
+
+def test_the_registration_column_is_drawn_as_a_chip_with_its_word_and_the_rows_are_38_px(table):
+    from hash_helper.ui import tokens as tk
+    from hash_helper.ui.delegates import STATUS_KEY_ROLE, split_status_text
+
+    assert tk.ROW_HEIGHT == 38 and table.verticalHeader().defaultSectionSize() == 38
+    table.show_result(
+        DiscoveryResult(root="r", files=[DiscoveredFile("a.txt", "r/a.txt", 1, "ok")], folders_scanned=1),
+        {},
+    )
+    cell = table.item(0, 5)
+    assert cell.text() == "Not registered" and cell.data(STATUS_KEY_ROLE) == tk.UNFINISHED  # the word is always there
+    from hash_helper.discovery_view import _REGISTRATION_STATUS
+
+    for text, key in (("Registered, with baseline", tk.NEVER), ("Registered, no baseline", tk.NO_BASELINE)):
+        assert split_status_text(text)[0] == "Registered"  # the chip says "Registered"; the rest follows in muted text
+        assert _REGISTRATION_STATUS[text] == key and key != tk.MATCHED  # never drawn as a verified match

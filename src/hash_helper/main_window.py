@@ -47,7 +47,6 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QGridLayout,
@@ -96,9 +95,11 @@ from .details_panel import MODE_REVIEW, MODE_SELECTED, FileFacts, FilePanel
 from .ui.widgets import (
     AdaptiveRow,
     Card,
+    CheckBox,
     DigestBox,
     EmptyState,
     FlowLayout,
+    IconLabel,
     InfoBar,
     NavRail,
     OperationBar,
@@ -159,7 +160,7 @@ def _plural(count: int, singular: str, plural: str | None = None) -> str:
 def _scan_summary(result: DiscoveryResult) -> str:
     """One clear, honest sentence-set about what a scan found (and did not)."""
     if result.error:
-        return f"Discovery could not start: {_sentence(result.error)} Nothing was read or stored."
+        return f"Discovery could not start: {_sentence(result.error)}"
     files = _plural(len(result.files), "file")
     folders = _plural(result.folders_scanned, "folder")
     if result.cancelled:
@@ -177,7 +178,7 @@ def _scan_summary(result: DiscoveryResult) -> str:
             f" {_plural(result.hidden_skipped, 'hidden entry', 'hidden entries')} not included "
             "(tick “Include hidden files” and scan again to see them)."
         )
-    return text + " Nothing has been hashed, registered, or stored."
+    return text
 
 
 def format_size(size: int) -> str:
@@ -491,66 +492,87 @@ class MainWindow(QMainWindow):
         self._discovery_table = DiscoveredFileTable()
         self._discovery_table.setMinimumHeight(150)
         self._discovery_table.itemSelectionChanged.connect(self._update_buttons)
-        self._discovery_summary = QLabel(
-            "Choose “Discover Folder…” to list the files in a folder and its subfolders. "
-            "Discovery only lists files: nothing is read, hashed, registered, or stored."
-        )
+
+        # The scan area: which folder, how the scan went (one concise line), and the one scan option.
+        folder_icon = IconLabel(18)
+        bind_icon(folder_icon, "folder", "text_muted", 18)
+        self._discovery_path = WrapText("", min_lines=1)  # wraps anywhere: a long path is never cut off
+        self._discovery_path.setProperty("plain", True)
+        self._discovery_path.setAccessibleName("Folder")
+        self._discovery_summary = QLabel()
         self._discovery_summary.setWordWrap(True)
-        self._hidden_checkbox = QCheckBox("Include hidden files")
+        self._discovery_summary.setProperty("role", "secondary")
+        self._discovery_summary.setAccessibleName("Scan status")
+        self._hidden_checkbox = CheckBox("Include hidden files")
         self._hidden_checkbox.setToolTip("Applies to the next scan. Hidden files are left out by default.")
-        self._select_all_button = QPushButton("Select All")
-        self._select_all_button.setToolTip("Selects every eligible file: not skipped, and not already registered.")
+        scan_card = Card(padding=(16, 12, 16, 12))
+        scan_card.body.setSpacing(6)
+        path_row = QHBoxLayout()
+        path_row.setSpacing(8)
+        path_row.addWidget(folder_icon, 0, Qt.AlignmentFlag.AlignTop)
+        path_row.addWidget(self._discovery_path, 1)
+        status_row = QHBoxLayout()
+        status_row.setSpacing(16)
+        status_row.addWidget(self._discovery_summary, 1)
+        status_row.addWidget(self._hidden_checkbox, 0, Qt.AlignmentFlag.AlignTop)
+        scan_card.body.addLayout(path_row)
+        scan_card.body.addLayout(status_row)
+        self._discovery_note = InfoBar(
+            "Discovery only lists files: nothing is read, hashed, registered, or stored until you authorize it. "
+            "Accessibility reflects file attributes, not a read test.",
+            "info",
+        )
+
+        # The unified registration bar: the selection and the two ways to register it. One selected file goes through the
+        # single-file review and authorization; two or more go through the batch authorization. Nothing registers on its own.
+        self._select_all_button = QPushButton("Select all eligible")
+        self._select_all_button.setToolTip("Selects every file that is not skipped and not already registered.")
         self._select_all_button.clicked.connect(self.select_all_discovered)
-        self._clear_selection_button = QPushButton("Clear Selection")
+        self._clear_selection_button = QPushButton("Clear")
         self._clear_selection_button.clicked.connect(self.clear_discovery_selection)
         self._selection_label = QLabel()
-        self._disc_register_button = QPushButton("Register This File with Baseline…")
-        self._disc_register_button.clicked.connect(lambda: self.register_discovered(True))
-        self._disc_register_nobaseline_button = QPushButton("Register This File Without Baseline…")
-        self._disc_register_nobaseline_button.clicked.connect(lambda: self.register_discovered(False))
-        self._batch_baseline_button = QPushButton("Register Selected with Baselines…")
-        self._batch_baseline_button.clicked.connect(lambda: self.register_batch(True))
-        self._batch_nobaseline_button = QPushButton("Register Selected Without Baselines…")
-        self._batch_nobaseline_button.clicked.connect(lambda: self.register_batch(False))
-        one_file_row = FlowLayout()
-        one_file_label = QLabel("One file (select a single row):")
-        one_file_label.setProperty("role", "secondary")
-        one_file_row.addWidget(one_file_label)
-        one_file_row.addWidget(self._disc_register_button)
-        one_file_row.addWidget(self._disc_register_nobaseline_button)
-        batch_row = FlowLayout()
-        batch_label = QLabel("All selected files:")
-        batch_label.setProperty("role", "secondary")
-        batch_row.addWidget(batch_label)
-        batch_row.addWidget(self._batch_baseline_button)
-        batch_row.addWidget(self._batch_nobaseline_button)
-        discovery_hint = QLabel(
-            "Review the files, select one or more, and register them. Registration always needs "
-            "your explicit authorization, and nothing is registered automatically. Accessibility "
-            "shows file attributes only: whether a file can really be read is checked when it is opened."
-        )
-        discovery_hint.setWordWrap(True)
-        discovery_hint.setProperty("role", "hint")
-        repolish(discovery_hint)
+        self._selection_label.setAccessibleName("Selection")
+        self._register_without_baseline_button = QPushButton("Register without baselines…")
+        self._register_without_baseline_button.clicked.connect(lambda: self.register_from_selection(False))
+        self._register_with_baseline_button = QPushButton("Register with baselines…")
+        self._register_with_baseline_button.clicked.connect(lambda: self.register_from_selection(True))
+        self._registration_bar = SelectionBar()
+        self._registration_bar.setAccessibleName("Registration")
+        self._registration_bar.row.addWidget(self._selection_label)
+        self._registration_bar.row.addWidget(self._select_all_button)
+        self._registration_bar.row.addWidget(self._clear_selection_button)
+        self._registration_bar.row.addStretch(1)
+        self._registration_bar.row.addWidget(self._register_without_baseline_button)
+        self._registration_bar.row.addWidget(self._register_with_baseline_button)
+        discovery_card = Card(padding=(0, 0, 0, 6))
+        discovery_card.body.setSpacing(0)
+        discovery_card.body.addWidget(self._discovery_table, 1)
+        results = QWidget()
+        results_layout = QVBoxLayout(results)
+        results_layout.setContentsMargins(0, 0, 0, 0)
+        results_layout.setSpacing(10)
+        results_layout.addWidget(self._registration_bar)
+        results_layout.addWidget(discovery_card, 1)
+
+        # What the page shows instead of the table before a scan, while scanning, and when there is nothing to list.
+        self._discovery_state = EmptyState()
+        self._discovery_state.actionClicked.connect(self.choose_folder)
+        state_card = Card()
+        state_card.body.addWidget(self._discovery_state, 1)
+        self._discovery_pages = QStackedWidget()
+        self._discovery_pages.addWidget(state_card)
+        self._discovery_pages.addWidget(results)
+
         discovery_box = QWidget()
         discovery_layout = QVBoxLayout(discovery_box)
         discovery_layout.setContentsMargins(0, 0, 0, 0)
         discovery_layout.setSpacing(10)
-        selection_bar = SelectionBar()
-        selection_bar.row.addWidget(self._select_all_button)
-        selection_bar.row.addWidget(self._clear_selection_button)
-        selection_bar.row.addWidget(self._selection_label, 1)
-        discovery_card = Card(padding=(0, 0, 0, 6))
-        discovery_card.body.setSpacing(0)
-        discovery_card.body.addWidget(self._discovery_table, 1)
-        discovery_layout.addWidget(self._discovery_summary)
-        discovery_layout.addWidget(self._hidden_checkbox)
-        discovery_layout.addWidget(selection_bar)
-        discovery_layout.addWidget(discovery_card, 1)
-        discovery_layout.addLayout(one_file_row)
-        discovery_layout.addLayout(batch_row)
-        discovery_layout.addWidget(discovery_hint)
+        discovery_layout.addWidget(scan_card)
+        discovery_layout.addWidget(self._discovery_note)
+        discovery_layout.addWidget(self._discovery_pages, 1)
         self._discovery_box = discovery_box
+        self._discovery_kind = ""
+        self._show_discovery_state("initial")
 
         self._history_view = VerificationHistoryView(self._db)  # read-only: it never writes to the database
         self._tabs = PageStack()
@@ -597,7 +619,7 @@ class MainWindow(QMainWindow):
 
     def _decorate(self) -> None:
         """Button roles and icons, the tab icons, and (when a theme engine is present) the View > Theme menu."""
-        primary = (self._list_verify_all_button, self._batch_baseline_button)
+        primary = (self._list_verify_all_button, self._register_with_baseline_button)
         for button in primary:
             button.setProperty("role", "primary")  # at most one primary action per tab
             repolish(button)
@@ -613,8 +635,7 @@ class MainWindow(QMainWindow):
             (self._list_verify_all_button, "play"),
             (self._list_baseline_button, "shield-check"),
             (self._list_refresh_button, "refresh-cw"),
-            (self._disc_register_button, "shield-check"),
-            (self._batch_baseline_button, "shield-check"),
+            (self._register_with_baseline_button, "shield-check"),
         )
         for button, name in icons:
             bind_icon(button, name, "accent_text" if button in primary else "text", 16)
@@ -639,9 +660,34 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int, str)
     def _on_scan_progress(self, files: int, folders: int, current: str) -> None:
-        self._discovery_summary.setText(
-            f"Scanning… {files:,} file(s) in {folders:,} folder(s) so far. Current folder: {current}"
+        self._discovery_state.setText(
+            f"{_plural(files, 'file')} in {_plural(folders, 'folder')} so far.\nCurrent folder: {current}"
         )
+        self._discovery_summary.setText(f"Scanning… {files:,} file(s) in {folders:,} folder(s) so far. Use Cancel to stop.")
+
+    def _show_discovery_state(self, kind: str, *, text: str = "") -> None:
+        """Show what the page has to say when there is no table: ``initial``, ``scanning``, ``empty``, ``cancelled`` or
+        ``failed``. (``results`` shows the table.) Every state says only what is true: a scan that did not finish is never
+        presented as a completed one, and none of them has registered or stored anything."""
+        self._discovery_kind = kind
+        states = {
+            "initial": ("folder-search", "Choose a folder to discover",
+                        "Hash-Helper lists the files in a folder and its subfolders so you can choose which to register. "
+                        "Nothing is read, hashed, or stored.", "Discover Folder…"),
+            "scanning": ("folder-search", "Scanning…", text or "Listing files. They are only listed, never read.", None),
+            "empty": ("folder", "No files found", text, "Choose another folder…"),
+            "cancelled": ("x", "Scan cancelled", text, "Choose another folder…"),
+            "failed": ("triangle-exclamation-point", "The scan could not finish", text, "Choose another folder…"),
+        }
+        icon, title, body, action = states[kind]
+        self._discovery_state.set_icon(icon)
+        self._discovery_state.set_title(title)
+        self._discovery_state.setText(body)
+        self._discovery_state.set_action(action, "folder-plus" if action else None)
+        self._discovery_pages.setCurrentIndex(0)
+        if kind == "initial":
+            self._discovery_path.setText("No folder chosen yet")
+            self._discovery_summary.setText("Nothing has been scanned.")
 
     @Slot(object)
     def _on_scan_done(self, result: DiscoveryResult) -> None:
@@ -662,7 +708,31 @@ class MainWindow(QMainWindow):
         self._discovery_table.show_result(result, registered)
         summary = _scan_summary(result)
         self._discovery_summary.setText(summary)
-        self._status.setText(summary.split(" Nothing has been")[0])
+        if result.error or result.cancelled:
+            self._status.setText(summary)  # a scan that did not finish is stated on the global line too
+        elif not (result.files or result.skipped):
+            self._status.setText("Scan finished. There are no files to list.")
+        else:
+            self._status.setText("Scan finished. Select the files to register; nothing is registered until you authorize it.")
+        if result.error:
+            self._show_discovery_state("failed", text=f"{_sentence(result.error)} Nothing was read or stored.")
+        elif not result.files and not result.skipped:
+            if result.cancelled:
+                self._show_discovery_state(
+                    "cancelled", text="The scan was stopped before any file was found. Nothing was registered or stored."
+                )
+            else:
+                extra = (
+                    f" {_plural(result.hidden_skipped, 'hidden entry', 'hidden entries')} not included: tick "
+                    "“Include hidden files” and scan again to see them."
+                    if result.hidden_skipped else ""
+                )
+                self._show_discovery_state(
+                    "empty", text=f"This folder and its subfolders contain no ordinary files.{extra} Nothing was registered or stored."
+                )
+        else:  # a (possibly partial or all-skipped) list: the table, with the status line saying how complete it is
+            self._discovery_kind = "results"
+            self._discovery_pages.setCurrentIndex(1)
         self._update_buttons()
 
     @Slot(str)
@@ -674,6 +744,7 @@ class MainWindow(QMainWindow):
             return
         self._discovery_summary.setText(f"Discovery failed: {_sentence(message)} Nothing was read or stored.")
         self._status.setText(self._discovery_summary.text())
+        self._show_discovery_state("failed", text=f"{_sentence(message)} Nothing was read or stored.")
         self._update_buttons()
 
     def _note_registered(self, record: RegisteredFile) -> None:
@@ -746,6 +817,9 @@ class MainWindow(QMainWindow):
         if self._busy():
             return  # one operation at a time
         self._discovery_table.clear_result()
+        self._discovery_path.setText(path)
+        self._discovery_path.setToolTip(path)
+        self._show_discovery_state("scanning")
         self._tabs.setCurrentWidget(self._discovery_box)
         self._mode = _MODE_SCAN
         self._worker = DiscoveryWorker(path, self._hidden_checkbox.isChecked())
@@ -755,7 +829,7 @@ class MainWindow(QMainWindow):
         self._worker.progress.connect(self._on_scan_progress)
         self._worker.finished_scan.connect(self._on_scan_done)
         self._worker.failed.connect(self._on_scan_failed)
-        self._discovery_summary.setText(f"Scanning {path} …")
+        self._discovery_summary.setText("Scanning… use Cancel to stop. Files are only listed, never read.")
         self._status.setText("Scanning the folder. Files are only listed, never read.")
         self._progress.setRange(0, 0)  # busy indicator: the total is unknown
         self._progress.setVisible(True)
@@ -881,17 +955,32 @@ class MainWindow(QMainWindow):
         self._status.setText(text)
         self._update_buttons()
 
-    def register_discovered(self, with_baseline: bool) -> None:
-        """Register the selected discovered file through the existing authorized workflows."""
+    def register_from_selection(self, with_baseline: bool) -> None:
+        """The registration bar's two actions. One eligible file selected: the single-file review and authorization. Two or
+        more: the batch authorization. Nothing is registered here; both flows ask first."""
         if self._busy() or self._db is None:
             return
-        entry = self._discovery_table.selected_file()
-        if entry is None:
-            self._status.setText("Select a discovered file in the list first.")
+        files = self._discovery_table.selected_eligible_files()
+        if len(files) == 1:
+            self.register_discovered(with_baseline)
+        else:
+            self.register_batch(with_baseline)
+
+    def register_discovered(self, with_baseline: bool) -> None:
+        """Register the one selected discovered file through the existing authorized single-file workflows."""
+        if self._busy() or self._db is None:
             return
-        if self._discovery_table.selected_registration_text() != NOT_REGISTERED:
-            self._status.setText("This file is already registered. Nothing was changed.")
+        files = self._discovery_table.selected_eligible_files()
+        if len(files) > 1:
+            self._status.setText("Select one file for this action, or use the registration bar to register several.")
             return
+        if not files:
+            if self._discovery_table.selected_file() is None:
+                self._status.setText("Select a discovered file in the list first.")
+            else:
+                self._status.setText("This file is already registered. Nothing was changed.")
+            return
+        entry = files[0]
         if not self.select_path(entry.path):  # e.g. the file vanished since the scan; explains why
             return
         if with_baseline:
@@ -1897,25 +1986,18 @@ class MainWindow(QMainWindow):
         self._discover_button.setEnabled(not busy)
         self._hidden_checkbox.setEnabled(not busy)
         self._discovery_table.setEnabled(not busy)
-        can_register = (
-            self._has_db
-            and not busy
-            and self._discovery_table.selected_file() is not None
-            and self._discovery_table.selected_registration_text() == NOT_REGISTERED
-        )
-        self._disc_register_button.setEnabled(can_register)
-        self._disc_register_nobaseline_button.setEnabled(can_register)
         table = self._discovery_table
-        can_batch = self._has_db and not busy and bool(table.selected_eligible_files())
-        self._batch_baseline_button.setEnabled(can_batch)
-        self._batch_nobaseline_button.setEnabled(can_batch)
+        selected_files = table.selected_count()
+        eligible_selected = len(table.selected_eligible_files())
+        can_register = self._has_db and not busy and eligible_selected > 0
+        self._register_with_baseline_button.setEnabled(can_register)
+        self._register_without_baseline_button.setEnabled(can_register)
         self._select_all_button.setEnabled(not busy and table.eligible_count() > 0)
-        self._clear_selection_button.setEnabled(not busy and table.selected_count() > 0)
-        self._selection_label.setText(
-            f"Selected: {table.selected_count()} · "
-            f"eligible to register: {len(table.selected_eligible_files())} of {table.selected_count()} selected · "
-            f"eligible in this list: {table.eligible_count()}"
-        )
+        self._clear_selection_button.setEnabled(not busy and selected_files > 0)
+        text = f"{selected_files:,} selected"
+        if eligible_selected != selected_files:
+            text += f" · {eligible_selected:,} can be registered"
+        self._selection_label.setText(text)
         self._hash_button.setEnabled(has_file and not busy)
         self._register_button.setEnabled(has_file and not busy and self._has_db)
         self._register_nobaseline_button.setEnabled(has_file and not busy and self._has_db)

@@ -1849,9 +1849,11 @@ def tree_snapshot(root):
 def test_initial_discovery_state(app, window):
     assert window._discover_button.text() == "Discover Folder…" and window._discover_button.isEnabled()
     assert not window._hidden_checkbox.isChecked()
-    assert "nothing is read, hashed, registered, or stored" in window._discovery_summary.text()
+    assert "nothing is read, hashed, registered, or stored" in window._discovery_note.text()
+    assert window._discovery_pages.currentIndex() == 0 and window._discovery_kind == "initial"  # the empty state, not a table
+    assert window._discovery_state.action_button().text() == "Discover Folder…"
     assert window._discovery_table.rowCount() == 0
-    assert not window._disc_register_button.isEnabled() and not window._disc_register_nobaseline_button.isEnabled()
+    assert not window._register_with_baseline_button.isEnabled() and not window._register_without_baseline_button.isEnabled()
 
 
 def test_folder_dialog_cancel_does_nothing(app, window, monkeypatch):
@@ -1879,7 +1881,8 @@ def test_scan_shows_every_file_with_its_details_and_registers_nothing(app, windo
     assert a[1] == str(folder / "a.txt") and a[2] == "3 bytes" and a[3] == "Found" and a[4] and a[5] == "Not registered"
     assert window._tabs.currentWidget() is window._discovery_box
     assert "Found 5 files in 5 folders" in window._discovery_summary.text()  # library, disc1, disc2, deeper, empty
-    assert "Nothing has been hashed, registered, or stored" in window._discovery_summary.text()
+    assert "nothing is read, hashed, registered, or stored" in window._discovery_note.text()  # always on the page
+    assert window._discovery_pages.currentIndex() == 1 and window._discovery_path.toPlainText() == str(folder)
     assert row_counts(db_path) == (0, 0) and window._list.rowCount() == 0  # nothing registered automatically
     assert tree_snapshot(folder) == before  # and no file was touched
 
@@ -1937,7 +1940,7 @@ def test_skipped_entries_are_listed_with_their_reason_and_cannot_be_registered(a
     assert {"track1.flac", "track2.mp3"}.isdisjoint(r[0] for r in disc_rows(window))  # only that subtree is missing
     assert {"a.txt", "README", "x.dat"} <= {r[0] for r in disc_rows(window)}
     select_disc(window, "disc1")
-    assert not window._disc_register_button.isEnabled() and not window._disc_register_nobaseline_button.isEnabled()
+    assert not window._register_with_baseline_button.isEnabled() and not window._register_without_baseline_button.isEnabled()
     window.register_discovered(True)
     assert "Select a discovered file" in window._status.text()
 
@@ -2066,9 +2069,9 @@ def test_closing_during_a_scan_is_safe(app, store, tmp_path, monkeypatch):
 
 def test_selecting_a_discovered_file_enables_the_registration_buttons(app, window, tmp_path):
     scan(app, window, make_folder(tmp_path))
-    assert not window._disc_register_button.isEnabled()
+    assert not window._register_with_baseline_button.isEnabled()
     select_disc(window, "a.txt")
-    assert window._disc_register_button.isEnabled() and window._disc_register_nobaseline_button.isEnabled()
+    assert window._register_with_baseline_button.isEnabled() and window._register_without_baseline_button.isEnabled()
 
 
 def test_register_discovered_file_with_a_baseline(app, window, store, tmp_path, db_path, monkeypatch):
@@ -2085,7 +2088,7 @@ def test_register_discovered_file_with_a_baseline(app, window, store, tmp_path, 
     assert disc_row(window, "a.txt")[5] == "Registered, with baseline"
     assert disc_row(window, "README")[5] == "Not registered"  # the rest of the folder is untouched
     assert [r[0] for r in table_rows(window)] == ["a.txt"] and table_rows(window)[0][ATTEMPT] == "UNVERIFIED (never attempted)"
-    assert not window._disc_register_button.isEnabled()  # now it is registered
+    assert not window._register_with_baseline_button.isEnabled()  # now it is registered
 
 
 def test_register_discovered_file_without_a_baseline(app, window, store, tmp_path, db_path, monkeypatch):
@@ -2126,7 +2129,7 @@ def test_a_file_registered_before_the_scan_is_shown_as_registered(app, window, s
     scan(app, window, folder)
     assert disc_row(window, "a.txt")[5] == "Registered, with baseline"
     select_disc(window, "a.txt")
-    assert not window._disc_register_button.isEnabled()
+    assert not window._register_with_baseline_button.isEnabled()
     asked = authorize(monkeypatch, True)
     window.register_discovered(True)  # a direct call is refused too
     assert asked == [] and "already registered" in window._status.text()
@@ -2183,7 +2186,7 @@ def test_a_rescan_reflects_what_is_registered(app, window, tmp_path, monkeypatch
 def test_registration_buttons_are_unavailable_without_storage(app, plain_window, tmp_path):
     scan(app, plain_window, make_folder(tmp_path))
     select_disc(plain_window, "a.txt")
-    assert not plain_window._disc_register_button.isEnabled()
+    assert not plain_window._register_with_baseline_button.isEnabled()
     plain_window.register_discovered(True)
     assert plain_window._thread is None
 
@@ -2230,13 +2233,11 @@ def library_with_batch_candidates(tmp_path):
 
 def test_discovery_supports_selecting_several_files_and_counts_them(app, window, tmp_path):
     scan(app, window, library_with_batch_candidates(tmp_path))
-    assert "Selected: 0" in window._selection_label.text() and "eligible in this list: 5" in window._selection_label.text()
+    assert window._selection_label.text() == "0 selected"
     select_rows(window, "a.txt", "README", "x.dat")
     t = window._discovery_table
     assert (t.selected_count(), len(t.selected_eligible_files()), t.eligible_count()) == (3, 3, 5)
-    assert "Selected: 3" in window._selection_label.text()
-    assert "eligible to register: 3 of 3 selected" in window._selection_label.text()
-    assert "eligible in this list: 5" in window._selection_label.text()
+    assert window._selection_label.text() == "3 selected"  # all three can be registered, so nothing more is said
 
 
 def test_select_all_selects_only_eligible_files_and_clear_selection_empties_it(app, window, store, tmp_path, monkeypatch):
@@ -2258,17 +2259,17 @@ def test_select_all_selects_only_eligible_files_and_clear_selection_empties_it(a
     selected_rows = {r for r in range(t.rowCount()) if t.selectionModel().isRowSelected(r)}
     assert {t.cell_text(r, 0) for r in selected_rows} == {"README", "x.dat"}  # not a.txt, not the skipped folder
     window.clear_discovery_selection()
-    assert t.selected_count() == 0 and "Selected: 0" in window._selection_label.text()
+    assert t.selected_count() == 0 and window._selection_label.text() == "0 selected"
     assert not window._clear_selection_button.isEnabled()
 
 
 def test_nothing_is_selected_or_registered_automatically(app, window, tmp_path, db_path):
     scan(app, window, library_with_batch_candidates(tmp_path))
     t = window._discovery_table
-    assert t.selected_count() == 0 and not window._batch_baseline_button.isEnabled() and not window._batch_nobaseline_button.isEnabled()
+    assert t.selected_count() == 0 and not window._register_with_baseline_button.isEnabled() and not window._register_without_baseline_button.isEnabled()
     window.select_all_discovered()  # selecting is not registering
     assert row_counts(db_path) == (0, 0) and window._batch is None
-    assert window._batch_baseline_button.isEnabled() and window._batch_nobaseline_button.isEnabled()
+    assert window._register_with_baseline_button.isEnabled() and window._register_without_baseline_button.isEnabled()
 
 
 def test_ineligible_rows_can_be_selected_but_are_never_part_of_a_batch(app, window, store, tmp_path):
@@ -2278,18 +2279,19 @@ def test_ineligible_rows_can_be_selected_but_are_never_part_of_a_batch(app, wind
     select_rows(window, "a.txt", "README")
     t = window._discovery_table
     assert t.selected_count() == 2 and [f.name for f in t.selected_eligible_files()] == ["README"]
-    assert "eligible to register: 1 of 2 selected" in window._selection_label.text()
+    assert window._selection_label.text() == "2 selected · 1 can be registered"
     select_rows(window, "a.txt")
-    assert not window._batch_baseline_button.isEnabled()  # only an already-registered file is selected
+    assert not window._register_with_baseline_button.isEnabled()  # only an already-registered file is selected
 
 
-def test_single_file_buttons_need_exactly_one_selected_file(app, window, tmp_path):
+def test_the_registration_bar_enables_both_actions_for_any_eligible_selection(app, window, tmp_path):
     scan(app, window, library_with_batch_candidates(tmp_path))
     select_rows(window, "a.txt")
-    assert window._disc_register_button.isEnabled()
+    assert window._register_with_baseline_button.isEnabled() and window._register_without_baseline_button.isEnabled()
     select_rows(window, "a.txt", "README")
-    assert not window._disc_register_button.isEnabled() and not window._disc_register_nobaseline_button.isEnabled()
-    assert window._batch_baseline_button.isEnabled()
+    assert window._register_with_baseline_button.isEnabled() and window._register_without_baseline_button.isEnabled()
+    window._discovery_table.clearSelection()
+    assert not window._register_with_baseline_button.isEnabled() and not window._register_without_baseline_button.isEnabled()
 
 
 # authorization
@@ -2348,7 +2350,7 @@ def test_batch_is_unavailable_without_storage(app, plain_window, tmp_path, monke
     scan(app, plain_window, library_with_batch_candidates(tmp_path))
     plain_window.select_all_discovered()
     asked = authorize_batch(monkeypatch, True)
-    assert not plain_window._batch_baseline_button.isEnabled()
+    assert not plain_window._register_with_baseline_button.isEnabled()
     plain_window.register_batch(True)
     assert asked == [] and plain_window._batch is None
 
@@ -2473,8 +2475,8 @@ def test_the_window_is_locked_and_shows_progress_while_a_batch_runs(app, window,
     window.register_batch(True)
     app.processEvents()
     assert window._batch is not None and window._cancel_button.isEnabled()
-    for control in (window._select_button, window._discover_button, window._batch_baseline_button,
-                    window._batch_nobaseline_button, window._select_all_button, window._discovery_table,
+    for control in (window._select_button, window._discover_button, window._register_with_baseline_button,
+                    window._register_without_baseline_button, window._select_all_button, window._discovery_table,
                     window._list, window._register_button, window._hash_button):
         assert not control.isEnabled()
     window.register_batch(True)  # a second batch cannot start
@@ -2619,3 +2621,180 @@ def test_single_file_workflows_still_work_after_a_batch(app, window, store, tmp_
     abc.write_bytes(b"abc")
     register(app, window, abc, monkeypatch)  # and the top-level single-file registration
     assert row_counts(db_path) == (4, 4)
+
+
+# -- the unified registration bar: routing, live counts and authorization -------------------------------------------------------------
+
+
+def test_the_selection_count_follows_every_selection_change_at_once(app, window, store, tmp_path):
+    folder = library_with_batch_candidates(tmp_path)
+    add_to_library(store, folder / "a.txt", b"abc")
+    scan(app, window, folder)
+    assert window._selection_label.text() == "0 selected"
+    window.select_all_discovered()  # the registered a.txt is not eligible
+    assert window._selection_label.text() == "4 selected"
+    select_rows(window, "a.txt", "README")
+    assert window._selection_label.text() == "2 selected · 1 can be registered"
+    window.clear_discovery_selection()
+    assert window._selection_label.text() == "0 selected" and not window._clear_selection_button.isEnabled()
+
+
+def test_the_bar_routes_one_selected_file_to_the_single_file_review_and_authorization(app, window, store, tmp_path, db_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    scan(app, window, folder)
+    single = authorize(monkeypatch, True)
+    batch_asked = authorize_batch(monkeypatch, True)
+    select_rows(window, "a.txt")
+    window._register_with_baseline_button.click()
+    wait_until_idle(app, window)
+    assert single == [str(folder / "a.txt")] and batch_asked == []  # the single-file dialog, never the batch one
+    assert window._batch is None and row_counts(db_path) == (1, 1)
+    assert store.get_by_path(folder / "a.txt").baseline_sha256 == ABC
+
+
+def test_the_bar_routes_one_selected_file_without_a_baseline_to_the_single_file_authorization(app, window, store, tmp_path, db_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    scan(app, window, folder)
+    single = authorize_nobaseline(monkeypatch, True)
+    batch_asked = authorize_batch(monkeypatch, True)
+    select_rows(window, "README")
+    window._register_without_baseline_button.click()
+    app.processEvents()
+    assert single == [str(folder / "README")] and batch_asked == []
+    assert row_counts(db_path) == (1, 0)  # registered, and no baseline was created
+
+
+def test_the_bar_routes_several_selected_files_to_the_batch_authorization(app, window, tmp_path, db_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    scan(app, window, folder)
+    single = authorize(monkeypatch, True)
+    batch_asked = authorize_batch(monkeypatch, False)  # the user declines
+    select_rows(window, "a.txt", "README")
+    window._register_with_baseline_button.click()
+    app.processEvents()
+    assert batch_asked == [(True, 2)] and single == []  # the batch authorization, naming the mode and the count
+    assert row_counts(db_path) == (0, 0) and window._batch is None  # declined: nothing was registered or created
+    batch_asked.clear()
+    window._register_without_baseline_button.click()
+    assert batch_asked == [(False, 2)] and row_counts(db_path) == (0, 0)
+
+
+def test_one_eligible_file_among_a_selection_that_includes_a_registered_one_uses_the_single_file_flow(app, window, store, tmp_path, monkeypatch):
+    folder = library_with_batch_candidates(tmp_path)
+    add_to_library(store, folder / "a.txt", b"abc")
+    scan(app, window, folder)
+    single = authorize(monkeypatch, False)
+    batch_asked = authorize_batch(monkeypatch, True)
+    select_rows(window, "a.txt", "README")  # two rows, one eligible file
+    window._register_with_baseline_button.click()
+    app.processEvents()
+    assert single == [str(folder / "README")] and batch_asked == []  # the registered file is never part of it
+
+
+@pytest.mark.parametrize("with_baseline", [True, False])
+def test_declining_the_single_file_authorization_registers_nothing(app, window, tmp_path, db_path, monkeypatch, with_baseline):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    authorize(monkeypatch, False)
+    authorize_nobaseline(monkeypatch, False)
+    select_rows(window, "a.txt")
+    (window._register_with_baseline_button if with_baseline else window._register_without_baseline_button).click()
+    wait_until_idle(app, window)
+    assert row_counts(db_path) == (0, 0)
+
+
+def test_nothing_is_registered_while_the_bar_is_only_looked_at(app, window, tmp_path, db_path, monkeypatch):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    single, batch_asked = authorize(monkeypatch, True), authorize_batch(monkeypatch, True)
+    window.select_all_discovered()
+    window.clear_discovery_selection()
+    select_rows(window, "a.txt", "README")
+    app.processEvents()
+    assert single == [] and batch_asked == [] and row_counts(db_path) == (0, 0)  # selecting never registers
+
+
+# -- the page's states -----------------------------------------------------------------------------------------------------------------
+
+
+def slow_empty_discover(root, include_hidden=False, cancel_check=None, progress_callback=None):
+    result = DiscoveryResult(root=root)
+    if progress_callback:
+        progress_callback(0, 1, root)
+    while not cancel_check():
+        time.sleep(0.005)
+    result.cancelled = True
+    return result
+
+
+def test_the_scanning_state_is_distinct_and_shows_progress_and_the_chosen_folder(app, window, tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery_view, "discover", slow_discover)
+    window.discover_folder(str(tmp_path))
+    deadline = time.monotonic() + 5
+    while not window._discovery_state.text().startswith("1 file") and time.monotonic() < deadline:
+        app.processEvents()  # the worker's first progress report arrives from its thread
+        time.sleep(0.005)
+    assert window._discovery_kind == "scanning" and window._discovery_pages.currentIndex() == 0
+    assert window._discovery_state.text().startswith("1 file in 1 folder so far")
+    assert window._discovery_path.toPlainText() == str(tmp_path)
+    assert "Cancel" in window._discovery_summary.text() and window._cancel_button.isEnabled()  # the cancellation path
+    assert not window._register_with_baseline_button.isEnabled() and window._discovery_state.action_button().isHidden()
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+
+
+def test_a_cancelled_scan_with_partial_results_is_shown_as_incomplete_and_registers_nothing(app, window, tmp_path, db_path, monkeypatch):
+    monkeypatch.setattr(discovery_view, "discover", slow_discover)
+    authorize(monkeypatch, True), authorize_batch(monkeypatch, True)
+    window.discover_folder(str(tmp_path))
+    app.processEvents()
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert window._discovery_kind == "results" and window._discovery_pages.currentIndex() == 1
+    assert "Scan cancelled, so the results are incomplete" in window._discovery_summary.text()
+    assert row_counts(db_path) == (0, 0) and not window._register_with_baseline_button.isEnabled()  # nothing selected, nothing done
+
+
+def test_a_cancelled_scan_with_nothing_found_says_so_and_registers_nothing(app, window, tmp_path, db_path, monkeypatch):
+    monkeypatch.setattr(discovery_view, "discover", slow_empty_discover)
+    window.discover_folder(str(tmp_path))
+    app.processEvents()
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert window._discovery_kind == "cancelled" and window._discovery_pages.currentIndex() == 0
+    assert window._discovery_state._title.text() == "Scan cancelled"
+    assert "Nothing was registered or stored" in window._discovery_state.text() and "complete" not in window._discovery_state.text()
+    assert row_counts(db_path) == (0, 0)
+
+
+def test_a_scan_that_finds_nothing_has_its_own_empty_result_state(app, window, tmp_path):
+    folder = tmp_path / "nothing_here"
+    folder.mkdir()
+    scan(app, window, folder)
+    assert window._discovery_kind == "empty" and window._discovery_pages.currentIndex() == 0
+    assert window._discovery_state._title.text() == "No files found" and window._discovery_table.rowCount() == 0
+    assert window._discovery_state.action_button().text() == "Choose another folder…"
+    assert not window._register_with_baseline_button.isEnabled()
+
+
+def test_a_scan_that_fails_has_its_own_failed_state_and_never_looks_complete(app, window, tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery_view, "discover", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    scan(app, window, tmp_path)
+    assert window._discovery_kind == "failed" and window._discovery_pages.currentIndex() == 0
+    assert window._discovery_state._title.text() == "The scan could not finish" and "boom" in window._discovery_state.text()
+    assert "Nothing was read or stored" in window._discovery_state.text()
+    assert window._discover_button.isEnabled()
+
+
+def test_a_scan_that_cannot_start_has_the_failed_state(app, window, tmp_path):
+    scan(app, window, tmp_path / "no such folder")
+    assert window._discovery_kind == "failed" and "Discovery could not start" in window._discovery_summary.text()
+
+
+def test_a_new_scan_replaces_a_finished_one_with_the_scanning_state_first(app, window, tmp_path, monkeypatch):
+    scan(app, window, library_with_batch_candidates(tmp_path))
+    assert window._discovery_kind == "results"
+    monkeypatch.setattr(discovery_view, "discover", slow_discover)
+    window.discover_folder(str(tmp_path))
+    app.processEvents()
+    assert window._discovery_kind == "scanning" and window._discovery_table.rowCount() == 0  # the old list is gone
+    window._cancel_hashing()
+    wait_until_idle(app, window)
