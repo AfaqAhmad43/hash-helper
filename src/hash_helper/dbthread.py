@@ -135,12 +135,24 @@ class CommandExecutor:
             return Reply(request_id, value=value)
         except Exception as exc:  # noqa: BLE001 - what happened is decided by what the database holds
             error = DbError.from_exception(exc)
-            if is_fatal(exc):
+            if is_fatal(exc) or self._left_in_transaction():
                 self.fatal = True
-                settled = Settled(Settle.UNKNOWN) if _settleable(command, error) else None  # a broken connection is not asked
+                settled = Settled(Settle.UNKNOWN) if _settleable(command, error) else None  # a broken connection is never asked
             else:
                 settled = self._settle(command, error, started, version)
             return Reply(request_id, error=error, settled=settled)
+
+    def _left_in_transaction(self) -> bool:
+        """After a failure: is the connection still inside the failed transaction (its rollback failed too)?
+
+        Then everything it would answer is untrustworthy: a read sees the uncommitted rows (so a reconciliation read would
+        claim "saved" for a write that is not on disk) and every later write fails. The connection is treated as broken, like
+        any fatal connection error: nothing is asked of it, the thread fails, and closing it discards the transaction.
+        """
+        try:
+            return bool(self._store._conn.in_transaction)
+        except Exception:  # noqa: BLE001 - if that cannot be read, the connection is not trusted either
+            return True
 
     # -- the store calls (unchanged methods) --------------------------------------------------------------------------------------
 
