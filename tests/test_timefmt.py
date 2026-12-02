@@ -1,5 +1,7 @@
 """Time display helpers: relative age, exact local times with their UTC offset, the injectable clock, and bad input."""
 
+import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -184,3 +186,47 @@ def test_the_hour_that_happens_twice_is_still_unambiguous_because_of_the_offset(
     second = timefmt.exact_local("2026-11-01T06:30:00+00:00", eastern)  # 01:30 again, an hour later, standard time
     assert first == "2026-11-01 01:30:00 (UTC-04:00)" and second == "2026-11-01 01:30:00 (UTC-05:00)"
     assert first != second  # the same wall-clock text, told apart by the offset
+
+
+# -- a smoke test against this computer's real zone (nothing injected) ---------------------------------------------------------------------
+
+
+def _oracle(iso: str) -> str:
+    """What the operating system itself says the local time is, via the C library (not via ``datetime.astimezone``)."""
+    local = time.localtime(datetime.fromisoformat(iso).timestamp())
+    seconds = local.tm_gmtoff  # seconds east of UTC at that very instant, daylight saving included
+    sign = "+" if seconds >= 0 else "-"
+    hours, minutes = divmod(abs(seconds) // 60, 60)
+    return f"{time.strftime('%Y-%m-%d %H:%M:%S', local)} (UTC{sign}{hours:02d}:{minutes:02d})"
+
+
+@pytest.mark.parametrize(
+    "iso",
+    [
+        "2026-01-15T12:00:00+00:00",  # northern winter
+        "2026-07-15T12:00:00+00:00",  # northern summer
+        "2026-03-08T06:59:59+00:00",  # either side of the US spring switch
+        "2026-03-08T07:00:00+00:00",
+        "2026-03-29T00:59:59+00:00",  # either side of the EU spring switch
+        "2026-03-29T01:00:00+00:00",
+        "2026-10-25T00:59:59+00:00",  # EU autumn switch
+        "2026-11-01T06:30:00+00:00",  # US autumn switch (the repeated hour)
+        UTC,
+    ],
+)
+def test_the_real_system_zone_agrees_with_the_operating_system(iso):
+    """Whatever zone this computer is in (with or without daylight saving), the exact local time and its offset are what
+    the OS reports. The reference-zone tests above prove the rules; this proves the real thing on the machine running them."""
+    assert timefmt.exact_local(iso) == _oracle(iso)
+    assert timefmt.exact_tooltip(iso).splitlines()[0] == _oracle(iso)
+
+
+def test_the_real_clock_and_zone_work_together_without_any_injection():
+    timefmt.set_clock(None)
+    now = datetime.now(timezone.utc)
+    assert timefmt.age_text(now.isoformat()) == "just now"
+    assert timefmt.age_text((now - timedelta(hours=3, minutes=5)).isoformat()) == "3 hours ago"
+    here = timefmt.exact_local(now.isoformat(timespec="seconds"))
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \(UTC[+-]\d\d:\d\d\)", here)
+    offset = time.localtime().tm_gmtoff
+    assert here.endswith(f"(UTC{'+' if offset >= 0 else '-'}{abs(offset) // 3600:02d}:{abs(offset) // 60 % 60:02d})")
