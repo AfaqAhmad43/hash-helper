@@ -518,8 +518,7 @@ class MainWindow(QMainWindow):
         scan_card.body.addLayout(path_row)
         scan_card.body.addLayout(status_row)
         self._discovery_note = InfoBar(
-            "Discovery only lists files: nothing is read, hashed, registered, or stored until you authorize it. "
-            "Accessibility reflects file attributes, not a read test.",
+            "Discovery only lists files: nothing is read, hashed, registered, or stored until you authorize it.",
             "info",
         )
 
@@ -660,10 +659,8 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int, str)
     def _on_scan_progress(self, files: int, folders: int, current: str) -> None:
-        self._discovery_state.setText(
-            f"{_plural(files, 'file')} in {_plural(folders, 'folder')} so far.\nCurrent folder: {current}"
-        )
-        self._discovery_summary.setText(f"Scanning… {files:,} file(s) in {folders:,} folder(s) so far. Use Cancel to stop.")
+        self._discovery_state.setText(f"Looking in: {current}")  # the panel says where; the card says how much
+        self._discovery_summary.setText(f"Scanning… {files:,} file(s) in {folders:,} folder(s) so far.")
 
     def _show_discovery_state(self, kind: str, *, text: str = "") -> None:
         """Show what the page has to say when there is no table: ``initial``, ``scanning``, ``empty``, ``cancelled`` or
@@ -674,8 +671,8 @@ class MainWindow(QMainWindow):
             "initial": ("folder-search", "Choose a folder to discover",
                         "Hash-Helper lists the files in a folder and its subfolders so you can choose which to register. "
                         "Nothing is read, hashed, or stored.", "Discover Folder…"),
-            "scanning": ("folder-search", "Scanning…", text or "Listing files. They are only listed, never read.", None),
-            "empty": ("folder", "No files found", text, "Choose another folder…"),
+            "scanning": ("folder-search", "Scanning…", text or "Listing files…", None),
+            "empty": ("folder", "Nothing to register here", text, "Choose another folder…"),
             "cancelled": ("x", "Scan cancelled", text, "Choose another folder…"),
             "failed": ("triangle-exclamation-point", "The scan could not finish", text, "Choose another folder…"),
         }
@@ -706,31 +703,28 @@ class MainWindow(QMainWindow):
         if reply is not None and reply.ok:  # if it could not be read the preview still works; files show as not registered
             registered = {path_key(r.path): r for r in reply.value}
         self._discovery_table.show_result(result, registered)
-        summary = _scan_summary(result)
-        self._discovery_summary.setText(summary)
-        if result.error or result.cancelled:
-            self._status.setText(summary)  # a scan that did not finish is stated on the global line too
-        elif not (result.files or result.skipped):
-            self._status.setText("Scan finished. There are no files to list.")
-        else:
-            self._status.setText("Scan finished. Select the files to register; nothing is registered until you authorize it.")
+        # Three places, three jobs. The scan card gives the FACTS of the scan (counts, what was skipped, the error), the global
+        # line says what state the application is in and what to do next, and a state panel explains what it means.
+        self._discovery_summary.setText(_scan_summary(result))
         if result.error:
-            self._show_discovery_state("failed", text=f"{_sentence(result.error)} Nothing was read or stored.")
+            self._status.setText("Scan failed. Nothing was read or stored.")
+            self._show_discovery_state("failed", text="Check the folder and try again, or choose a different one.")
         elif not result.files and not result.skipped:
             if result.cancelled:
-                self._show_discovery_state(
-                    "cancelled", text="The scan was stopped before any file was found. Nothing was registered or stored."
-                )
+                self._status.setText("Scan cancelled. Nothing was registered or stored.")
+                self._show_discovery_state("cancelled", text="It was stopped before any file was found. Choose a folder to scan again.")
             else:
-                extra = (
-                    f" {_plural(result.hidden_skipped, 'hidden entry', 'hidden entries')} not included: tick "
-                    "“Include hidden files” and scan again to see them."
+                self._status.setText("Scan finished. There are no files to list.")
+                hidden = (
+                    " Hidden entries were left out: tick “Include hidden files” and scan again to see them."
                     if result.hidden_skipped else ""
                 )
-                self._show_discovery_state(
-                    "empty", text=f"This folder and its subfolders contain no ordinary files.{extra} Nothing was registered or stored."
-                )
-        else:  # a (possibly partial or all-skipped) list: the table, with the status line saying how complete it is
+                self._show_discovery_state("empty", text="This folder has no ordinary files to register." + hidden)
+        else:  # a (possibly partial or all-skipped) list: the table, with the card saying how complete it is
+            self._status.setText(
+                "Scan cancelled. Nothing was registered or stored; the list is incomplete." if result.cancelled
+                else "Scan finished. Select the files to register; nothing is registered until you authorize it."
+            )
             self._discovery_kind = "results"
             self._discovery_pages.setCurrentIndex(1)
         self._update_buttons()
@@ -742,9 +736,9 @@ class MainWindow(QMainWindow):
         self._progress.setValue(0)
         if self._closing:
             return
-        self._discovery_summary.setText(f"Discovery failed: {_sentence(message)} Nothing was read or stored.")
-        self._status.setText(self._discovery_summary.text())
-        self._show_discovery_state("failed", text=f"{_sentence(message)} Nothing was read or stored.")
+        self._discovery_summary.setText(f"Discovery failed: {_sentence(message)}")
+        self._status.setText("Scan failed. Nothing was read or stored.")
+        self._show_discovery_state("failed", text="Check the folder and try again, or choose a different one.")
         self._update_buttons()
 
     def _note_registered(self, record: RegisteredFile) -> None:
@@ -829,8 +823,8 @@ class MainWindow(QMainWindow):
         self._worker.progress.connect(self._on_scan_progress)
         self._worker.finished_scan.connect(self._on_scan_done)
         self._worker.failed.connect(self._on_scan_failed)
-        self._discovery_summary.setText("Scanning… use Cancel to stop. Files are only listed, never read.")
-        self._status.setText("Scanning the folder. Files are only listed, never read.")
+        self._discovery_summary.setText("Scanning…")
+        self._status.setText("Scanning the folder. Use Cancel to stop; files are only listed, never read.")
         self._progress.setRange(0, 0)  # busy indicator: the total is unknown
         self._progress.setVisible(True)
         self._thread.start()

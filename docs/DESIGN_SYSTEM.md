@@ -65,6 +65,9 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
   the table card. One eligible row selected uses the single-file review and authorization; two or more use the batch authorization.
   Its *Outcome*, *Registration* and *Batch result* cells are status chips with the neutral *never verified* / *no baseline* styles:
   a registration is never drawn as a match.
+  Messages have one job each: the operation bar says the state and the next step, the scan card the facts, the state panel the
+  meaning; none repeats another. The table drops *Full path*, then *Accessibility / details*, when it is narrow (the name's tooltip
+  carries both), and shows *Batch result* only once there is one.
 * **Registered files page:** toolbar (search, status filter, count, refresh) over a table card, with the **file panel** beside it
   (340 px) or, when the page is narrower than 1000 px, below it as a dock that starts folded to one line. The panel is a card with
   two pages chosen by a segmented control at its top: *Selected file* (stored facts about the selected row, chips, whole path and

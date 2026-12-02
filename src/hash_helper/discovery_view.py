@@ -112,12 +112,60 @@ class DiscoveredFileTable(QTableWidget):
         # One entry per row: a DiscoveredFile for a found file, None for a skipped entry.
         self._rows: list[DiscoveredFile | None] = []
         self._path_keys: list[str] = []
+        # Columns are fitted to the width: the registration columns always stay; the path and then the details give way first
+        # (the name's tooltip carries both), and "Batch result" appears only once a batch has produced a result.
+        self.horizontalHeaderItem(_DETAILS).setToolTip(
+            "File attributes only: whether a file can really be read is checked when it is opened."
+        )
+        self._saved_widths: dict[int, int] = {}
+        self._has_batch_results = False
+        self.horizontalHeader().setSectionHidden(_BATCH, True)
+
+    # -- fitting the columns to the width ------------------------------------------------------------------------------
+
+    def hidden_columns(self) -> set[int]:
+        """The columns left out for want of room (and the batch column before any batch result)."""
+        header = self.horizontalHeader()
+        return {c for c in (_PATH, _DETAILS, _BATCH) if header.isSectionHidden(c)}
+
+    def _natural_width(self, column: int) -> int:
+        header = self.horizontalHeader()
+        if header.isSectionHidden(column):
+            return self._saved_widths.get(column, 0)
+        width = header.sectionSize(column)
+        self._saved_widths[column] = width
+        return width
+
+    def fit_columns(self) -> None:
+        header = self.horizontalHeader()
+        room = self.viewport().width()
+        if room <= 0:
+            return
+        show_batch = self._has_batch_results
+        fixed = sum(self._natural_width(c) for c in (_NAME, _SIZE, _OUTCOME, _REGISTRATION))
+        if show_batch:
+            fixed += self._natural_width(_BATCH)
+        path_min = header.minimumSectionSize()
+        details = self._natural_width(_DETAILS)
+        show_details = fixed + details <= room
+        show_path = fixed + (details if show_details else 0) + path_min <= room
+        for column, show in ((_BATCH, show_batch), (_DETAILS, show_details), (_PATH, show_path)):
+            if show == header.isSectionHidden(column):
+                if not show:
+                    self._natural_width(column)  # remember its width before it is hidden
+                header.setSectionHidden(column, not show)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().resizeEvent(event)
+        self.fit_columns()
 
     # -- data ----------------------------------------------------------------
 
     def clear_result(self) -> None:
         self._rows, self._path_keys = [], []
+        self._has_batch_results = False
         self.setRowCount(0)
+        self.fit_columns()
 
     def show_result(self, result: DiscoveryResult, registered: dict[str, RegisteredFile]) -> None:
         """Fill the table: found files first, then every skipped entry with its reason."""
@@ -135,8 +183,10 @@ class DiscoveredFileTable(QTableWidget):
                 row = len(result.files) + offset
                 name = os.path.basename(skipped.path.rstrip("\\/")) or skipped.path
                 self._set(row, (name, skipped.path, "—", skipped.outcome, skipped.details, "—", "—"), skipped=True)
+                self.item(row, _NAME).setToolTip(f"{skipped.path}\n{skipped.details}")  # the reason, when the details are hidden
         finally:
             self.setUpdatesEnabled(True)
+        self.fit_columns()
 
     def mark_registered(self, path: str, record: RegisteredFile | None) -> None:
         """Reflect a registration made after the scan (no effect if the file is not listed)."""
@@ -150,6 +200,9 @@ class DiscoveredFileTable(QTableWidget):
         key = path_key(path)
         for row, existing in enumerate(self._path_keys):
             if existing and existing == key:
+                if not self._has_batch_results:
+                    self._has_batch_results = True
+                    self.fit_columns()  # the first batch result brings its column
                 self._set_cell(row, _BATCH, outcome)
                 item = self.item(row, _BATCH)
                 if item is not None:
@@ -224,6 +277,10 @@ class DiscoveredFileTable(QTableWidget):
         item = QTableWidgetItem(text)
         if column == _PATH:
             item.setToolTip(text)
+        if column == _NAME and 0 <= row < len(self._rows):
+            entry = self._rows[row]
+            if entry is not None:
+                item.setToolTip(f"{entry.path}\n{entry.details}")  # what a narrow window leaves out of the table
         if column == _OUTCOME and not skipped:
             item.setData(STATUS_KEY_ROLE, tk.NEVER)  # Found: neutral (a listing says nothing about the file's state)
         elif column == _REGISTRATION:

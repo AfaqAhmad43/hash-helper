@@ -180,3 +180,65 @@ def test_the_registration_column_is_drawn_as_a_chip_with_its_word_and_the_rows_a
     for text, key in (("Registered, with baseline", tk.NEVER), ("Registered, no baseline", tk.NO_BASELINE)):
         assert split_status_text(text)[0] == "Registered"  # the chip says "Registered"; the rest follows in muted text
         assert _REGISTRATION_STATUS[text] == key and key != tk.MATCHED  # never drawn as a verified match
+
+
+# -- fitting the columns to the width ----------------------------------------------------------------------------------------------------
+
+
+def shown_table(table, width):
+    from PySide6.QtWidgets import QApplication
+
+    table.resize(width, 300)
+    table.show()
+    QApplication.processEvents()
+    table.fit_columns()
+    return table
+
+
+def loaded(table):
+    table.show_result(
+        DiscoveryResult(root="r", files=[DiscoveredFile("a.txt", r"C:\lib.txt", 3, "read-only attribute")], folders_scanned=1),
+        {},
+    )
+
+
+def test_the_batch_column_appears_only_once_a_batch_has_produced_a_result(table):
+    from hash_helper.discovery_view import _BATCH
+
+    shown_table(table, 1400)
+    loaded(table)
+    assert _BATCH in table.hidden_columns()  # nothing to show yet: no empty column
+    table.set_batch_outcome(r"C:\lib.txt", "Queued")
+    assert _BATCH not in table.hidden_columns()
+    table.clear_result()
+    assert _BATCH in table.hidden_columns()  # a new scan starts without it
+
+
+def test_a_narrow_table_gives_up_the_path_and_the_details_but_never_the_registration_columns(table):
+    from hash_helper.discovery_view import _BATCH, _DETAILS, _NAME, _OUTCOME, _PATH, _REGISTRATION, _SIZE
+
+    loaded(table)
+    shown_table(table, 1500)
+    assert table.hidden_columns() <= {_BATCH} and not {_PATH, _DETAILS} & table.hidden_columns()  # room for everything
+    shown_table(table, 760)
+    assert {_PATH, _DETAILS} <= table.hidden_columns()  # the least essential go first
+    header = table.horizontalHeader()
+    for column in (_NAME, _SIZE, _OUTCOME, _REGISTRATION):
+        assert not header.isSectionHidden(column)  # what the registration decision needs stays on screen
+    shown_table(table, 1500)
+    assert not {_PATH, _DETAILS} & table.hidden_columns()  # and they come back when there is room again
+
+
+def test_the_name_tooltip_carries_what_a_narrow_table_leaves_out(table):
+    loaded(table)
+    tip = table.item(0, 0).toolTip()
+    assert r"C:\lib.txt" in tip and "read-only attribute" in tip
+    skipped = SkippedEntry(r"C:\lib\link", "Skipped: link or reparse point", "A link")
+    table.show_result(DiscoveryResult(root="r", files=[], skipped=[skipped], folders_scanned=1), {})
+    assert r"C:\lib\link" in table.item(0, 0).toolTip() and "A link" in table.item(0, 0).toolTip()  # the reason for a skip
+
+
+def test_the_details_header_explains_that_accessibility_is_attributes_only(table):
+    from hash_helper.discovery_view import _DETAILS
+
+    assert "File attributes only" in table.horizontalHeaderItem(_DETAILS).toolTip()

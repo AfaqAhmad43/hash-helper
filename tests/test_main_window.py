@@ -2729,13 +2729,15 @@ def test_the_scanning_state_is_distinct_and_shows_progress_and_the_chosen_folder
     monkeypatch.setattr(discovery_view, "discover", slow_discover)
     window.discover_folder(str(tmp_path))
     deadline = time.monotonic() + 5
-    while not window._discovery_state.text().startswith("1 file") and time.monotonic() < deadline:
+    while not window._discovery_state.text().startswith("Looking in") and time.monotonic() < deadline:
         app.processEvents()  # the worker's first progress report arrives from its thread
         time.sleep(0.005)
     assert window._discovery_kind == "scanning" and window._discovery_pages.currentIndex() == 0
-    assert window._discovery_state.text().startswith("1 file in 1 folder so far")
+    # three places, three jobs: the panel says where, the card says how much, the global line says how to stop
+    assert window._discovery_state.text() == f"Looking in: {tmp_path}"
+    assert window._discovery_summary.text() == "Scanning… 1 file(s) in 1 folder(s) so far."
+    assert "Cancel" in window._status.text() and window._cancel_button.isEnabled()  # the cancellation path
     assert window._discovery_path.toPlainText() == str(tmp_path)
-    assert "Cancel" in window._discovery_summary.text() and window._cancel_button.isEnabled()  # the cancellation path
     assert not window._register_with_baseline_button.isEnabled() and window._discovery_state.action_button().isHidden()
     window._cancel_hashing()
     wait_until_idle(app, window)
@@ -2761,7 +2763,10 @@ def test_a_cancelled_scan_with_nothing_found_says_so_and_registers_nothing(app, 
     wait_until_idle(app, window)
     assert window._discovery_kind == "cancelled" and window._discovery_pages.currentIndex() == 0
     assert window._discovery_state._title.text() == "Scan cancelled"
-    assert "Nothing was registered or stored" in window._discovery_state.text() and "complete" not in window._discovery_state.text()
+    assert window._status.text() == "Scan cancelled. Nothing was registered or stored."  # the global line
+    assert "0 files found in" in window._discovery_summary.text()  # the card: the facts
+    assert "stopped before any file was found" in window._discovery_state.text()  # the panel: what it means
+    assert "complete" not in window._discovery_state.text()
     assert row_counts(db_path) == (0, 0)
 
 
@@ -2770,7 +2775,10 @@ def test_a_scan_that_finds_nothing_has_its_own_empty_result_state(app, window, t
     folder.mkdir()
     scan(app, window, folder)
     assert window._discovery_kind == "empty" and window._discovery_pages.currentIndex() == 0
-    assert window._discovery_state._title.text() == "No files found" and window._discovery_table.rowCount() == 0
+    assert window._discovery_state._title.text() == "Nothing to register here" and window._discovery_table.rowCount() == 0
+    assert "No files were found" in window._discovery_summary.text()  # the card has the facts ...
+    assert window._status.text() == "Scan finished. There are no files to list."  # ... the global line the state ...
+    assert window._discovery_state.text() == "This folder has no ordinary files to register."  # ... the panel the meaning
     assert window._discovery_state.action_button().text() == "Choose another folder…"
     assert not window._register_with_baseline_button.isEnabled()
 
@@ -2779,8 +2787,10 @@ def test_a_scan_that_fails_has_its_own_failed_state_and_never_looks_complete(app
     monkeypatch.setattr(discovery_view, "discover", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     scan(app, window, tmp_path)
     assert window._discovery_kind == "failed" and window._discovery_pages.currentIndex() == 0
-    assert window._discovery_state._title.text() == "The scan could not finish" and "boom" in window._discovery_state.text()
-    assert "Nothing was read or stored" in window._discovery_state.text()
+    assert window._discovery_state._title.text() == "The scan could not finish"
+    assert "boom" in window._discovery_summary.text() and "boom" not in window._discovery_state.text()  # the reason is stated once
+    assert window._status.text() == "Scan failed. Nothing was read or stored."
+    assert "Choose another folder" in window._discovery_state.action_button().text()
     assert window._discover_button.isEnabled()
 
 
@@ -2798,3 +2808,37 @@ def test_a_new_scan_replaces_a_finished_one_with_the_scanning_state_first(app, w
     assert window._discovery_kind == "scanning" and window._discovery_table.rowCount() == 0  # the old list is gone
     window._cancel_hashing()
     wait_until_idle(app, window)
+
+
+def three_texts(window):
+    return [window._status.text(), window._discovery_summary.text(), window._discovery_state.text()]
+
+
+def assert_no_sentence_is_repeated(window):
+    """The global line, the scan card and the state panel each have their own job, so no sentence appears in two of them."""
+    sentences = []
+    for text in three_texts(window):
+        sentences += [part.strip().rstrip(".").lower() for part in text.replace("\n", " ").split(". ") if part.strip()]
+    assert len(sentences) == len(set(sentences)), three_texts(window)
+
+
+def test_the_status_line_the_scan_card_and_the_state_panel_never_repeat_each_other(app, window, tmp_path, monkeypatch):
+    empty = tmp_path / "nothing_here"
+    empty.mkdir()
+    scan(app, window, empty)
+    assert_no_sentence_is_repeated(window)  # nothing found
+    scan(app, window, tmp_path / "no such folder")
+    assert_no_sentence_is_repeated(window)  # could not start
+    monkeypatch.setattr(discovery_view, "discover", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    scan(app, window, tmp_path)
+    assert_no_sentence_is_repeated(window)  # failed
+    monkeypatch.setattr(discovery_view, "discover", slow_empty_discover)
+    window.discover_folder(str(tmp_path))
+    deadline = time.monotonic() + 5
+    while not window._discovery_state.text().startswith("Looking in") and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    assert_no_sentence_is_repeated(window)  # scanning
+    window._cancel_hashing()
+    wait_until_idle(app, window)
+    assert_no_sentence_is_repeated(window)  # cancelled with nothing found
