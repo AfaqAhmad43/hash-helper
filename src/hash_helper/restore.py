@@ -34,12 +34,13 @@ import secrets
 import shutil
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from . import backup
+from . import backup, winfile
 from .activity import (
     CATEGORY_RECOVERY,
     EV_REQUEST_CANCELLED,
@@ -88,7 +89,9 @@ REASONS = {
     "live_not_delete_mode": "the current database is not in the journal mode Hash-Helper uses",
     "backup_invalid": "the backup is missing, damaged, or no longer matches what was confirmed",
     "disk_space": "there is not enough free space to prepare the restore",
-    "replace_denied": "Windows would not let the database file be replaced (it is in use)",
+    "external_writer": "another program had the database open for writing, so it could not be held still for the replacement",
+    "replace_denied": "Windows would not let the database file be replaced (another program has it open)",
+    "replace_unsupported": "this version of Windows or this file system cannot replace the database file safely (Windows 10 version 1709 or later on NTFS is required)",
     "replace_failed": "the database file could not be replaced",
     "unexpected_error": "an unexpected error stopped the restore before the database was replaced",
     "live_matches_neither": "the database matches neither the old database nor the backup",
@@ -437,10 +440,11 @@ def apply_pending(
         marker = _stage(marker, data, live, backup_path, cancel, progress, fault, _finish)
         fault("S5:before_checks")
         check_cancel()  # the last point at which cancelling is possible
-        _final_checks(marker, data, live, cancel, _finish)
-        fault("S5:after_checks")
         progress and progress("Replacing the database", 0, 1)
-        return _swap(marker, data, live, fault, _finish)
+        stop = _replace_under_handles(marker, data, live, fault)
+        if stop is not None:
+            return _finish(marker, stop[0], stop[1])
+        return RestoreOutcome(OUT_APPLIED_NOW, None, marker.request_id, marker.backup_file, marker.safety_file)
     except _Stop as stop:
         return stop.outcome
     except backup.BackupCancelled:
@@ -644,65 +648,102 @@ def _stage(marker: Marker, data: Path, live: Path, backup_path: Path, cancel, pr
     return marker
 
 
-def _final_checks(marker: Marker, data: Path, live: Path, cancel, finish) -> None:
-    """S5: everything that must still be true just before the swap."""
+# How long the replacement waits for another program that has the live database open for writing (a writer that is only
+# finishing a transaction). Tests make it small.
+HANDLE_WAIT_SECONDS = 3.0
+HANDLE_POLL_SECONDS = 0.005
+
+
+def _acquire_deny_write(live: Path) -> int:
+    """The deny-write handle on the live database. Raises SharingViolation if it stays open for writing elsewhere."""
+    deadline = time.monotonic() + HANDLE_WAIT_SECONDS
+    while True:
+        try:
+            return winfile.open_deny_write(live)
+        except winfile.SharingViolation:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(HANDLE_POLL_SECONDS)
+
+
+def _replace_under_handles(marker: Marker, data: Path, live: Path, fault) -> tuple[str, str] | None:
+    """S5, S6 and S7 with two native handles held CONTINUOUSLY from the first check to the verification.
+
+    * The deny-write handle on the live file: from the moment it is held, no other process can open the file for writing, so
+      nothing can be committed to it between the final checks and the replacement (and an existing writer stops us).
+    * The staged handle (read and DELETE access): the replacement is ``rename_over`` through it, in one operation. There is
+      NO fallback: if Windows or the file system does not support it, nothing is replaced.
+
+    Returns None when the restore was applied (the ``applied`` marker is written before the handles are closed), else
+    ``(state, code)`` for the caller to record. Both handles are closed before the caller records anything. A simulated crash
+    (``HardStop``) passes through; the operating system closes the handles with the process and the next start decides by hash.
+    """
     safety = data / backup.PRE_RESTORE_FOLDER_NAME / (marker.safety_file or "")
     staged = live.with_name(f"{live.name}.restore-{marker.request_id}.staged")
+    live_handle = staged_handle = None
     try:
-        valid = backup.validate_backup(safety, backup.KIND_PRE_RESTORE, cancel).valid
-        safety_ok = valid and _hash(safety, cancel)[0] == marker.safety_sha256
-    except OSError:
-        safety_ok = False
-    if not safety_ok:
-        raise _Stop(finish(marker, NOT_APPLIED, "safety_backup_invalid"))
-    try:
-        if _hash(live, cancel) != (marker.old_live_sha256, marker.old_live_size):
-            raise _Stop(finish(marker, NOT_APPLIED, "live_changed"))
-    except OSError:
-        raise _Stop(finish(marker, NOT_APPLIED, "live_unreadable")) from None
-    if not backup.pages_equal(live, safety, cancel):
-        raise _Stop(finish(marker, NOT_APPLIED, "safety_backup_mismatch"))
-    if sidecars_of(live):
-        raise _Stop(finish(marker, NOT_APPLIED, "sidecar_present"))
-    try:
-        if _hash(staged, cancel)[0] != marker.sha256:
-            raise _Stop(finish(marker, NOT_APPLIED, "backup_invalid"))
-    except OSError:
-        raise _Stop(finish(marker, NOT_APPLIED, "backup_invalid")) from None
-
-
-def _swap(marker: Marker, data: Path, live: Path, fault, finish) -> RestoreOutcome:
-    """S6 and S7. From the replace on, nothing can be cancelled."""
-    staged = live.with_name(f"{live.name}.restore-{marker.request_id}.staged")
-    fault("S6:before_replace")
-    try:
-        os.replace(staged, live)
-    except PermissionError:
-        raise _Stop(finish(marker, NOT_APPLIED, "replace_denied")) from None
-    except OSError:
         try:
-            unchanged = _hash(live) == (marker.old_live_sha256, marker.old_live_size)
+            live_handle = _acquire_deny_write(live)
+        except winfile.SharingViolation:
+            return NOT_APPLIED, "external_writer"  # nothing was changed: we never got to write anything
         except OSError:
-            unchanged = False
-        raise _Stop(finish(marker, NOT_APPLIED if unchanged else UNCERTAIN, "replace_failed" if unchanged else "live_matches_neither")) from None
-    fault("S6:after_replace")
-    fault("S7:before_verify")
-    try:
-        sha, size = _hash(live)
-    except OSError:
-        raise _Stop(finish(marker, UNCERTAIN, "live_unreadable_after")) from None
-    if (sha, size) != (marker.sha256, marker.size):
-        raise _Stop(finish(marker, UNCERTAIN, "live_mismatch_after_swap"))
-    if sidecars_of(live):
-        raise _Stop(finish(marker, UNCERTAIN, "sidecar_after_swap"))
-    try:
-        backup.check_header(live)
-    except backup.BackupFailed:
-        raise _Stop(finish(marker, UNCERTAIN, "live_mismatch_after_swap")) from None
-    fault("S7:after_verify")
-    write_marker(data, replace(marker, state=APPLIED, state_at=_now(), outcome_code=None))  # BEFORE the database is opened
-    fault("S7:after_marker")
-    return RestoreOutcome(OUT_APPLIED_NOW, None, marker.request_id, marker.backup_file, marker.safety_file)
+            return NOT_APPLIED, "live_unreadable"
+        fault("S5:handle_held")
+        # everything below is checked while nobody else can write to the live file
+        try:
+            valid = backup.validate_backup(safety, backup.KIND_PRE_RESTORE).valid
+            safety_ok = valid and _hash(safety)[0] == marker.safety_sha256
+        except OSError:
+            safety_ok = False
+        if not safety_ok:
+            return NOT_APPLIED, "safety_backup_invalid"
+        try:
+            if _hash(live) != (marker.old_live_sha256, marker.old_live_size):
+                return NOT_APPLIED, "live_changed"
+        except OSError:
+            return NOT_APPLIED, "live_unreadable"
+        if not backup.pages_equal(live, safety):
+            return NOT_APPLIED, "safety_backup_mismatch"
+        if sidecars_of(live):
+            return NOT_APPLIED, "sidecar_present"
+        try:  # hashed BEFORE the staged handle (which has DELETE access) is opened: an ordinary read cannot open it after
+            if _hash(staged)[0] != marker.sha256:
+                return NOT_APPLIED, "backup_invalid"
+            staged_handle = winfile.open_for_rename(staged)
+        except OSError:
+            return NOT_APPLIED, "backup_invalid"
+        fault("S5:after_checks")
+        fault("S6:before_replace")
+        try:
+            winfile.rename_over(staged_handle, live)
+        except OSError as exc:
+            try:
+                unchanged = _hash(live) == (marker.old_live_sha256, marker.old_live_size)
+            except OSError:
+                unchanged = False
+            if not unchanged:
+                return UNCERTAIN, "live_matches_neither"
+            if isinstance(exc, winfile.RenameUnsupported):
+                return NOT_APPLIED, "replace_unsupported"
+            if isinstance(exc, winfile.RenameRefused):
+                return NOT_APPLIED, "replace_denied"
+            return NOT_APPLIED, "replace_failed"
+        fault("S6:after_replace")
+        fault("S7:before_verify")
+        try:  # a native read handle: an ordinary open of the live name fails while the staged handle is held
+            if winfile.hash_path(live) != (marker.sha256, marker.size):
+                return UNCERTAIN, "live_mismatch_after_swap"
+        except OSError:
+            return UNCERTAIN, "live_unreadable_after"
+        if sidecars_of(live):
+            return UNCERTAIN, "sidecar_after_swap"
+        fault("S7:after_verify")
+        write_marker(data, replace(marker, state=APPLIED, state_at=_now(), outcome_code=None))  # BEFORE the database is opened
+        fault("S7:after_marker")
+        return None
+    finally:
+        winfile.close(staged_handle)
+        winfile.close(live_handle)
 
 
 # -- the startup protocol -----------------------------------------------------------------------------------------------------------

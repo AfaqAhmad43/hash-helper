@@ -22,7 +22,7 @@ from hash_helper.storage import Store
 POINTS = [
     "S2:locked", "S3:before_backup", "S3:after_backup", "S3:after_checks", "S3:before_marker", "S3:after_marker",
     "S4:before_copy", "S4:mid_copy", "S4:after_stage_rename", "S4:after_validate", "S4:after_marker", "S5:before_checks",
-    "S5:after_checks", "S6:before_replace", "S6:after_replace", "S7:before_verify", "S7:after_verify", "S7:after_marker",
+    "S5:handle_held", "S5:after_checks", "S6:before_replace", "S6:after_replace", "S7:before_verify", "S7:after_verify", "S7:after_marker",
 ]
 
 
@@ -472,33 +472,48 @@ def test_not_enough_space_stops_the_restore(env, monkeypatch):
     assert_not_applied(env, apply(env), "disk_space")
 
 
-def test_windows_refusing_the_replacement_is_not_applied_and_removes_only_the_staged_copy(env):
+def test_another_program_holding_the_database_open_for_writing_stops_the_restore_before_anything_is_replaced(env, monkeypatch):
+    monkeypatch.setattr(restore, "HANDLE_WAIT_SECONDS", 0.2)
     request(env)
-    held = sqlite3.connect(env.db)  # an open handle on the live file: Windows will not replace it
+    held = sqlite3.connect(env.db)  # an open SQLite connection: its handle allows writing, so the file cannot be held still
     held.execute("SELECT count(*) FROM registered_files").fetchall()
     try:
         outcome = apply(env)
     finally:
         held.close()
+    assert outcome.kind == restore.OUT_NOT_APPLIED and outcome.code == "external_writer"
+    assert live_is_old(env) and only_own_files_remain(env) and len(pre_restore_copies(env)) == 1
+    assert marker_of(env).state == restore.NOT_APPLIED
+
+
+def test_a_reader_that_does_not_share_delete_makes_windows_refuse_the_replacement_and_nothing_is_replaced(env):
+    request(env)
+    reader = open(env.db, "rb")  # an ordinary read handle: it does not stop the deny-write handle, but it stops the replacement
+    try:
+        outcome = apply(env)
+    finally:
+        reader.close()
     assert outcome.kind == restore.OUT_NOT_APPLIED and outcome.code == "replace_denied"
     assert live_is_old(env) and only_own_files_remain(env) and len(pre_restore_copies(env)) == 1
+    assert marker_of(env).state == restore.NOT_APPLIED and next_start(env).kind == restore.OUT_NOT_APPLIED
 
 
 def test_no_sqlite_connection_is_open_when_the_database_is_replaced(env):
-    """A connection open across the replacement would make Windows refuse it; so the connections are closed first. Checked from
-    inside the replacement's own step: renaming the live file only works if no handle is open on it."""
+    """A connection open across the replacement would stop it (it would also stop the deny-write handle). Checked from inside
+    the restore's own steps, before the handles are held: renaming the live file only works if no handle is open on it. After
+    that, the replacement itself succeeding is the proof."""
     request(env)
     checked = []
 
     def probe(point):
-        if point in ("S3:after_marker", "S4:after_marker", "S5:after_checks", "S6:before_replace"):
+        if point in ("S3:after_marker", "S4:after_marker"):
             moved = Path(str(env.db) + ".probe-rename")
             os.rename(env.db, moved)
             os.rename(moved, env.db)
             checked.append(point)
 
-    assert apply(env, faults=probe).kind == restore.OUT_APPLIED_NOW
-    assert checked == ["S3:after_marker", "S4:after_marker", "S5:after_checks", "S6:before_replace"]
+    assert apply(env, faults=probe).kind == restore.OUT_APPLIED_NOW and live_is_backup(env)
+    assert checked == ["S3:after_marker", "S4:after_marker"]
 
 
 # -- cancellation ---------------------------------------------------------------------------------------------------------------------------

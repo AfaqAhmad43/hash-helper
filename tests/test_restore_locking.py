@@ -268,11 +268,11 @@ def test_the_locks_are_released_after_failure_cancellation_uncertainty_and_a_cra
 def test_the_downgrade_from_exclusive_to_shared_presence_cannot_be_raced(children, lockfile):
     """While the gate is held exclusively, a starting instance (which must take the gate first) never gets in, however often
     the applier changes its presence lock underneath."""
-    poller = spawn(children, "poller", lockfile)
-    assert poller.read()["state"] == "ready"
     locks = locking.StartupLocks(lockfile.parent)
     try:
         assert locks.gate_exclusive()
+        poller = spawn(children, "poller", lockfile)  # started once the gate is held: it must never get in from now on
+        assert poller.read()["state"] == "ready"
         for _ in range(300):
             assert locks.presence_exclusive()
             locks.downgrade_presence()
