@@ -1,4 +1,4 @@
-"""The Settings page: three everyday preferences, and where they are stored.
+"""The Settings page: everyday preferences, and where they are stored.
 
 Changes apply immediately and are written as they are made (no Save button). The page changes only the settings file: it
 never starts a verification, a scan, a registration or a baseline, and it never issues a database command.
@@ -10,6 +10,8 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from .settings import (
+    AUTO_BACKUP_MAX_DAYS,
+    AUTO_BACKUP_MIN_DAYS,
     START_DASHBOARD,
     START_FILES,
     THEME_DARK,
@@ -21,6 +23,13 @@ from .settings import (
 from .ui.widgets import Card, CardHeading, CheckBox, InfoBar, WrapText
 
 START_CHOICES = ((START_DASHBOARD, "Dashboard"), (START_FILES, "Registered files"))
+INTERVAL_DAYS = (1, 2, 3, 7, 14, 30, 60, 90)  # the usual choices; any stored value from 1 to 90 is shown as it is
+
+
+def interval_label(days: int) -> str:
+    return f"{days} day" if days == 1 else f"{days} days"
+
+
 THEME_CHOICES = ((THEME_SYSTEM, "Follow system"), (THEME_LIGHT, "Light"), (THEME_DARK, "Dark"))
 
 
@@ -55,6 +64,21 @@ class SettingsView(QWidget):
         discovery.body.addWidget(_hint(
             "Off by default. This sets the starting state of the “Include hidden files” box on the Folder discovery page. "
             "You can still change that box for a single scan without changing this setting."
+        ))
+
+        # Automatic backups
+        self.auto_checkbox = CheckBox("Back up automatically when Hash-Helper starts")
+        self.auto_checkbox.toggled.connect(self._auto_toggled)
+        self.auto_interval = self._combo("Automatic backup interval", tuple((d, interval_label(d)) for d in INTERVAL_DAYS), self._interval_chosen)
+        automatic = Card()
+        automatic.body.addWidget(CardHeading("Automatic backups"))
+        automatic.body.addWidget(self.auto_checkbox)
+        automatic.body.addWidget(QLabel("Make a new backup when the newest automatic backup is older than"))
+        automatic.body.addWidget(self.auto_interval, 0, Qt.AlignmentFlag.AlignLeft)
+        automatic.body.addWidget(_hint(
+            "Off by default. It needs the backup destination chosen on the Backup page, and it is checked only when "
+            "Hash-Helper starts (never on exit, and never while a restore is pending). An automatic backup is validated "
+            "like any other. This never deletes anything."
         ))
 
         # Startup
@@ -96,6 +120,7 @@ class SettingsView(QWidget):
         layout.addWidget(self._load_notice)
         layout.addWidget(self._save_notice)
         layout.addWidget(discovery)
+        layout.addWidget(automatic)
         layout.addWidget(startup)
         layout.addWidget(appearance)
         layout.addWidget(storage)
@@ -132,6 +157,8 @@ class SettingsView(QWidget):
         settings: Settings = self._store.settings
         for widget, apply in (
             (self.hidden_checkbox, lambda w: w.setChecked(settings.include_hidden)),
+            (self.auto_checkbox, lambda w: w.setChecked(settings.auto_backup_enabled)),
+            (self.auto_interval, lambda w: self._show_interval(w, settings.auto_backup_interval_days)),
             (self.start_combo, lambda w: w.setCurrentIndex(max(0, w.findData(settings.start_page)))),
             (self.theme_combo, lambda w: w.setCurrentIndex(max(0, w.findData(settings.theme)))),
         ):
@@ -139,6 +166,7 @@ class SettingsView(QWidget):
             apply(widget)
             widget.blockSignals(False)
         self.hidden_checkbox.update()
+        self.auto_checkbox.update()
         self.database_text.setPlainText(str(self._store.database_path) if self._store.database_path else "No database is open.")
         self.settings_text.setPlainText(
             str(self._store.path) if self._store.path else "Not stored: these settings last only until Hash-Helper closes."
@@ -163,6 +191,20 @@ class SettingsView(QWidget):
 
     def _hidden_toggled(self, checked: bool) -> None:
         self._apply(include_hidden=checked)
+
+    @staticmethod
+    def _show_interval(combo: QComboBox, days: int) -> None:
+        if combo.findData(days) < 0:  # a value the file holds that is not one of the usual choices
+            position = next((i for i in range(combo.count()) if combo.itemData(i) > days), combo.count())
+            combo.insertItem(position, interval_label(days), days)
+        combo.setCurrentIndex(combo.findData(days))
+
+    def _auto_toggled(self, checked: bool) -> None:
+        self._apply(auto_backup_enabled=checked)
+
+    def _interval_chosen(self, value) -> None:
+        if isinstance(value, int) and AUTO_BACKUP_MIN_DAYS <= value <= AUTO_BACKUP_MAX_DAYS:
+            self._apply(auto_backup_interval_days=value)
 
     def _start_chosen(self, value) -> None:
         self._apply(start_page=value)

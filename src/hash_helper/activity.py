@@ -63,6 +63,7 @@ EV_BACKUP_CANCELLED = "backup.cancelled"  # nothing was published
 EV_BACKUP_VALIDATED = "backup.validated"  # a validation found the backup intact and consistent
 EV_BACKUP_INVALID = "backup.invalid"  # a validation found a problem
 EV_SAFETY_COPY_CREATED = "backup.safety_copy_created"  # the mandatory copy made before a schema upgrade
+EV_AUTOMATIC_SKIPPED = "backup.automatic_skipped"  # an automatic backup was due but never started (nothing was made)
 # Restore. Each of these has the request id as its `detail`, and the database allows at most one entry per (event, request id)
 # (schema 7), so recording them is idempotent. The request event is written to the database that a successful restore then
 # REPLACES: it does not survive the restore (the pre-restore backup still holds it).
@@ -75,6 +76,7 @@ EVENTS = (
     EV_REGISTRATION_ADDED, EV_REGISTRATION_ADDED_NO_BASELINE, EV_BASELINE_CREATED, EV_RUN_STARTED, EV_RUN_COMPLETED,
     EV_RUN_CANCELLED, EV_RUN_ABORTED, EV_REGISTRATION_FAILED, EV_BASELINE_FAILED, EV_BATCH_FINISHED, EV_FILE_UNREADABLE,
     EV_BACKUP_CREATED, EV_BACKUP_FAILED, EV_BACKUP_CANCELLED, EV_BACKUP_VALIDATED, EV_BACKUP_INVALID, EV_SAFETY_COPY_CREATED,
+    EV_AUTOMATIC_SKIPPED,
     EV_RESTORE_REQUESTED, EV_RESTORE_APPLIED, EV_RESTORE_NOT_APPLIED, EV_RESTORE_UNCERTAIN, EV_REQUEST_CANCELLED,
 )
 # The events whose entries are written inside the transaction of the fact they describe.

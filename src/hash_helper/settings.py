@@ -21,6 +21,7 @@ FORMAT_VERSION = 1  # bumped only if a later version has to change the meaning o
 
 START_DASHBOARD = "dashboard"
 START_FILES = "files"
+AUTO_BACKUP_MIN_DAYS, AUTO_BACKUP_MAX_DAYS = 1, 90
 START_PAGES = (START_DASHBOARD, START_FILES)  # Settings can never be the page the application opens on
 
 THEME_SYSTEM = "system"
@@ -35,6 +36,8 @@ class Settings:
     start_page: str = START_DASHBOARD  # the page the next start opens on
     theme: str = THEME_SYSTEM  # follow Windows, or always Light / Dark
     backup_destination: str | None = None  # the one folder backups are made in (none chosen yet)
+    auto_backup_enabled: bool = False  # opt-in: back up automatically at start-up when one is due
+    auto_backup_interval_days: int = 7  # how many days after the last valid automatic backup the next one is due
 
     def to_json(self) -> dict:
         document = {
@@ -45,6 +48,8 @@ class Settings:
         }
         if self.backup_destination is not None:
             document["backup_destination"] = self.backup_destination
+        document["auto_backup_enabled"] = self.auto_backup_enabled
+        document["auto_backup_interval_days"] = self.auto_backup_interval_days
         return document
 
 
@@ -62,11 +67,17 @@ def parse_settings(data: object) -> Settings:
     start = data.get("start_page")
     theme = data.get("theme")
     destination = data.get("backup_destination")
+    auto = data.get("auto_backup_enabled")
+    days = data.get("auto_backup_interval_days")
     return Settings(
         include_hidden=hidden if isinstance(hidden, bool) else defaults.include_hidden,
         start_page=start if isinstance(start, str) and start in START_PAGES else defaults.start_page,
         theme=theme if isinstance(theme, str) and theme in THEMES else defaults.theme,
         backup_destination=destination if isinstance(destination, str) and 0 < len(destination) <= 4096 else None,
+        auto_backup_enabled=auto if isinstance(auto, bool) else defaults.auto_backup_enabled,
+        auto_backup_interval_days=(
+            days if isinstance(days, int) and not isinstance(days, bool) and AUTO_BACKUP_MIN_DAYS <= days <= AUTO_BACKUP_MAX_DAYS
+            else defaults.auto_backup_interval_days),
     )
 
 

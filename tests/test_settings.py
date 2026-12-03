@@ -68,7 +68,9 @@ def test_a_change_is_written_and_read_back(settings_file):
     again = make_store(settings_file)
     assert again.settings == Settings(include_hidden=True, start_page="files", theme="dark") and again.load_problem is None
     document = json.loads(settings_file.read_text(encoding="utf-8"))
-    assert document == {"version": S.FORMAT_VERSION, "include_hidden": True, "start_page": "files", "theme": "dark"}
+    assert document == {
+        "version": S.FORMAT_VERSION, "include_hidden": True, "start_page": "files", "theme": "dark",
+        "auto_backup_enabled": False, "auto_backup_interval_days": 7}
     assert not settings_file.with_name("settings.json.tmp").exists()
 
 

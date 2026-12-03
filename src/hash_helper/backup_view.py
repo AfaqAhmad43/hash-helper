@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import backup, restore, timefmt
+from . import autobackup, backup, restore, timefmt
 from .file_list import format_size_compact
 from .history_view import _item, _read_only_table
 from .settings import SettingsStore
@@ -45,7 +45,15 @@ LOC_DESTINATION = "destination"
 LOC_SAFETY = "safety"
 LOC_PRE_RESTORE = "prerestore"
 TYPE_WORDS = {LOC_DESTINATION: "Backup", LOC_SAFETY: "Safety copy before upgrade", LOC_PRE_RESTORE: "Pre-restore backup"}
-KIND_OF = {LOC_DESTINATION: backup.KIND_MANUAL, LOC_SAFETY: backup.KIND_PRE_MIGRATION, LOC_PRE_RESTORE: backup.KIND_PRE_RESTORE}
+AUTOMATIC_WORD = "Automatic backup"
+KIND_OF = {LOC_DESTINATION: backup.DESTINATION_KINDS, LOC_SAFETY: backup.KIND_PRE_MIGRATION, LOC_PRE_RESTORE: backup.KIND_PRE_RESTORE}
+
+def type_word(location: str, entry) -> str:
+    """What the Type column and the details say a backup is: an automatic one is named as such."""
+    if location == LOC_DESTINATION and getattr(entry, "kind", None) == backup.KIND_AUTOMATIC:
+        return AUTOMATIC_WORD
+    return TYPE_WORDS[location]
+
 
 NOT_VALIDATED = "Not validated"
 VALIDATING = "Validating…"
@@ -249,6 +257,21 @@ class BackupView(QWidget):
         buttons.addStretch(1)
         destination.body.addLayout(buttons)
 
+        # Automatic backups: what the start-up check found, and what this session's attempt did.
+        self._auto_lines = QLabel()
+        self._auto_lines.setWordWrap(True)
+        self._auto_lines.setProperty("role", "secondary")
+        self._auto_lines.setAccessibleName("Automatic backup status")
+        self._auto_lines.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._auto_notice = InfoBar("", "info")
+        self._auto_notice.setVisible(False)
+        self._auto_card = Card()
+        self._auto_card.body.setSpacing(8)
+        self._auto_card.body.addWidget(CardHeading("Automatic backups"))
+        self._auto_card.body.addWidget(self._auto_lines)
+        self._auto_card.body.addWidget(self._auto_notice)
+        self._auto_status = autobackup.Status()
+
         # The two kinds.
         self._backups = _Section("Backups", "No backups have been made in this destination yet.", LOC_DESTINATION)
         self._safety = _Section(
@@ -329,6 +352,7 @@ class BackupView(QWidget):
         content_layout.setSpacing(12)
         content_layout.addWidget(self._restore_card)
         content_layout.addWidget(destination)
+        content_layout.addWidget(self._auto_card)
         content_layout.addWidget(self._backups)
         content_layout.addWidget(self._safety)
         content_layout.addWidget(self._prerestore)
@@ -448,7 +472,7 @@ class BackupView(QWidget):
         jobs = []
         destination = self.destination()
         if destination:
-            jobs.append((LOC_DESTINATION, Path(destination), backup.KIND_MANUAL))
+            jobs.append((LOC_DESTINATION, Path(destination), backup.DESTINATION_KINDS))
         else:
             self._apply_scan(LOC_DESTINATION, None)
         if self._safety_folder is not None:
@@ -523,7 +547,7 @@ class BackupView(QWidget):
         for row, entry in enumerate(result.backups):
             label = self._status_for(location, entry)
             values = (
-                (TYPE_WORDS[location], None, None),
+                (type_word(location, entry), None, None),
                 (timefmt.age_text(entry.created_at), None, timefmt.exact_tooltip(entry.created_at)),
                 (str(entry.schema_version), None, f"Schema version {entry.schema_version}"),
                 (format_size_compact(entry.size or 0), None, f"{entry.size:,} bytes"),
@@ -620,7 +644,7 @@ class BackupView(QWidget):
         self._title.setText(entry.name)
         self._chip.set_status(STATUS_KEYS.get(label), label)
         self._facts.setText(
-            f"{TYPE_WORDS[location]} · created {timefmt.exact_local(entry.created_at)} · schema version "
+            f"{type_word(location, entry)} · created {timefmt.exact_local(entry.created_at)} · schema version "
             f"{entry.schema_version} · {entry.size:,} bytes · made by Hash-Helper {entry.app_version}")
         if result is None:
             self._outcome.setText("Not validated yet.")
@@ -642,7 +666,7 @@ class BackupView(QWidget):
         token = self._validation_token
         cancel = self._cancel = threading.Event()
         self._validating = (location, entry.name)
-        kind = KIND_OF[location]
+        kind = entry.kind  # the kind this file's own name and manifest say (the destination holds two)
         path = folder / entry.name
 
         def run():
@@ -694,6 +718,18 @@ class BackupView(QWidget):
         picked = self.selected()
         if picked:
             self._show_selection(*picked)
+
+    def set_auto_status(self, status: autobackup.Status) -> None:
+        """Show the automatic-backup status (a plain value; the window computes it)."""
+        self._auto_status = status
+        self._auto_lines.setText("\n".join(autobackup.summary_lines(status, when=timefmt.exact_local)))
+        self._auto_notice.setVisible(bool(status.notice))
+        if status.notice:
+            self._auto_notice.set_level(status.notice_level)
+            self._auto_notice.setText(status.notice)
+
+    def auto_status(self) -> autobackup.Status:
+        return self._auto_status
 
     def refresh_ages(self) -> None:
         for section in self._sections:

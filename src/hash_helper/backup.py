@@ -41,8 +41,11 @@ STEP_PAGES = 256  # pages copied per backup step: a cancellation is noticed betw
 KIND_MANUAL = "manual"
 KIND_PRE_MIGRATION = "pre-migration"
 KIND_PRE_RESTORE = "pre-restore"
-KINDS = (KIND_MANUAL, KIND_PRE_MIGRATION, KIND_PRE_RESTORE)
-_KIND_TOKEN = {KIND_MANUAL: "manual", KIND_PRE_MIGRATION: "premigration", KIND_PRE_RESTORE: "prerestore"}
+KIND_AUTOMATIC = "automatic"  # made by the application at start-up when due (a normal, fully validated backup)
+KINDS = (KIND_MANUAL, KIND_AUTOMATIC, KIND_PRE_MIGRATION, KIND_PRE_RESTORE)
+DESTINATION_KINDS = (KIND_MANUAL, KIND_AUTOMATIC)  # the kinds that live in the configured destination folder
+_KIND_TOKEN = {
+    KIND_MANUAL: "manual", KIND_AUTOMATIC: "automatic", KIND_PRE_MIGRATION: "premigration", KIND_PRE_RESTORE: "prerestore"}
 _TOKEN_KIND = {token: kind for kind, token in _KIND_TOKEN.items()}
 
 STATE_CREATED = "created"
@@ -55,7 +58,7 @@ COUNTED_TABLES = (
 )
 
 _NAME_TIME = r"\d{8}T\d{6}Z"
-BACKUP_NAME = re.compile(rf"^HashHelper-backup-(manual|premigration|prerestore)-{_NAME_TIME}-[0-9a-f]{{8}}\.sqlite$")
+BACKUP_NAME = re.compile(rf"^HashHelper-backup-(manual|automatic|premigration|prerestore)-{_NAME_TIME}-[0-9a-f]{{8}}\.sqlite$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SUFFIX_MANIFEST = ".manifest.json"
 _SUFFIX_PARTIAL = ".partial"
@@ -517,7 +520,11 @@ def make_safety_copy(conn: sqlite3.Connection, folder: Path) -> BackupResult:
 # -- validating a backup ------------------------------------------------------------------------------------------------------------
 
 
-def validate_backup(backup_path: Path, expected_kind: str, cancel: threading.Event | None = None) -> ValidationResult:
+def _kinds(expected: str | tuple[str, ...]) -> tuple[str, ...]:
+    return (expected,) if isinstance(expected, str) else tuple(expected)
+
+
+def validate_backup(backup_path: Path, expected_kind: str | tuple[str, ...], cancel: threading.Event | None = None) -> ValidationResult:
     """Validate the backup at ``backup_path`` (its manifest sits beside it) against its own schema. Read-only; never changes
     the backup or the manifest. Raises BackupCancelled if cancelled; every other outcome is a result."""
     backup_path = Path(backup_path)
@@ -530,7 +537,7 @@ def validate_backup(backup_path: Path, expected_kind: str, cancel: threading.Eve
         version = manifest.schema_version
         if manifest.file != name:
             raise BackupFailed("its manifest names a different file")
-        if manifest.kind != kind_of_name(name) or manifest.kind != expected_kind:
+        if manifest.kind != kind_of_name(name) or manifest.kind not in _kinds(expected_kind):
             raise BackupFailed("its kind does not match where it is stored")
         if not is_plain_file(backup_path):
             raise BackupFailed("the backup file is missing or is not a plain file")
@@ -596,20 +603,26 @@ class ScanResult:
         return [e for e in self.entries if e.state != STATE_BACKUP]
 
 
-_PARTIAL_BACKUP = re.compile(r"^(HashHelper-backup-(?:manual|premigration|prerestore)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.partial$")
-_MANIFEST_FILE = re.compile(r"^(HashHelper-backup-(?:manual|premigration|prerestore)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.manifest\.json$")
+_PARTIAL_BACKUP = re.compile(r"^(HashHelper-backup-(?:manual|automatic|premigration|prerestore)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.partial$")
+_MANIFEST_FILE = re.compile(r"^(HashHelper-backup-(?:manual|automatic|premigration|prerestore)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.manifest\.json$")
 _PARTIAL_MANIFEST = re.compile(
-    r"^(HashHelper-backup-(?:manual|premigration|prerestore)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.manifest\.json\.partial$"
+    r"^(HashHelper-backup-(?:manual|automatic|premigration|prerestore)-" + _NAME_TIME + r"-[0-9a-f]{8}\.sqlite)\.manifest\.json\.partial$"
 )
 
 
-def scan_folder(folder: Path, expected_kind: str) -> ScanResult:
+def scan_folder(folder: Path, expected_kind: str | tuple[str, ...]) -> ScanResult:
     """List the backup material in ``folder`` (flat, nothing followed, nothing written). Never raises.
 
     Only names that follow this module's naming are considered; everything else in the folder is ignored. A recognised backup
     needs a plain file, a strictly valid manifest, and agreement between the file name, the manifest and the folder's kind.
     """
     folder = Path(folder)
+    allowed = _kinds(expected_kind)
+
+    def own(name: str) -> str:  # the kind a file's own name says (a folder can hold several kinds)
+        match = re.match(r"^HashHelper-backup-([a-z]+)-", name)
+        return _TOKEN_KIND.get(match.group(1), allowed[0]) if match else allowed[0]
+
     result = ScanResult(str(folder))
     try:
         listing = list(os.scandir(folder))
@@ -626,37 +639,37 @@ def scan_folder(folder: Path, expected_kind: str) -> ScanResult:
         path = folder / name
         manifest_file = manifest_name(name)
         if manifest_file not in names:
-            entries.append(BackupEntry(STATE_INCOMPLETE, name, expected_kind, "No completed manifest: not a valid backup."))
+            entries.append(BackupEntry(STATE_INCOMPLETE, name, own(name), "No completed manifest: not a valid backup."))
             continue
         if not is_plain_file(path):
-            entries.append(BackupEntry(STATE_UNRECOGNISED, name, expected_kind, "The backup file is not a plain file."))
+            entries.append(BackupEntry(STATE_UNRECOGNISED, name, own(name), "The backup file is not a plain file."))
             continue
         try:
             manifest = read_manifest(folder / manifest_file)
         except BackupFailed as exc:
-            entries.append(BackupEntry(STATE_UNRECOGNISED, name, expected_kind, f"Unrecognised manifest: {exc.reason}."))
+            entries.append(BackupEntry(STATE_UNRECOGNISED, name, own(name), f"Unrecognised manifest: {exc.reason}."))
             continue
         if manifest.file != name:
-            entries.append(BackupEntry(STATE_UNRECOGNISED, name, expected_kind, "Unrecognised manifest: it names a different file."))
-        elif manifest.kind != kind_of_name(name) or manifest.kind != expected_kind:
+            entries.append(BackupEntry(STATE_UNRECOGNISED, name, own(name), "Unrecognised manifest: it names a different file."))
+        elif manifest.kind != kind_of_name(name) or manifest.kind not in allowed:
             entries.append(BackupEntry(
-                STATE_UNRECOGNISED, name, expected_kind, "Unrecognised manifest: its kind does not match this folder."))
+                STATE_UNRECOGNISED, name, own(name), "Unrecognised manifest: its kind does not match this folder."))
         else:
             entries.append(BackupEntry(
-                STATE_BACKUP, name, expected_kind, None, manifest.size, manifest.created_at, manifest.schema_version,
+                STATE_BACKUP, name, own(name), None, manifest.size, manifest.created_at, manifest.schema_version,
                 manifest.app_version,
             ))
     for name in sorted(names):
         match = _PARTIAL_BACKUP.match(name)
         if match:
-            entries.append(BackupEntry(STATE_INCOMPLETE, name, expected_kind, "An unfinished backup file: not a valid backup."))
+            entries.append(BackupEntry(STATE_INCOMPLETE, name, own(name), "An unfinished backup file: not a valid backup."))
             continue
         if _PARTIAL_MANIFEST.match(name):
-            entries.append(BackupEntry(STATE_INCOMPLETE, name, expected_kind, "An unfinished manifest: not a valid backup."))
+            entries.append(BackupEntry(STATE_INCOMPLETE, name, own(name), "An unfinished manifest: not a valid backup."))
             continue
         match = _MANIFEST_FILE.match(name)
         if match and match.group(1) not in names:
-            entries.append(BackupEntry(STATE_ORPHAN_MANIFEST, name, expected_kind, "A manifest without its backup file."))
+            entries.append(BackupEntry(STATE_ORPHAN_MANIFEST, name, own(name), "A manifest without its backup file."))
     recognised = sorted((e for e in entries if e.state == STATE_BACKUP), key=lambda e: (e.created_at or "", e.name), reverse=True)
     others = sorted((e for e in entries if e.state != STATE_BACKUP), key=lambda e: e.name)
     result.entries = recognised + others

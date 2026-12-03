@@ -170,7 +170,8 @@ class CommandExecutor:
             return store.list_verification_runs(command.limit, before_id=command.before_id)
         if isinstance(command, CreateBackup):
             return backup.create_backup(
-                store._conn, Path(command.destination), backup.KIND_MANUAL, cancel=command.cancel, progress=command.progress
+                store._conn, Path(command.destination), command.kind if command.kind in backup.DESTINATION_KINDS else backup.KIND_MANUAL,
+                cancel=command.cancel, progress=command.progress
             )
         if isinstance(command, GetRecordSummary):
             return backup.record_summary(store._conn)

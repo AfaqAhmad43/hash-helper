@@ -698,7 +698,7 @@ BAD_MANIFESTS = {
     "digest not text": with_field("sha256", 5),
     "naive time": with_field("created_at", "2026-01-01T00:00:00"),
     "garbage time": with_field("created_at", "yesterday+00:00"),
-    "other kind": with_field("kind", "automatic"),
+    "other kind": with_field("kind", "weekly"),
     "schema zero": with_field("schema_version", 0),
     "schema as text": with_field("schema_version", "6"),
     "counts not object": with_field("counts", [1]),

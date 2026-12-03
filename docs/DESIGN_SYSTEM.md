@@ -85,8 +85,11 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
   **Try again…**), an uncertain one (error: the database was not opened; **Dismiss** asks for an explicit confirmation) or a damaged
   pending-restore file (warning, no actions). Every sentence is fixed text, never taken from a file. At start-up a small dialog
   (shown only after 0.3 s) says it is waiting for another Hash-Helper (with **Exit**) or shows the restore's progress (with
-  **Cancel**, removed once the database is about to be replaced).
-* **Settings (the seventh page, gear icon):** a scrolling column of cards, one per job: *Discovery* (a check box), *Startup* and
+  **Cancel**, removed once the database is about to be replaced). An *Automatic backups* card sits between Destination and the
+  lists: a plain status paragraph (off / on with the interval / last valid automatic backup and when the next is due) and, after an
+  attempt, one notice bar: info for a created backup, warning for a skipped or cancelled attempt or a pending restore, error for a
+  failed one. Automatic backups appear in the Backups list with the type *Automatic backup*.
+* **Settings (the seventh page, gear icon):** a scrolling column of cards, one per job: *Discovery* (a check box), *Automatic backups* (a check box and an interval drop-down), *Startup* and
   *Appearance* (a drop-down each, with a one-line hint underneath), and a read-only *Storage* card showing the database and settings-file
   paths in the selectable wrapping text box, so a long path never clips. A damaged settings file and a failed save are shown as a
   warning bar at the top of the page; "Saved." appears only when a change really was written. No destructive or reset controls.

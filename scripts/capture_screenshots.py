@@ -663,6 +663,64 @@ def main() -> None:
             dialog.grab().save(str(path))
             print("saved", path.name, flush=True)
             dialog.close()
+    if want("automatic"):  # the Backup page's automatic-backup status in each state (the start-up check really runs)
+        from hash_helper import backup as bk
+        from hash_helper import restore as rs
+        from hash_helper.settings import SettingsStore
+
+        root = Path(WORK) / "automatic-shots"
+        data = root / "data"
+        data.mkdir(parents=True, exist_ok=True)
+
+        def automatic_window(settings, size, outcome=None):
+            w = make_window(store, size, settings_store=settings, startup_outcome=outcome)
+            w._tabs.setCurrentIndex(PAGE_BACKUP)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and not (w._auto_started and not w._busy() and w._backup_cancel is None):
+                app.processEvents()
+                time.sleep(0.01)
+            while w._backup_view.is_busy():
+                app.processEvents()
+                time.sleep(0.01)
+            pump(300)
+            return w
+
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            size = (1040, 820)
+            folder = root / f"Backups-{mode}"
+            folder.mkdir(exist_ok=True)
+            for old in folder.iterdir():
+                old.unlink()
+
+            def settings_for(name, **changes):
+                ss = SettingsStore(data / f"{name}_{mode}.json", database_path=data / "hash_helper.db")
+                ss.update(theme=mode, **changes)
+                return ss
+
+            w = automatic_window(settings_for("off", backup_destination=str(folder)), size)
+            save(w, "automatic_off", mode, size)
+            w.close()
+            w = automatic_window(settings_for("created", backup_destination=str(folder), auto_backup_enabled=True), size)
+            save(w, "automatic_created", mode, size)
+            w.close()
+            w = automatic_window(settings_for("created", backup_destination=str(folder), auto_backup_enabled=True), size)
+            save(w, "automatic_not_due", mode, size)  # the next start: one is already recent, so nothing is made
+            w.close()
+            w = automatic_window(
+                settings_for("skipped", backup_destination=str(root / "Unplugged drive"), auto_backup_enabled=True), size)
+            save(w, "automatic_skipped", mode, size)
+            w.close()
+            w = automatic_window(settings_for("nodest", auto_backup_enabled=True), size)
+            save(w, "automatic_no_destination", mode, size)
+            w.close()
+            rs.write_marker(data, rs.Marker(
+                "0123456789abcdef", storage._utc_now(), rs.REQUESTED, storage._utc_now(), str(folder),
+                next(p.name for p in folder.iterdir() if p.name.endswith(".sqlite")), bk.KIND_AUTOMATIC, "a" * 64, 1, 7, "b" * 64))
+            w = automatic_window(settings_for("pending", backup_destination=str(folder), auto_backup_enabled=True), size)
+            save(w, "automatic_restore_pending", mode, size)
+            w.close()
+            rs.remove_marker(data)
     if want("settings"):  # the Settings page: normal, with a damaged file, and with a change that could not be saved
         from hash_helper.settings import SettingsStore
 

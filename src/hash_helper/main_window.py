@@ -64,9 +64,10 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from . import backup, restore
+from . import autobackup, backup, restore
 from .activity import (
     CATEGORY_BACKUP,
+    EV_AUTOMATIC_SKIPPED,
     CATEGORY_BASELINE,
     CATEGORY_ERROR,
     CATEGORY_REGISTRATION,
@@ -86,7 +87,7 @@ from .activity import (
     NewActivity,
 )
 from .activity_view import ActivityView
-from .backup_view import KIND_OF, BackupView
+from .backup_view import BackupView
 from .restore_dialog import RestorePreviewDialog
 from .batch import FAILED_OUTCOMES, BatchRegistrar, BatchSummary, FileOutcome
 from .dbcommands import (
@@ -303,6 +304,7 @@ class HashWorker(QObject):
 
 class MainWindow(QMainWindow):
     _backupProgress = Signal(int, int)  # (done, total) pages; emitted from the database thread, delivered on the UI thread
+    _autoAssessed = Signal(object)  # autobackup.Assessment; emitted from the start-up check's thread
 
     def __init__(
         self,
@@ -653,6 +655,13 @@ class MainWindow(QMainWindow):
             lambda: self._status.setText("Validation cancelled. The backup was not changed.")
         )
         self._backupProgress.connect(self._on_backup_progress)
+        self._backup_automatic = False  # the backup now running (or last run) was made by the application, not asked for
+        self._auto_cancel = threading.Event()  # stops the start-up check when the window closes
+        self._auto_started = False  # the check is made once per start
+        self._auto_assessment: autobackup.Assessment | None = None
+        self._auto_destination: str | None = None  # the destination the assessment was about
+        self._auto_notice: tuple[str, str] | None = None  # (level, text): what this session's attempt did
+        self._autoAssessed.connect(self._on_auto_assessed)
         # Restore: requested here, applied at the NEXT start (before any window). What this start found is shown on the page.
         self._data_dir = Path(database_path).parent if database_path else None
         self._restore_outcome = startup_outcome
@@ -710,6 +719,8 @@ class MainWindow(QMainWindow):
         self.refresh_list()
         self._show_restore_status()
         self._record_restore_outcome()
+        self._refresh_auto_status()
+        QTimer.singleShot(0, self._begin_auto_backup)  # once the window is up; never part of building it
 
     def _decorate(self) -> None:
         """Button roles and icons, the tab icons, and (when a theme engine is present) the View > Theme menu."""
@@ -769,6 +780,7 @@ class MainWindow(QMainWindow):
             self._sync_theme_menu()
         if self._hidden_checkbox.isEnabled() and self._hidden_checkbox.isChecked() != settings.include_hidden:
             self._hidden_checkbox.setChecked(settings.include_hidden)  # the new default is the box's state until a scan overrides it
+        self._refresh_auto_status()  # a new interval or switch is shown now; it is acted on at the next start
 
     @Slot(int, int, str)
     def _on_scan_progress(self, files: int, folders: int, current: str) -> None:
@@ -1494,6 +1506,7 @@ class MainWindow(QMainWindow):
         self._refresh_activity_if_visible()
         if index == PAGE_BACKUP and getattr(self, "_backup_view", None) is not None and not self._closing:
             self._backup_view.refresh()  # looks at the two folders (read-only, in the background)
+            self._refresh_auto_status()
         if index == PAGE_DASHBOARD:
             self._refresh_latest_run()  # a read of the newest run; opening the page starts nothing else
 
@@ -1588,26 +1601,36 @@ class MainWindow(QMainWindow):
 
     def back_up_now(self) -> None:
         """Back the database up into the configured destination: one operation, through the database thread."""
+        self._start_backup(automatic=False)
+
+    def _start_backup(self, *, automatic: bool) -> bool:
+        """The one backup procedure, manual or automatic (the same command, the same validation; only the kind differs)."""
         if self._busy() or not self._has_db:
-            return
+            return False
         destination = self._backup_view.destination()
         if not destination:
-            self._status.setText("Choose a backup destination first.")
-            return
+            if not automatic:
+                self._status.setText("Choose a backup destination first.")
+            return False
         cancel = self._backup_cancel = threading.Event()
+        self._backup_automatic = automatic
         self._mode = _MODE_BACKUP
         self._progress.setRange(0, 100)
         self._progress.setValue(0)
         self._status.setText(
-            "Backing up the database. The copy is validated before it is published; Cancel stops it and keeps nothing."
+            ("Backing up the database automatically, because one is due. " if automatic else "Backing up the database. ")
+            + "The copy is validated before it is published; Cancel stops it and keeps nothing."
         )
         emit = self._backupProgress.emit  # thread-safe: the database thread only emits a signal
         self._db_call(
-            CreateBackup(destination, cancel, lambda done, total: emit(done, total)),
+            CreateBackup(
+                destination, cancel, lambda done, total: emit(done, total),
+                backup.KIND_AUTOMATIC if automatic else backup.KIND_MANUAL),
             self._backup_done,
             when_closing=self._backup_done_closing,
         )
         self._update_buttons()
+        return True
 
     @Slot(int, int)
     def _on_backup_progress(self, done: int, total: int) -> None:
@@ -1622,19 +1645,21 @@ class MainWindow(QMainWindow):
         return backup.BackupResult(backup.STATE_FAILED, reason=reply.error.message)
 
     def _backup_entry(self, result) -> NewActivity:
+        auto = self._backup_automatic
         if result.state == backup.STATE_CREATED:
             name = Path(result.path).name
             return NewActivity(
                 CATEGORY_BACKUP, EV_BACKUP_CREATED, OUTCOME_COMPLETED,
-                f"Created a backup, validated it and published it: {name} ({result.size:,} bytes, schema version "
-                f"{result.schema_version}).", path=result.path, detail=name)
+                f"Created {'an automatic backup' if auto else 'a backup'}, validated it and published it: {name} "
+                f"({result.size:,} bytes, schema version {result.schema_version}).", path=result.path, detail=name)
         if result.state == backup.STATE_CANCELLED:
             return NewActivity(
                 CATEGORY_BACKUP, EV_BACKUP_CANCELLED, OUTCOME_CANCELLED,
-                "A backup was cancelled before it was published; no backup file was kept.")
+                f"{'An automatic backup' if auto else 'A backup'} was cancelled before it was published; no backup file was kept.")
         return NewActivity(
             CATEGORY_BACKUP, EV_BACKUP_FAILED, OUTCOME_FAILED,
-            f"A backup could not be created: {_sentence(result.reason or 'unknown problem')} Nothing was published.")
+            f"{'An automatic backup' if auto else 'A backup'} could not be created: "
+            f"{_sentence(result.reason or 'unknown problem')} Nothing was published.")
 
     def _backup_done(self, reply: Reply) -> None:
         self._backup_cancel = None
@@ -1642,14 +1667,22 @@ class MainWindow(QMainWindow):
         self._progress.setValue(0)
         result = self._backup_result(reply)
         entry = self._backup_entry(result)
+        auto = self._backup_automatic
+        self._backup_automatic = False
         if result.state == backup.STATE_CREATED:
             self._status.setText(
-                f"Backup created: {Path(result.path).name}. It was validated, and its manifest was published last."
+                f"{'Automatic backup' if auto else 'Backup'} created: {Path(result.path).name}. It was validated, and its "
+                "manifest was published last."
             )
         elif result.state == backup.STATE_CANCELLED:
-            self._status.setText("Backup cancelled. Nothing was published.")
+            self._status.setText(f"{'Automatic backup' if auto else 'Backup'} cancelled. Nothing was published.")
         else:
-            self._status.setText(f"The backup could not be created: {_sentence(result.reason or 'unknown problem')} Nothing was published.")
+            self._status.setText(
+                f"The {'automatic ' if auto else ''}backup could not be created: "
+                f"{_sentence(result.reason or 'unknown problem')} Nothing was published.")
+        if auto:
+            self._note_auto_result(result)
+        # Recording is best effort: whatever happens to the entry, the backup above stays what it was.
         self._record_activity(
             entry.category, entry.event, entry.outcome, entry.message, path=entry.path, detail=entry.detail
         )
@@ -1662,8 +1695,119 @@ class MainWindow(QMainWindow):
         is: the shutdown path runs it before the database thread stops, and a failure to write it changes nothing."""
         self._backup_cancel = None
         entry = self._backup_entry(self._backup_result(reply))
+        self._backup_automatic = False
         if self._db is not None:
             self._db.submit(RecordActivity(entry), None, must_run=True)
+
+    # -- automatic backups (considered once per start; see autobackup.py) ----------------------------------------------
+
+    def _restore_blocks_auto_backup(self) -> bool:
+        """A restore that is pending, deferred or uncertain (or a marker that cannot be read, so cannot be ruled out)."""
+        outcome = self._restore_outcome
+        if outcome is not None and outcome.kind in (restore.OUT_DEFERRED, restore.OUT_UNCERTAIN):
+            return True
+        if self._data_dir is None:
+            return False
+        read = restore.read_marker(self._data_dir)
+        if read.status == "invalid":
+            return True
+        return read.status == "ok" and read.marker.state in (*restore.APPLICABLE, restore.UNCERTAIN)
+
+    def _begin_auto_backup(self) -> None:
+        """Start-up: if automatic backups are on and nothing stands in the way, find out (off the UI thread) whether one is due."""
+        if self._auto_started or self._closing:
+            return
+        self._auto_started = True
+        settings = self._settings_store.settings
+        if not settings.auto_backup_enabled or not self._has_db:
+            self._refresh_auto_status()
+            return
+        if self._restore_blocks_auto_backup():  # the database may be about to be replaced: no entry, no backup
+            self._set_auto_notice("warning", f"Automatic backup did not run: {autobackup.SKIP_REASONS[autobackup.SKIP_RESTORE]}.")
+            return
+        self._auto_destination = settings.backup_destination
+        cancel, emit = self._auto_cancel, self._autoAssessed.emit
+
+        def run() -> None:
+            try:
+                assessment = autobackup.assess(settings, cancel=cancel)
+            except backup.BackupCancelled:
+                return
+            except Exception:  # noqa: BLE001 - never let the check break the start
+                assessment = autobackup.Assessment(autobackup.ACTION_SKIP, autobackup.SKIP_UNCHECKABLE)
+            try:
+                emit(assessment)
+            except RuntimeError:
+                pass  # the window is gone
+
+        threading.Thread(target=run, daemon=True).start()
+
+    @Slot(object)
+    def _on_auto_assessed(self, assessment) -> None:
+        if self._closing:
+            return
+        self._auto_assessment = assessment
+        settings = self._settings_store.settings
+        if assessment.action == autobackup.ACTION_RUN and settings.auto_backup_enabled:
+            if self._restore_blocks_auto_backup():
+                self._set_auto_notice(
+                    "warning", f"Automatic backup did not run: {autobackup.SKIP_REASONS[autobackup.SKIP_RESTORE]}.")
+            elif self._busy() or not self._has_db:  # never queued behind another operation
+                self._auto_skipped(autobackup.SKIP_BUSY)
+            else:
+                self._set_auto_notice("info", "Automatic backup started: one was due.")  # (a served-inline test database may finish at once)
+                if not self._start_backup(automatic=True):
+                    self._auto_skipped(autobackup.SKIP_BUSY)
+        elif assessment.action == autobackup.ACTION_SKIP:
+            self._auto_skipped(assessment.reason or autobackup.SKIP_UNCHECKABLE)
+        self._refresh_auto_status()
+
+    def _auto_skipped(self, reason: str) -> None:
+        """An automatic backup was due but did not start. Nothing was made, so the interval is not reset."""
+        text = autobackup.SKIP_REASONS.get(reason, autobackup.SKIP_REASONS[autobackup.SKIP_UNCHECKABLE])
+        self._set_auto_notice(
+            "warning", f"Automatic backup skipped: {text}. Nothing was made, and the next start will consider it again.")
+        self._status.setText(f"Automatic backup skipped: {text}.")
+        self._record_activity(
+            CATEGORY_BACKUP, EV_AUTOMATIC_SKIPPED, OUTCOME_FAILED,
+            f"An automatic backup was due but was skipped: {text}. Nothing was made; the next start will consider it again.",
+            detail=reason)
+
+    def _note_auto_result(self, result) -> None:
+        interval = self._settings_store.settings.auto_backup_interval_days
+        if result.state == backup.STATE_CREATED:
+            name = Path(result.path).name
+            self._auto_assessment = autobackup.Assessment(
+                autobackup.ACTION_NOT_DUE, None, result.created_at, autobackup.due_at(result.created_at, interval))
+            self._set_auto_notice("info", f"Automatic backup created: {name}.")
+        elif result.state == backup.STATE_CANCELLED:
+            self._set_auto_notice("warning", "Automatic backup cancelled. Nothing was published, and the interval was not reset.")
+        else:
+            self._set_auto_notice(
+                "error", f"Automatic backup failed: {_sentence(result.reason or 'unknown problem')} Nothing was published, the "
+                "interval was not reset, and the next start will try again.")
+
+    def _set_auto_notice(self, level: str, text: str) -> None:
+        self._auto_notice = (level, text)
+        self._refresh_auto_status()
+
+    def _refresh_auto_status(self) -> None:
+        """Tell the Backup page what automatic backups are set to do and what this session's attempt did."""
+        view = getattr(self, "_backup_view", None)
+        if view is None or self._closing:
+            return
+        settings = self._settings_store.settings
+        assessment = self._auto_assessment
+        known = (
+            assessment is not None and assessment.action in (autobackup.ACTION_RUN, autobackup.ACTION_NOT_DUE)
+            and self._auto_destination == settings.backup_destination)
+        last = assessment.last_created_at if known else None
+        level, text = self._auto_notice if self._auto_notice else ("info", None)
+        view.set_auto_status(autobackup.Status(
+            enabled=settings.auto_backup_enabled, interval_days=settings.auto_backup_interval_days,
+            has_destination=bool(settings.backup_destination), checked=known,
+            last_created_at=last, due_at=autobackup.due_at(last, settings.auto_backup_interval_days),
+            notice=text, notice_level=level))
 
     def _on_backup_validated(self, entry, result, location: str) -> None:
         name = entry.name
@@ -1721,7 +1865,7 @@ class MainWindow(QMainWindow):
         folder = self._backup_view.folder_of(location)
         if folder is None:
             return
-        self._start_restore_flow(Path(folder) / entry.name, KIND_OF[location])
+        self._start_restore_flow(Path(folder) / entry.name, entry.kind)
 
     def _start_restore_flow(self, path: Path, kind: str) -> None:
         try:
@@ -1744,7 +1888,7 @@ class MainWindow(QMainWindow):
         return dialog.exec() == RestorePreviewDialog.DialogCode.Accepted
 
     def _show_restore_preview(self, path: Path, kind: str, manifest, summary: dict, current: dict | None) -> None:
-        labels = {backup.KIND_MANUAL: "Backup", backup.KIND_PRE_MIGRATION: "Safety copy", backup.KIND_PRE_RESTORE: "Pre-restore backup"}
+        labels = {backup.KIND_MANUAL: "Backup", backup.KIND_AUTOMATIC: "Automatic backup", backup.KIND_PRE_MIGRATION: "Safety copy", backup.KIND_PRE_RESTORE: "Pre-restore backup"}
         dialog = RestorePreviewDialog(
             backup_name=path.name, kind_label=labels[kind], created_at=manifest.created_at, backup_schema=manifest.schema_version,
             current_schema=backup.storage.SCHEMA_VERSION, app_version=manifest.app_version, size=manifest.size, backup=summary,
@@ -2499,6 +2643,7 @@ class MainWindow(QMainWindow):
             self._age_timer.stop()
             if self._backup_cancel is not None:
                 self._backup_cancel.set()  # a running backup is cancelled directly (never queued behind itself); it stops at its next step
+            self._auto_cancel.set()  # the start-up check stops reading the destination
             self._backup_view.shutdown()  # cancels a validation; the page ignores anything that arrives later
             if self._batch is not None:
                 self._batch.abort()  # cancel, wait for the hashing thread, and emit nothing more

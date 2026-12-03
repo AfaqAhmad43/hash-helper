@@ -89,6 +89,7 @@ class CreateBackup:
     destination: str
     cancel: threading.Event
     progress: Callable[[int, int], None] | None = None
+    kind: str = "manual"  # ``manual``, or ``automatic`` for a backup the application makes itself at start-up
     READ = True
 
 
