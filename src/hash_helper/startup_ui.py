@@ -64,7 +64,7 @@ class StartupUi:
             self.dialog.show()
         dialog = self.dialog
         if self.waiting:
-            dialog.setLabelText("Another Hash-Helper is starting or applying a restore. Waiting for it to finish…")
+            dialog.setLabelText("Another Hash-Helper is starting, applying a restore, or cleaning up old backups. Waiting for it to finish…")
             dialog.setCancelButtonText("Exit")
         else:
             dialog.setLabelText(self.stage + "…")

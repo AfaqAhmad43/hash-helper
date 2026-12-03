@@ -22,6 +22,8 @@ FORMAT_VERSION = 1  # bumped only if a later version has to change the meaning o
 START_DASHBOARD = "dashboard"
 START_FILES = "files"
 AUTO_BACKUP_MIN_DAYS, AUTO_BACKUP_MAX_DAYS = 1, 90
+RETENTION_COUNT_MIN, RETENTION_COUNT_MAX, RETENTION_COUNT_DEFAULT = 1, 1000, 10
+RETENTION_DAYS_MIN, RETENTION_DAYS_MAX, RETENTION_DAYS_DEFAULT = 1, 3650, 90
 START_PAGES = (START_DASHBOARD, START_FILES)  # Settings can never be the page the application opens on
 
 THEME_SYSTEM = "system"
@@ -38,6 +40,9 @@ class Settings:
     backup_destination: str | None = None  # the one folder backups are made in (none chosen yet)
     auto_backup_enabled: bool = False  # opt-in: back up automatically at start-up when one is due
     auto_backup_interval_days: int = 7  # how many days after the last valid automatic backup the next one is due
+    # Retention: what a cleanup keeps. There is no on/off switch: a cleanup is never automatic, only previewed and confirmed.
+    retention_keep_count: int = RETENTION_COUNT_DEFAULT  # the newest valid backups that are always kept
+    retention_keep_days: int = RETENTION_DAYS_DEFAULT  # a backup this many days old or younger is always kept
 
     def to_json(self) -> dict:
         document = {
@@ -50,12 +55,18 @@ class Settings:
             document["backup_destination"] = self.backup_destination
         document["auto_backup_enabled"] = self.auto_backup_enabled
         document["auto_backup_interval_days"] = self.auto_backup_interval_days
+        document["retention_keep_count"] = self.retention_keep_count
+        document["retention_keep_days"] = self.retention_keep_days
         return document
 
 
 def settings_path_for(database_path: str | os.PathLike[str]) -> Path:
     """Where the settings file lives: beside the database, in the same data folder."""
     return Path(database_path).parent / SETTINGS_FILE_NAME
+
+
+def _int_between(value: object, low: int, high: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
 
 
 def parse_settings(data: object) -> Settings:
@@ -69,6 +80,8 @@ def parse_settings(data: object) -> Settings:
     destination = data.get("backup_destination")
     auto = data.get("auto_backup_enabled")
     days = data.get("auto_backup_interval_days")
+    keep_count = data.get("retention_keep_count")
+    keep_days = data.get("retention_keep_days")
     return Settings(
         include_hidden=hidden if isinstance(hidden, bool) else defaults.include_hidden,
         start_page=start if isinstance(start, str) and start in START_PAGES else defaults.start_page,
@@ -78,6 +91,10 @@ def parse_settings(data: object) -> Settings:
         auto_backup_interval_days=(
             days if isinstance(days, int) and not isinstance(days, bool) and AUTO_BACKUP_MIN_DAYS <= days <= AUTO_BACKUP_MAX_DAYS
             else defaults.auto_backup_interval_days),
+        retention_keep_count=(
+            keep_count if _int_between(keep_count, RETENTION_COUNT_MIN, RETENTION_COUNT_MAX) else defaults.retention_keep_count),
+        retention_keep_days=(
+            keep_days if _int_between(keep_days, RETENTION_DAYS_MIN, RETENTION_DAYS_MAX) else defaults.retention_keep_days),
     )
 
 

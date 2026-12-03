@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
 from . import timefmt
 from .activity import (
     EV_AUTOMATIC_SKIPPED,
+    EV_BACKUP_DELETED,
+    EV_CLEANUP_FINISHED,
     EV_BACKUP_CANCELLED,
     EV_BACKUP_CREATED,
     EV_BACKUP_FAILED,
@@ -95,6 +97,8 @@ EVENT_WORDS = {
     EV_RESTORE_NOT_APPLIED: "Restore not applied",
     EV_RESTORE_UNCERTAIN: "Restore uncertain",
     EV_REQUEST_CANCELLED: "Restore request cancelled",
+    EV_BACKUP_DELETED: "Backup deleted",
+    EV_CLEANUP_FINISHED: "Cleanup finished",
 }
 OUTCOME_WORDS = {
     OUTCOME_RECORDED: "Recorded",

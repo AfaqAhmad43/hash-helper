@@ -721,6 +721,117 @@ def main() -> None:
             save(w, "automatic_restore_pending", mode, size)
             w.close()
             rs.remove_marker(data)
+    if want("retention"):  # the cleanup: the Backup page, the preview in each state, the results, and the Settings card
+        import shutil
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+        from retention_support import make_backup, make_template, started_locks  # noqa: E402
+
+        from hash_helper import backup as bk
+        from hash_helper import restore as rs
+        from hash_helper import retention as rt
+        from hash_helper.cleanup_dialog import STATE_PLANNING, CleanupPreviewDialog
+        from hash_helper.settings import SettingsStore
+
+        root = Path(WORK) / "retention-shots"
+        data = root / "data"
+        data.mkdir(parents=True, exist_ok=True)
+        template = make_template(root / "template")
+        now_utc = datetime.now(timezone.utc)
+
+        def fill(folder: Path, ages) -> None:
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir(parents=True)
+            for index, age in enumerate(ages):
+                make_backup(folder, template, now_utc - timedelta(days=age), bk.KIND_AUTOMATIC if index % 3 == 0 else bk.KIND_MANUAL)
+
+        def shot_dialog(dialog, name: str, mode: str) -> None:
+            dialog.show()
+            deadline = time.monotonic() + 30
+            while dialog.state == STATE_PLANNING and time.monotonic() < deadline:
+                pump(20)
+            pump(250)
+            path = OUT / f"{mode}_dialog_{SCALE}x_{name}.png"
+            dialog.grab().save(str(path))
+            print("saved", path.name, flush=True)
+
+        for mode in modes:
+            theme.set_mode(ThemeMode.LIGHT if mode == "light" else ThemeMode.DARK)
+            size = (1040, 820)
+            folder = root / f"Backups-{mode}"
+            fill(folder, (2, 9, 20, 40, 75, 120, 150, 200, 260, 330, 400, 480))
+            make_backup(folder, template, now_utc - timedelta(days=50), damage=True)
+            ss = SettingsStore(data / f"retention_{mode}.json", database_path=data / "hash_helper.db")
+            ss.update(theme=mode, backup_destination=str(folder), retention_keep_count=5, retention_keep_days=90)
+            locks = started_locks(data)
+            w = make_window(store, size, settings_store=ss, startup_locks=locks)
+            w._tabs.setCurrentIndex(PAGE_BACKUP)
+            while w._backup_view.is_busy():
+                pump(10)
+            pump(200)
+            save(w, "retention_backup_page", mode, size)
+            dialog = CleanupPreviewDialog(str(folder), 5, 90, data, parent=w)
+            shot_dialog(dialog, "retention_preview", mode)
+            dialog._confirm.setChecked(True)
+            dialog._kept_toggle.setChecked(True)
+            pump(200)
+            path = OUT / f"{mode}_dialog_{SCALE}x_retention_confirmed.png"
+            dialog.grab().save(str(path))
+            print("saved", path.name, flush=True)
+            dialog.reject()
+            planner_gate = threading.Event()
+
+            def slow(destination, keep, days, *, data_dir, cancel, progress):
+                progress("Checking backups", 7, 13)
+                planner_gate.wait(1.5)
+                raise bk.BackupCancelled()
+
+            dialog = CleanupPreviewDialog(str(folder), 5, 90, data, parent=w, planner=slow)
+            dialog.show()
+            pump(600)
+            path = OUT / f"{mode}_dialog_{SCALE}x_retention_checking.png"
+            dialog.grab().save(str(path))
+            print("saved", path.name, flush=True)
+            planner_gate.set()
+            dialog.reject()
+            # the cleanup itself, then what the page says
+            w._run_cleanup_dialog = lambda d: (
+                [pump(20) for _ in iter(lambda: d.state == STATE_PLANNING, False)], d._confirm.setChecked(True),
+                d.delete_button.click(), True)[-1]
+            w._on_cleanup_requested()
+            deadline = time.monotonic() + 60
+            while (w._cleanup_thread is not None or w._busy()) and time.monotonic() < deadline:
+                pump(20)
+            pump(300)
+            save(w, "retention_result_completed", mode, size)
+            stopped = rt.CleanupResult(
+                rt.OUT_STOPPED, "in_use", "x", planned=4,
+                deleted=[rt.DeletedBackup("a", bk.KIND_MANUAL, "2020-01-01T00:00:00+00:00", 81920, "posix")],
+                not_deleted=["b", "c", "d"])
+            w._backup_view.show_cleanup_result("error", "Cleanup stopped", rt.result_lines(stopped))
+            save(w, "retention_result_stopped", mode, size)
+            w._backup_view.show_cleanup_result("warning", "Cleanup did not run", rt.result_lines(rt.CleanupResult(rt.OUT_REFUSED, "another_running")))
+            save(w, "retention_result_refused", mode, size)
+            w._backup_view.hide_cleanup_result()
+            w._tabs.setCurrentIndex(PAGE_SETTINGS)
+            pump(200)
+            w._settings_view._scroll.ensureWidgetVisible(w._settings_view.keep_days)
+            pump(200)
+            save(w, "retention_settings", mode, size)
+            w.close()
+            locks.close()
+            fill(folder, (3, 20, 45))
+            dialog = CleanupPreviewDialog(str(folder), 5, 90, data)
+            shot_dialog(dialog, "retention_nothing", mode)
+            dialog.reject()
+            fill(folder, (2, 9, 20, 40, 75, 120, 150, 200))
+            rs.write_marker(data, rs.Marker(
+                "0123456789abcdef", storage._utc_now(), rs.REQUESTED, storage._utc_now(), str(folder),
+                next(p.name for p in folder.iterdir() if p.name.endswith(".sqlite")), bk.KIND_MANUAL, "a" * 64, 1, 7, "b" * 64))
+            dialog = CleanupPreviewDialog(str(folder), 5, 90, data)
+            shot_dialog(dialog, "retention_refused", mode)
+            dialog.reject()
+            rs.remove_marker(data)
     if want("settings"):  # the Settings page: normal, with a damaged file, and with a change that could not be saved
         from hash_helper.settings import SettingsStore
 

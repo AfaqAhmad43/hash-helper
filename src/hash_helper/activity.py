@@ -24,7 +24,7 @@ CATEGORY_VERIFICATION = "verification"
 CATEGORY_ERROR = "error"
 CATEGORY_BACKUP = "backup"
 CATEGORY_RECOVERY = "recovery"  # restore requests and outcomes
-CATEGORY_RETENTION = "retention"  # reserved: retention cleanup is not implemented yet
+CATEGORY_RETENTION = "retention"  # confirmed cleanups of old backups
 CATEGORIES = (
     CATEGORY_REGISTRATION, CATEGORY_BASELINE, CATEGORY_VERIFICATION, CATEGORY_ERROR, CATEGORY_BACKUP, CATEGORY_RECOVERY,
     CATEGORY_RETENTION,
@@ -72,12 +72,17 @@ EV_RESTORE_APPLIED = "recovery.restore_applied"  # applied now, or found already
 EV_RESTORE_NOT_APPLIED = "recovery.restore_not_applied"  # the live database is provably unchanged
 EV_RESTORE_UNCERTAIN = "recovery.restore_uncertain"  # the evidence does not decide it
 EV_REQUEST_CANCELLED = "recovery.request_cancelled"  # the user withdrew a pending request before it was applied
+# Retention. One entry per backup a confirmed cleanup deleted (written after the deletion, best effort), and one summary when the
+# cleanup ends: completed, cancelled or failed. Recording never changes what was deleted.
+EV_BACKUP_DELETED = "retention.backup_deleted"
+EV_CLEANUP_FINISHED = "retention.cleanup_finished"
 EVENTS = (
     EV_REGISTRATION_ADDED, EV_REGISTRATION_ADDED_NO_BASELINE, EV_BASELINE_CREATED, EV_RUN_STARTED, EV_RUN_COMPLETED,
     EV_RUN_CANCELLED, EV_RUN_ABORTED, EV_REGISTRATION_FAILED, EV_BASELINE_FAILED, EV_BATCH_FINISHED, EV_FILE_UNREADABLE,
     EV_BACKUP_CREATED, EV_BACKUP_FAILED, EV_BACKUP_CANCELLED, EV_BACKUP_VALIDATED, EV_BACKUP_INVALID, EV_SAFETY_COPY_CREATED,
     EV_AUTOMATIC_SKIPPED,
     EV_RESTORE_REQUESTED, EV_RESTORE_APPLIED, EV_RESTORE_NOT_APPLIED, EV_RESTORE_UNCERTAIN, EV_REQUEST_CANCELLED,
+    EV_BACKUP_DELETED, EV_CLEANUP_FINISHED,
 )
 # The events whose entries are written inside the transaction of the fact they describe.
 ATOMIC_EVENTS = frozenset({

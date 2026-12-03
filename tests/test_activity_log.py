@@ -337,7 +337,7 @@ def test_every_best_effort_event_and_outcome_can_be_recorded(store, category, ev
 
 
 def test_the_catalogue_is_complete_and_the_atomic_events_are_a_subset(store):
-    assert set(A.ATOMIC_EVENTS) < set(A.EVENTS) and len(A.EVENTS) == len(set(A.EVENTS)) == 23
+    assert set(A.ATOMIC_EVENTS) < set(A.EVENTS) and len(A.EVENTS) == len(set(A.EVENTS)) == 25
     assert {A.OUTCOME_RECORDED, A.OUTCOME_STARTED, A.OUTCOME_COMPLETED, A.OUTCOME_CANCELLED, A.OUTCOME_ABORTED,
             A.OUTCOME_FAILED, A.OUTCOME_NOT_CONFIRMED} == set(A.OUTCOMES)
     assert not any("discovery" in e for e in A.EVENTS)  # discovery is never recorded

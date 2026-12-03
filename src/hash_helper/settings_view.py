@@ -12,6 +12,10 @@ from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QScrollArea, QVBoxLayou
 from .settings import (
     AUTO_BACKUP_MAX_DAYS,
     AUTO_BACKUP_MIN_DAYS,
+    RETENTION_COUNT_MAX,
+    RETENTION_COUNT_MIN,
+    RETENTION_DAYS_MAX,
+    RETENTION_DAYS_MIN,
     START_DASHBOARD,
     START_FILES,
     THEME_DARK,
@@ -28,6 +32,14 @@ INTERVAL_DAYS = (1, 2, 3, 7, 14, 30, 60, 90)  # the usual choices; any stored va
 
 def interval_label(days: int) -> str:
     return f"{days} day" if days == 1 else f"{days} days"
+
+
+KEEP_COUNT_CHOICES = (3, 5, 10, 20, 50, 100)  # the usual choices; any stored value from 1 to 1000 is shown as it is
+KEEP_DAYS_CHOICES = (30, 60, 90, 180, 365)  # likewise, 1 to 3650
+
+
+def keep_count_label(count: int) -> str:
+    return f"{count} backup" if count == 1 else f"{count} backups"
 
 
 THEME_CHOICES = ((THEME_SYSTEM, "Follow system"), (THEME_LIGHT, "Light"), (THEME_DARK, "Dark"))
@@ -81,6 +93,22 @@ class SettingsView(QWidget):
             "like any other. This never deletes anything."
         ))
 
+        # Retention: only used by "Review cleanup…" on the Backup page. There is no switch because a cleanup is never automatic.
+        self.keep_count = self._combo(
+            "Backups always kept (newest valid)", tuple((c, keep_count_label(c)) for c in KEEP_COUNT_CHOICES), self._keep_count_chosen)
+        self.keep_days = self._combo(
+            "Backups always kept (age limit)", tuple((d, interval_label(d)) for d in KEEP_DAYS_CHOICES), self._keep_days_chosen)
+        retention = Card()
+        retention.body.addWidget(CardHeading("Backup cleanup"))
+        retention.body.addWidget(QLabel("Always keep the newest valid backups, up to"))
+        retention.body.addWidget(self.keep_count, 0, Qt.AlignmentFlag.AlignLeft)
+        retention.body.addWidget(QLabel("and every backup that is not older than"))
+        retention.body.addWidget(self.keep_days, 0, Qt.AlignmentFlag.AlignLeft)
+        retention.body.addWidget(_hint(
+            "Used only by “Review cleanup…” on the Backup page. A cleanup is never automatic: it shows what would be deleted and "
+            "waits for your confirmation. Deleted backups are removed permanently, not moved to the Recycle Bin."
+        ))
+
         # Startup
         self.start_combo = self._combo("Page to open at startup", START_CHOICES, self._start_chosen)
         startup = Card()
@@ -121,6 +149,7 @@ class SettingsView(QWidget):
         layout.addWidget(self._save_notice)
         layout.addWidget(discovery)
         layout.addWidget(automatic)
+        layout.addWidget(retention)
         layout.addWidget(startup)
         layout.addWidget(appearance)
         layout.addWidget(storage)
@@ -159,6 +188,8 @@ class SettingsView(QWidget):
             (self.hidden_checkbox, lambda w: w.setChecked(settings.include_hidden)),
             (self.auto_checkbox, lambda w: w.setChecked(settings.auto_backup_enabled)),
             (self.auto_interval, lambda w: self._show_interval(w, settings.auto_backup_interval_days)),
+            (self.keep_count, lambda w: self._show_choice(w, settings.retention_keep_count, keep_count_label)),
+            (self.keep_days, lambda w: self._show_choice(w, settings.retention_keep_days, interval_label)),
             (self.start_combo, lambda w: w.setCurrentIndex(max(0, w.findData(settings.start_page)))),
             (self.theme_combo, lambda w: w.setCurrentIndex(max(0, w.findData(settings.theme)))),
         ):
@@ -193,11 +224,15 @@ class SettingsView(QWidget):
         self._apply(include_hidden=checked)
 
     @staticmethod
-    def _show_interval(combo: QComboBox, days: int) -> None:
-        if combo.findData(days) < 0:  # a value the file holds that is not one of the usual choices
-            position = next((i for i in range(combo.count()) if combo.itemData(i) > days), combo.count())
-            combo.insertItem(position, interval_label(days), days)
-        combo.setCurrentIndex(combo.findData(days))
+    def _show_choice(combo: QComboBox, value: int, label) -> None:
+        if combo.findData(value) < 0:  # a value the file holds that is not one of the usual choices: shown as it is, in order
+            position = next((i for i in range(combo.count()) if combo.itemData(i) > value), combo.count())
+            combo.insertItem(position, label(value), value)
+        combo.setCurrentIndex(combo.findData(value))
+
+    @classmethod
+    def _show_interval(cls, combo: QComboBox, days: int) -> None:
+        cls._show_choice(combo, days, interval_label)
 
     def _auto_toggled(self, checked: bool) -> None:
         self._apply(auto_backup_enabled=checked)
@@ -205,6 +240,14 @@ class SettingsView(QWidget):
     def _interval_chosen(self, value) -> None:
         if isinstance(value, int) and AUTO_BACKUP_MIN_DAYS <= value <= AUTO_BACKUP_MAX_DAYS:
             self._apply(auto_backup_interval_days=value)
+
+    def _keep_count_chosen(self, value) -> None:
+        if isinstance(value, int) and RETENTION_COUNT_MIN <= value <= RETENTION_COUNT_MAX:
+            self._apply(retention_keep_count=value)
+
+    def _keep_days_chosen(self, value) -> None:
+        if isinstance(value, int) and RETENTION_DAYS_MIN <= value <= RETENTION_DAYS_MAX:
+            self._apply(retention_keep_days=value)
 
     def _start_chosen(self, value) -> None:
         self._apply(start_page=value)

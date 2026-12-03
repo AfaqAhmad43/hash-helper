@@ -185,6 +185,7 @@ class BackupView(QWidget):
     """Read-only discovery and validation, plus the destination setting. ``backUpRequested`` asks the window to make a backup."""
 
     backUpRequested = Signal()
+    cleanupRequested = Signal()  # the user asked to review a cleanup of old backups (nothing is deleted by asking)
     validated = Signal(object, object, str)  # BackupEntry, ValidationResult, location
     busyChanged = Signal()
     validationCancelled = Signal()
@@ -242,6 +243,10 @@ class BackupView(QWidget):
         self._refresh_button.setToolTip("Looks at the folders again. It never changes anything.")
         self._refresh_button.clicked.connect(self.refresh)
         bind_icon(self._refresh_button, "refresh-cw", "text", 16)
+        self._cleanup_button = QPushButton("Review cleanup…")
+        self._cleanup_button.setToolTip(
+            "Shows which old backups a cleanup would delete and which it keeps. Nothing is deleted until you confirm.")
+        self._cleanup_button.clicked.connect(self.cleanupRequested.emit)
         destination = Card()
         destination.body.setSpacing(8)
         destination.body.addWidget(CardHeading("Destination"))
@@ -254,6 +259,7 @@ class BackupView(QWidget):
         buttons.addWidget(self._backup_button)
         buttons.addWidget(self._choose_button)
         buttons.addWidget(self._refresh_button)
+        buttons.addWidget(self._cleanup_button)
         buttons.addStretch(1)
         destination.body.addLayout(buttons)
 
@@ -346,11 +352,29 @@ class BackupView(QWidget):
         self._restore_card.body.addLayout(restore_buttons)
         self._restore_card.setVisible(False)
 
+        # What the last cleanup did (shown after it, until dismissed).
+        self._cleanup_title = QLabel()
+        self._cleanup_title.setProperty("role", "h2")
+        self._cleanup_title.setAccessibleName("Cleanup result")
+        self._cleanup_text = InfoBar("", "neutral")
+        self._cleanup_dismiss = QPushButton("Dismiss")
+        self._cleanup_dismiss.clicked.connect(self.hide_cleanup_result)
+        self._cleanup_card = Card()
+        self._cleanup_card.body.setSpacing(8)
+        self._cleanup_card.body.addWidget(self._cleanup_title)
+        self._cleanup_card.body.addWidget(self._cleanup_text)
+        cleanup_buttons = QHBoxLayout()
+        cleanup_buttons.addWidget(self._cleanup_dismiss)
+        cleanup_buttons.addStretch(1)
+        self._cleanup_card.body.addLayout(cleanup_buttons)
+        self._cleanup_card.setVisible(False)
+
         content = QWidget()
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 12)
         content_layout.setSpacing(12)
         content_layout.addWidget(self._restore_card)
+        content_layout.addWidget(self._cleanup_card)
         content_layout.addWidget(destination)
         content_layout.addWidget(self._auto_card)
         content_layout.addWidget(self._backups)
@@ -719,6 +743,19 @@ class BackupView(QWidget):
         if picked:
             self._show_selection(*picked)
 
+    def show_cleanup_result(self, level: str, title: str, lines: list[str]) -> None:
+        """Show what a cleanup did (fixed sentences and counts). It stays until dismissed."""
+        self._cleanup_title.setText(title)
+        self._cleanup_text.set_level("neutral" if level == "info" else level)
+        self._cleanup_text.setText(chr(10).join(lines))
+        self._cleanup_card.setVisible(True)
+
+    def hide_cleanup_result(self) -> None:
+        self._cleanup_card.setVisible(False)
+
+    def cleanup_result_title(self) -> str:
+        return self._cleanup_title.text() if self._cleanup_card.isVisibleTo(self) else ""
+
     def set_auto_status(self, status: autobackup.Status) -> None:
         """Show the automatic-backup status (a plain value; the window computes it)."""
         self._auto_status = status
@@ -745,5 +782,6 @@ class BackupView(QWidget):
         self._backup_button.setEnabled(idle and self._has_db and bool(self.destination()))
         self._choose_button.setEnabled(idle)
         self._refresh_button.setEnabled(idle)
+        self._cleanup_button.setEnabled(idle and bool(self.destination()))
         self._validate_button.setEnabled(idle and self.selected() is not None)
         self._restore_button.setEnabled(idle and self.selected() is not None and not self._restore_blocked)

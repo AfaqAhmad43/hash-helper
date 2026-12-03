@@ -611,6 +611,24 @@ def test_an_interval_in_the_file_that_is_not_a_usual_choice_is_shown_as_it_is(ap
         w.close()
 
 
+def test_a_stored_interval_that_is_not_a_usual_choice_is_preserved_when_the_switch_is_toggled(app, env):
+    """The follow-up to the accepted U10c-1: toggling the switch must never replace a stored 5-day interval with a listed one."""
+    env.settings.update(auto_backup_interval_days=5)
+    w = window_for(env)
+    try:
+        page = w._settings_view
+        assert page.auto_interval.currentData() == 5
+        page.auto_checkbox.setChecked(True)
+        assert env.settings.settings.auto_backup_enabled is True and env.settings.settings.auto_backup_interval_days == 5
+        page.auto_checkbox.setChecked(False)
+        assert env.settings.settings.auto_backup_enabled is False and env.settings.settings.auto_backup_interval_days == 5
+        assert json.loads(env.settings.path.read_text(encoding="utf-8"))["auto_backup_interval_days"] == 5
+        assert page.auto_interval.currentData() == 5 and page.auto_interval.currentText() == "5 days"
+        assert [page.auto_interval.itemData(i) for i in range(page.auto_interval.count())] == [1, 2, 3, 5, 7, 14, 30, 60, 90]
+    finally:
+        w.close()
+
+
 # -- on the real database thread -------------------------------------------------------------------------------------------------------
 
 

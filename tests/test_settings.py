@@ -70,7 +70,7 @@ def test_a_change_is_written_and_read_back(settings_file):
     document = json.loads(settings_file.read_text(encoding="utf-8"))
     assert document == {
         "version": S.FORMAT_VERSION, "include_hidden": True, "start_page": "files", "theme": "dark",
-        "auto_backup_enabled": False, "auto_backup_interval_days": 7}
+        "auto_backup_enabled": False, "auto_backup_interval_days": 7, "retention_keep_count": 10, "retention_keep_days": 90}
     assert not settings_file.with_name("settings.json.tmp").exists()
 
 

@@ -67,7 +67,8 @@ def main() -> int:
         app.aboutToQuit.connect(lambda: database.shutdown_blocking(lambda message: print(message, file=sys.stderr)))
     settings_store = SettingsStore.for_database(path)  # read once, from beside the database
     window = MainWindow(
-        database=database, storage_problem=problem, theme=theme, settings_store=settings_store, startup_outcome=started.outcome)
+        database=database, storage_problem=problem, theme=theme, settings_store=settings_store, startup_outcome=started.outcome,
+        startup_locks=started.locks)
     window.show()
     try:
         return app.exec()

@@ -64,9 +64,12 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from . import autobackup, backup, restore
+from . import autobackup, backup, restore, retention
 from .activity import (
     CATEGORY_BACKUP,
+    CATEGORY_RETENTION,
+    EV_BACKUP_DELETED,
+    EV_CLEANUP_FINISHED,
     EV_AUTOMATIC_SKIPPED,
     CATEGORY_BASELINE,
     CATEGORY_ERROR,
@@ -88,6 +91,7 @@ from .activity import (
 )
 from .activity_view import ActivityView
 from .backup_view import BackupView
+from .cleanup_dialog import CleanupPreviewDialog
 from .restore_dialog import RestorePreviewDialog
 from .batch import FAILED_OUTCOMES, BatchRegistrar, BatchSummary, FileOutcome
 from .dbcommands import (
@@ -305,6 +309,9 @@ class HashWorker(QObject):
 class MainWindow(QMainWindow):
     _backupProgress = Signal(int, int)  # (done, total) pages; emitted from the database thread, delivered on the UI thread
     _autoAssessed = Signal(object)  # autobackup.Assessment; emitted from the start-up check's thread
+    _cleanupProgress = Signal(str, int, int)  # a running cleanup's stage, done, total (emitted from its thread)
+    _cleanupDeleted = Signal(object)  # retention.DeletedBackup: one backup is gone
+    _cleanupDone = Signal(object)  # retention.CleanupResult
 
     def __init__(
         self,
@@ -315,6 +322,7 @@ class MainWindow(QMainWindow):
         database=None,
         settings_store: SettingsStore | None = None,
         startup_outcome: restore.RestoreOutcome | None = None,
+        startup_locks=None,
     ) -> None:
         """``database`` is the application's ``Database`` (the database thread). ``store`` is for tests and embedding:
         a ``Store`` given here is served inline, with the same commands and the same replies."""
@@ -655,6 +663,16 @@ class MainWindow(QMainWindow):
             lambda: self._status.setText("Validation cancelled. The backup was not changed.")
         )
         self._backupProgress.connect(self._on_backup_progress)
+        # Retention: a previewed, confirmed, permanent cleanup of old backups, run on its own thread as the only instance.
+        self._startup_locks = startup_locks  # this instance's presence lock (retention needs it to be the only instance)
+        self._cleanup_thread: threading.Thread | None = None
+        self._cleanup_cancel = threading.Event()
+        self._cleanup_destination = ""
+        self._close_after_cleanup = False
+        self._cleanupProgress.connect(self._on_cleanup_progress)
+        self._cleanupDeleted.connect(self._on_cleanup_deleted)
+        self._cleanupDone.connect(self._on_cleanup_done)
+        self._backup_view.cleanupRequested.connect(self._on_cleanup_requested)
         self._backup_automatic = False  # the backup now running (or last run) was made by the application, not asked for
         self._auto_cancel = threading.Event()  # stops the start-up check when the window closes
         self._auto_started = False  # the check is made once per start
@@ -876,7 +894,7 @@ class MainWindow(QMainWindow):
         view = getattr(self, "_backup_view", None)
         return (
             self._thread is not None or self._batch is not None or self._verifier is not None or self._db_ops > 0
-            or (view is not None and view.is_busy())
+            or getattr(self, "_cleanup_thread", None) is not None or (view is not None and view.is_busy())
         )
 
     @property
@@ -1822,6 +1840,113 @@ class MainWindow(QMainWindow):
                 f"Validation of {name} found a problem: {_sentence(result.reason or 'unknown problem')}", detail=name)
             self._status.setText(f"Validation of {name} found a problem: {_sentence(result.reason or 'unknown problem')}")
 
+    # -- retention (a previewed, confirmed, permanent cleanup; see retention.py) -------------------------------------------
+
+    def _run_cleanup_dialog(self, dialog: CleanupPreviewDialog) -> bool:
+        return dialog.exec() == CleanupPreviewDialog.DialogCode.Accepted
+
+    def _on_cleanup_requested(self) -> None:
+        """Review a cleanup: plan it read-only, show the preview, and only after the explicit confirmation run it."""
+        if self._busy() or self._closing:
+            return
+        settings = self._settings_store.settings
+        destination = settings.backup_destination
+        if not destination:
+            self._status.setText("Choose a backup destination first.")
+            return
+        dialog = CleanupPreviewDialog(
+            destination, settings.retention_keep_count, settings.retention_keep_days, self._data_dir, parent=self)
+        if not self._run_cleanup_dialog(dialog):
+            self._status.setText("Cleanup reviewed. Nothing was deleted.")
+            return
+        confirmed = dialog.confirmed_names()
+        if confirmed:
+            self._start_cleanup(destination, settings.retention_keep_count, settings.retention_keep_days, confirmed)
+
+    def _start_cleanup(self, destination: str, keep_count: int, keep_days: int, confirmed: list[str]) -> None:
+        if self._busy() or self._cleanup_thread is not None:
+            return
+        cancel = self._cleanup_cancel = threading.Event()
+        self._cleanup_destination = destination
+        self._backup_view.hide_cleanup_result()
+        self._progress.setRange(0, max(len(confirmed), 1))
+        self._progress.setValue(0)
+        self._status.setText(
+            f"Deleting {_plural(len(confirmed), 'old backup')} permanently. Cancel stops after the backup being deleted.")
+        data_dir, locks = self._data_dir, self._startup_locks
+        emit_progress, emit_deleted, emit_done = self._cleanupProgress.emit, self._cleanupDeleted.emit, self._cleanupDone.emit
+
+        def run() -> None:
+            try:
+                result = retention.run_cleanup(
+                    destination, keep_count, keep_days, confirmed, data_dir=data_dir, locks=locks, cancel=cancel,
+                    progress=lambda stage, done, total: emit_progress(stage, done, total),
+                    on_deleted=lambda deleted: emit_deleted(deleted))
+            except BaseException:  # noqa: BLE001 - the worker must always report: the window is waiting for it
+                result = retention.CleanupResult(retention.OUT_STOPPED, "unexpected_error", not_deleted=list(confirmed))
+            try:
+                emit_done(result)
+            except RuntimeError:
+                pass  # the window is gone
+
+        self._cleanup_thread = threading.Thread(target=run, daemon=True)
+        self._update_buttons()
+        self._cleanup_thread.start()
+
+    @Slot(str, int, int)
+    def _on_cleanup_progress(self, stage: str, done: int, total: int) -> None:
+        if self._cleanup_thread is None:
+            return
+        if stage == "Deleting backups":
+            self._progress.setRange(0, max(total, 1))
+            self._progress.setValue(done)
+        else:
+            self._progress.setRange(0, 0)  # planning under the locks: no meaningful percentage
+            self._status.setText(f"{stage}… {done:,} of {total:,}. Nothing has been deleted yet.")
+
+    @Slot(object)
+    def _on_cleanup_deleted(self, deleted) -> None:
+        """One backup is gone: it is recorded now (best effort), so a crash later still leaves the record of what was deleted."""
+        words = "automatic backup" if deleted.kind == backup.KIND_AUTOMATIC else "backup"
+        self._record_activity(
+            CATEGORY_RETENTION, EV_BACKUP_DELETED, OUTCOME_COMPLETED,
+            f"Permanently deleted the {words} {deleted.name} ({deleted.size:,} bytes) in a confirmed cleanup.",
+            path=str(Path(self._cleanup_destination) / deleted.name), detail=deleted.name)
+
+    @Slot(object)
+    def _on_cleanup_done(self, result) -> None:
+        thread, self._cleanup_thread = self._cleanup_thread, None
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        lines = retention.result_lines(result)
+        if result.outcome == retention.OUT_COMPLETED:
+            outcome, level, title = OUTCOME_COMPLETED, "info", "Cleanup finished"
+        elif result.outcome == retention.OUT_CANCELLED:
+            outcome, level, title = OUTCOME_CANCELLED, "warning", "Cleanup cancelled"
+        elif result.outcome == retention.OUT_REFUSED:
+            outcome, level, title = OUTCOME_FAILED, "warning", "Cleanup did not run"
+        else:
+            outcome, level, title = OUTCOME_FAILED, "error", "Cleanup stopped"
+        # The summary is recorded even while the window is closing: it is what says what a cleanup did.
+        entry = NewActivity(CATEGORY_RETENTION, EV_CLEANUP_FINISHED, outcome, " ".join(lines), detail=result.code)
+        if self._closing:
+            if self._db is not None:
+                self._db.submit(RecordActivity(entry), None, must_run=True)
+        else:
+            self._record_activity(entry.category, entry.event, entry.outcome, entry.message, detail=entry.detail)
+            self._backup_view.show_cleanup_result(level, title, lines)
+            self._status.setText(f"{title}. {lines[0]}")
+            self._auto_assessment = None  # the newest automatic backup may be gone: the next start looks again
+            self._refresh_auto_status()
+            self._update_buttons()
+            if not self._backup_view.is_busy():
+                self._backup_view.refresh()
+        if thread is not None:
+            thread.join(timeout=5)
+        if self._close_after_cleanup:
+            self._close_after_cleanup = False
+            QTimer.singleShot(0, self.close)
+
     # -- restore (the request; applying happens at the next start, see restore.py) --------------------------------------
 
     def _show_restore_status(self) -> None:
@@ -2156,6 +2281,11 @@ class MainWindow(QMainWindow):
             self._status.setText("SHA-256 hash copied to the clipboard.")
 
     def _cancel_hashing(self) -> None:
+        if self._cleanup_thread is not None:
+            self._cleanup_cancel.set()  # honoured between backups: the one being deleted is finished or fails, never left half-done
+            self._cancel_button.setEnabled(False)
+            self._status.setText("Cancelling the cleanup: it stops after the backup being deleted. The rest are not touched.")
+            return
         if self._backup_cancel is not None:
             self._backup_cancel.set()  # the backup stops at its next step; nothing is queued behind it
             self._cancel_button.setEnabled(False)
@@ -2602,6 +2732,7 @@ class MainWindow(QMainWindow):
         self._verify_button.setEnabled(has_file and not busy and self._has_db)
         self._cancel_button.setEnabled(
             busy and not (getattr(self, "_backup_cancel", None) is not None and self._backup_cancel.is_set())
+            and not (self._cleanup_thread is not None and self._cleanup_cancel.is_set())
         )
         backup_page = getattr(self, "_backup_view", None)
         if backup_page is not None:
@@ -2638,6 +2769,13 @@ class MainWindow(QMainWindow):
             thread.deleteLater()
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        if not self._closing and self._cleanup_thread is not None:
+            # Never closed in the middle of a deletion: the cleanup stops after the backup it is deleting, then the window closes.
+            self._cleanup_cancel.set()
+            self._close_after_cleanup = True
+            event.ignore()
+            self._status.setText("Closing: finishing the backup being deleted. The window closes by itself.")
+            return
         if not self._closing:
             self._closing = True  # results that arrive after this are discarded, never recorded
             self._age_timer.stop()

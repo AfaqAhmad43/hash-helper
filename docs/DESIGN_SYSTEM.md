@@ -88,8 +88,15 @@ Never verified and No baseline `#5C6079`/`#EDEFF6` → `#9A9DB5`/`#252839`; Atte
   **Cancel**, removed once the database is about to be replaced). An *Automatic backups* card sits between Destination and the
   lists: a plain status paragraph (off / on with the interval / last valid automatic backup and when the next is due) and, after an
   attempt, one notice bar: info for a created backup, warning for a skipped or cancelled attempt or a pending restore, error for a
-  failed one. Automatic backups appear in the Backups list with the type *Automatic backup*.
-* **Settings (the seventh page, gear icon):** a scrolling column of cards, one per job: *Discovery* (a check box), *Automatic backups* (a check box and an interval drop-down), *Startup* and
+  failed one. Automatic backups appear in the Backups list with the type *Automatic backup*. **Review cleanup…** is a secondary button
+  (no icon) beside *Refresh*, enabled when the page is idle and a destination is set; it opens the *Review cleanup* dialog and, when a
+  cleanup has run, a result card above Destination (info for completed, warning for cancelled or refused, error for stopped; **Dismiss**).
+  The dialog is read-only until confirmed: a title, the rule sentence, the folder, then a progress bar with Cancel while it plans, then a
+  warning bar (*Deletion is permanent*), the table of backups to delete (name, type, created, size, age; dates and sizes fit their
+  content, names elide in the middle with the full name in the tooltip), a collapsible table of the backups that are kept and why, the
+  advisory hint, a confirmation check box and **Delete N backups permanently…** (disabled until ticked, never the default button;
+  **Cancel** is). Nothing-to-delete and refused outcomes show one bar and **Close**.
+* **Settings (the seventh page, gear icon):** a scrolling column of cards, one per job: *Discovery* (a check box), *Automatic backups* (a check box and an interval drop-down), *Backup cleanup* (two drop-downs: how many newest backups, and the age in days), *Startup* and
   *Appearance* (a drop-down each, with a one-line hint underneath), and a read-only *Storage* card showing the database and settings-file
   paths in the selectable wrapping text box, so a long path never clips. A damaged settings file and a failed save are shown as a
   warning bar at the top of the page; "Saved." appears only when a change really was written. No destructive or reset controls.

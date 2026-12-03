@@ -19,6 +19,7 @@ import hashlib
 import msvcrt
 import os
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 GENERIC_READ = 0x80000000
@@ -131,3 +132,158 @@ def hash_path(path: str | os.PathLike[str], cancel: threading.Event | None = Non
             digest.update(chunk)
             size += len(chunk)
     return digest.hexdigest(), size
+
+
+# -- pins and deletion through a handle (retention cleanup; see retention.py) -----------------------------------------------------
+#
+# A *pin* is a handle opened with read access (plus DELETE access when the file is about to be deleted) and a sharing mode that
+# allows only other readers: while it is held nobody can write to, remove, rename or replace the file, and nobody can rename the
+# folder it is in or any folder above it. A pin that carries DELETE access also stops ordinary readers (SQLite included), which
+# is why structural validation happens under a plain read pin first. Everything is opened with FILE_FLAG_OPEN_REPARSE_POINT, so a
+# link is opened as the link itself and shows up as a reparse point; nothing here ever follows one.
+
+FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+FILE_ATTRIBUTE_DIRECTORY = 0x10
+FileDispositionInfo = 4
+FileIdInfo = 18
+FileDispositionInfoEx = 21
+FILE_DISPOSITION_FLAG_DELETE = 0x1
+FILE_DISPOSITION_FLAG_POSIX_SEMANTICS = 0x2
+FILE_BEGIN = 0
+
+_kernel32.GetFileInformationByHandle.argtypes = [wt.HANDLE, ctypes.c_void_p]
+_kernel32.GetFileInformationByHandle.restype = wt.BOOL
+_kernel32.GetFileInformationByHandleEx.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+_kernel32.GetFileInformationByHandleEx.restype = wt.BOOL
+_kernel32.GetFinalPathNameByHandleW.argtypes = [wt.HANDLE, wt.LPWSTR, wt.DWORD, wt.DWORD]
+_kernel32.GetFinalPathNameByHandleW.restype = wt.DWORD
+_kernel32.ReadFile.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+_kernel32.ReadFile.restype = wt.BOOL
+_kernel32.SetFilePointerEx.argtypes = [wt.HANDLE, ctypes.c_longlong, ctypes.c_void_p, wt.DWORD]
+_kernel32.SetFilePointerEx.restype = wt.BOOL
+
+
+class DeleteRefused(OSError):
+    """Windows refused to delete the file behind the handle (a read-only file, or it is in use). Nothing was deleted."""
+
+
+@dataclass(frozen=True)
+class HandleInfo:
+    """What a handle says about the object behind it (not what its name currently points at)."""
+
+    attributes: int
+    links: int
+    size: int
+    identity: tuple  # (volume serial number, file id): the same object has the same identity whatever it is called
+
+    @property
+    def is_reparse(self) -> bool:
+        return bool(self.attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+
+    @property
+    def is_directory(self) -> bool:
+        return bool(self.attributes & FILE_ATTRIBUTE_DIRECTORY)
+
+
+def open_pin(path: str | os.PathLike[str], *, delete: bool = False, directory: bool = False) -> int:
+    """Pin a file (or, with ``directory``, a folder): read access, and DELETE access when ``delete``; others may only read.
+
+    Raises SharingViolation when another program has it open in a way that conflicts, FileNotFoundError when it is gone."""
+    access = GENERIC_READ | (DELETE if delete else 0)
+    # A file is opened as itself (a link shows as a link). A folder is the one thing that is followed, because the destination the
+    # user chose may itself be a link: the handle then names the real folder, and ``final_path`` says which one.
+    flags = (FILE_FLAG_BACKUP_SEMANTICS if directory else FILE_FLAG_OPEN_REPARSE_POINT) | FILE_ATTRIBUTE_NORMAL
+    handle = _kernel32.CreateFileW(os.fspath(path), access, FILE_SHARE_READ, None, OPEN_EXISTING, flags, None)
+    if handle is None or handle == _INVALID:
+        code = ctypes.get_last_error()
+        if code == ERROR_SHARING_VIOLATION:
+            raise SharingViolation(code, "the file is open in another process", os.fspath(path))
+        raise ctypes.WinError(code)
+    return handle
+
+
+def handle_info(handle: int) -> HandleInfo:
+    buffer = ctypes.create_string_buffer(52)  # BY_HANDLE_FILE_INFORMATION
+    if not _kernel32.GetFileInformationByHandle(handle, buffer):
+        raise ctypes.WinError(ctypes.get_last_error())
+    raw = buffer.raw
+    attributes = int.from_bytes(raw[0:4], "little")
+    volume = int.from_bytes(raw[28:32], "little")
+    size = (int.from_bytes(raw[32:36], "little") << 32) | int.from_bytes(raw[36:40], "little")
+    links = int.from_bytes(raw[40:44], "little")
+    index = (int.from_bytes(raw[44:48], "little") << 32) | int.from_bytes(raw[48:52], "little")
+    identity: tuple = (volume, index)
+    wide = ctypes.create_string_buffer(24)  # FILE_ID_INFO: a 64-bit volume serial number and a 128-bit file id
+    if _kernel32.GetFileInformationByHandleEx(handle, FileIdInfo, wide, 24):
+        identity = (int.from_bytes(wide.raw[0:8], "little"), wide.raw[8:24])
+    return HandleInfo(attributes, links, size, identity)
+
+
+def final_path(handle: int) -> str:
+    """The real path of the object behind the handle (links resolved), without the ``\\\\?\\`` prefix."""
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = _kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+    if length == 0 or length >= len(buffer):
+        raise ctypes.WinError(ctypes.get_last_error() or 122)
+    text = buffer.value
+    if text.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + text[8:]
+    return text[4:] if text.startswith("\\\\?\\") else text
+
+
+def _read_chunks(handle: int, cancel: threading.Event | None):
+    if not _kernel32.SetFilePointerEx(handle, 0, None, FILE_BEGIN):
+        raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_string_buffer(1024 * 1024)
+    got = wt.DWORD()
+    while True:
+        if cancel is not None and cancel.is_set():
+            from .backup import BackupCancelled
+
+            raise BackupCancelled()
+        if not _kernel32.ReadFile(handle, buffer, len(buffer), ctypes.byref(got), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if got.value == 0:
+            return
+        yield buffer.raw[: got.value]
+
+
+def hash_handle(handle: int, cancel: threading.Event | None = None) -> tuple[str, int]:
+    """SHA-256 and size of everything behind the handle, read through the handle itself (never through the name)."""
+    digest, size = hashlib.sha256(), 0
+    for chunk in _read_chunks(handle, cancel):
+        digest.update(chunk)
+        size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def read_handle(handle: int, limit: int) -> bytes:
+    """Up to ``limit`` + 1 bytes from the start of the object behind the handle (one more than allowed shows it is too big)."""
+    out = bytearray()
+    for chunk in _read_chunks(handle, None):
+        out += chunk
+        if len(out) > limit:
+            break
+    return bytes(out[: limit + 1])
+
+
+def delete_by_handle(handle: int) -> str:
+    """Delete the object behind ``handle`` (it needs DELETE access). Returns "posix" or "classic" for the kind used.
+
+    The POSIX-semantics disposition is tried first; where this Windows version or file system does not support it the classic
+    disposition is used. Both act on the object the handle refers to, never on a name, and there is no other fallback: a failure
+    raises DeleteRefused (or OSError) and nothing is deleted. The name disappears when the last handle to it is closed."""
+    flags = ctypes.c_uint32(FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS)
+    if _kernel32.SetFileInformationByHandle(handle, FileDispositionInfoEx, ctypes.byref(flags), 4):
+        return "posix"
+    code = ctypes.get_last_error()
+    if code in _UNSUPPORTED:
+        flag = ctypes.c_ubyte(1)
+        if _kernel32.SetFileInformationByHandle(handle, FileDispositionInfo, ctypes.byref(flag), 1):
+            return "classic"
+        code = ctypes.get_last_error()
+    if code in _REFUSED:
+        raise DeleteRefused(code, "Windows refused to delete the file", None)
+    raise ctypes.WinError(code)
